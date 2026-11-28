@@ -26,19 +26,20 @@ import {
   type SourceCheckpoint,
 } from './query-cursor.js';
 import { deriveSeverity } from './severity.js';
-import type {
-  BatchVulnBrief,
-  OsvAffectedRange,
-  OsvApiError,
-  OsvPackageVulnerability,
-  OsvRangeEvent,
-  OsvSeverityEntry,
-  OsvVulnerability,
-  RawOsvAffected,
-  RawOsvEvent,
-  RawOsvQueryResponse,
-  RawOsvSeverity,
-  RawOsvVulnerability,
+import {
+  type BatchVulnBrief,
+  type OsvAffectedRange,
+  type OsvApiError,
+  type OsvPackageVulnerability,
+  type OsvRangeEvent,
+  type OsvSeverityEntry,
+  type OsvVulnerability,
+  type RawOsvAffected,
+  type RawOsvEvent,
+  RawOsvQueryPageSchema,
+  type RawOsvSeverity,
+  type RawOsvVulnerability,
+  RawOsvVulnerabilitySchema,
 } from './types.js';
 import {
   resolveUbuntuSources,
@@ -154,9 +155,9 @@ const BatchResponseSchema = z.object({
  * raw event object carries exactly one boundary key; iteration order is preserved
  * so multiple introduced/fixed intervals survive instead of collapsing to one.
  */
-function extractEvents(events: RawOsvEvent[] | undefined): OsvRangeEvent[] {
+function extractEvents(events: RawOsvEvent[]): OsvRangeEvent[] {
   const out: OsvRangeEvent[] = [];
-  for (const evt of events ?? []) {
+  for (const evt of events) {
     if (evt.introduced !== undefined) out.push({ type: 'introduced', value: evt.introduced });
     else if (evt.fixed !== undefined) out.push({ type: 'fixed', value: evt.fixed });
     else if (evt.last_affected !== undefined)
@@ -181,10 +182,11 @@ function extractAffectedRanges(affected: RawOsvAffected[] | undefined): OsvAffec
     const versions = entry.versions ?? [];
     for (const range of entry.ranges ?? []) {
       const rangeType = range.type ?? '';
+      const events = range.events ?? [];
       let introduced: string | undefined;
       let fixed: string | undefined;
       let lastAffected: string | undefined;
-      for (const evt of range.events ?? []) {
+      for (const evt of events) {
         if (evt.introduced !== undefined) introduced = evt.introduced;
         if (evt.fixed !== undefined) fixed = evt.fixed;
         if (evt.last_affected !== undefined) lastAffected = evt.last_affected;
@@ -193,7 +195,7 @@ function extractAffectedRanges(affected: RawOsvAffected[] | undefined): OsvAffec
         packageName: pkgName,
         ecosystem,
         rangeType,
-        events: extractEvents(range.events),
+        events: extractEvents(events),
         versions,
       };
       if (introduced !== undefined) rangeEntry.introduced = introduced;
@@ -254,12 +256,13 @@ function normalizeVuln(
     ...(a.database_specific === undefined ? {} : { database_specific: a.database_specific }),
     versions: a.versions ?? [],
     ranges: (a.ranges ?? []).map((r) => {
+      const events = r.events ?? [];
       const out: OsvVulnerability['affected'][number]['ranges'][number] = {
         rangeType: r.type ?? '',
-        events: extractEvents(r.events),
+        events: extractEvents(events),
         ...(r.database_specific === undefined ? {} : { database_specific: r.database_specific }),
       };
-      for (const evt of r.events ?? []) {
+      for (const evt of events) {
         if (evt.introduced !== undefined) out.introduced = evt.introduced;
         if (evt.fixed !== undefined) out.fixed = evt.fixed;
         if (evt.last_affected !== undefined) out.lastAffected = evt.last_affected;
@@ -275,7 +278,7 @@ function normalizeVuln(
   }));
 
   return {
-    id: raw.id ?? '',
+    id: raw.id,
     summary: raw.summary ?? '',
     details: raw.details ?? '',
     aliases: raw.aliases ?? [],
@@ -331,22 +334,67 @@ function toBrief(vuln: OsvPackageVulnerability): BatchVulnBrief {
 // ---------------------------------------------------------------------------
 
 /** Parse an OSV response body, preserving malformed upstream payloads as typed failures. */
-function parseJson<T>(text: string, url: string): T {
+function parseJson(text: string, url: string): unknown {
   try {
-    return JSON.parse(text) as T;
+    return JSON.parse(text);
   } catch (error) {
     throw serviceUnavailable('OSV API returned malformed JSON.', { url }, { cause: error });
   }
 }
 
+/** Validate a record before normalization reads it; a failure names the advisory. */
+function parseAdvisory(record: unknown, id: string): RawOsvVulnerability {
+  const parsed = RawOsvVulnerabilitySchema.safeParse(record);
+  if (!parsed.success) {
+    throw serviceUnavailable(
+      `OSV returned a malformed record for advisory ${id}.`,
+      { id },
+      { cause: parsed.error },
+    );
+  }
+  return parsed.data;
+}
+
+/**
+ * Validate a `GET /v1/vulns/{id}` body. OSV echoes the requested ID byte for byte on a 200, so a
+ * body with another ID or none is not the advisory asked for.
+ */
+function requestedAdvisory(id: string, status: number, data: unknown): RawOsvVulnerability {
+  if (status !== 200 || (data as { id?: unknown } | null)?.id !== id) {
+    throw serviceUnavailable(`OSV could not retrieve advisory ${id}.`, { id, status });
+  }
+  return parseAdvisory(data, id);
+}
+
+/** Validate a `POST /v1/query` page, then each advisory on it. */
+function parseQueryPage(data: unknown): {
+  records: RawOsvVulnerability[];
+  nextToken: string | undefined;
+} {
+  const page = RawOsvQueryPageSchema.safeParse(data);
+  if (!page.success) {
+    throw serviceUnavailable('OSV API returned a malformed query page.', undefined, {
+      cause: page.error,
+    });
+  }
+  const records = (page.data.vulns ?? []).map((record) => {
+    const id = (record as { id?: unknown } | null)?.id;
+    if (typeof id !== 'string' || !id) {
+      throw serviceUnavailable('OSV API returned an advisory without an ID.');
+    }
+    return parseAdvisory(record, id);
+  });
+  return { records, nextToken: page.data.next_page_token || undefined };
+}
+
 /** Fetch and parse JSON with framework timeout, cancellation, status, and retry handling. */
-function requestJson<T>(
+function requestJson(
   url: string,
   init: RequestInit,
   expectedStatuses: number[],
   timeoutMs: number,
   ctx: Context,
-): Promise<{ status: number; data: T | OsvApiError }> {
+): Promise<{ status: number; data: unknown }> {
   return withRetry(
     async () => {
       ctx.signal.throwIfAborted();
@@ -358,7 +406,7 @@ function requestJson<T>(
         });
         const text = await response.text();
         ctx.signal.throwIfAborted();
-        return { status: response.status, data: parseJson<T>(text, url) };
+        return { status: response.status, data: parseJson(text, url) };
       } catch (error) {
         ctx.signal.throwIfAborted();
         if (!(error instanceof McpError)) throw error;
@@ -370,10 +418,7 @@ function requestJson<T>(
         ) {
           throw error;
         }
-        return {
-          status,
-          data: parseJson<OsvApiError>(error.data.body, url),
-        };
+        return { status, data: parseJson(error.data.body, url) };
       }
     },
     {
@@ -387,14 +432,14 @@ function requestJson<T>(
 }
 
 /** POST JSON to an OSV endpoint, parse the response body. */
-function postJson<T>(
+function postJson(
   path: string,
   body: unknown,
   timeoutMs: number,
   ctx: Context,
-): Promise<{ status: number; data: T | OsvApiError }> {
+): Promise<{ status: number; data: unknown }> {
   const url = `${OSV_BASE_URL}${path}`;
-  return requestJson<T>(
+  return requestJson(
     url,
     {
       method: 'POST',
@@ -408,13 +453,13 @@ function postJson<T>(
 }
 
 /** GET from an OSV endpoint, parse the response body. */
-function getJson<T>(
+function getJson(
   path: string,
   timeoutMs: number,
   ctx: Context,
-): Promise<{ status: number; data: T | OsvApiError }> {
+): Promise<{ status: number; data: unknown }> {
   const url = `${OSV_BASE_URL}${path}`;
-  return requestJson<T>(
+  return requestJson(
     url,
     { method: 'GET', headers: { Accept: 'application/json' } },
     [404],
@@ -503,8 +548,7 @@ export class OsvApiService {
   private resolveUbuntu(packages: ResolvedPackage[], ctx: Context) {
     return resolveUbuntuSources(
       packages,
-      (body) =>
-        postJson<unknown>('/v1experimental/ubuntu/binary-to-source', body, this.timeoutMs, ctx),
+      (body) => postJson('/v1experimental/ubuntu/binary-to-source', body, this.timeoutMs, ctx),
       ctx.signal,
     );
   }
@@ -577,10 +621,7 @@ export class OsvApiService {
             pageBudget,
           );
           if ('invalid' in result) return result;
-          for (const record of result.vulns) {
-            if (!record.id) throw serviceUnavailable('OSV API returned an advisory without an ID.');
-            records.set(record.id, record);
-          }
+          for (const record of result.vulns) records.set(record.id, record);
           source.token = result.nextToken ?? null;
           completed = true;
         } catch (error) {
@@ -642,7 +683,7 @@ export class OsvApiService {
     let completed = 0;
     try {
       for (; pageBudget.remaining > 0; completed++) {
-        const { status, data } = await postJson<RawOsvQueryResponse>(
+        const { status, data } = await postJson(
           '/v1/query',
           { ...body, ...(pageToken ? { page_token: pageToken } : {}) },
           this.timeoutMs,
@@ -655,10 +696,10 @@ export class OsvApiService {
         }
         if (status !== 200)
           throw serviceUnavailable(`OSV API returned HTTP ${status}.`, { status });
-        const raw = data as RawOsvQueryResponse;
-        for (const record of raw.vulns ?? []) vulns.push(normalize(record));
+        const { records, nextToken } = parseQueryPage(data);
+        for (const record of records) vulns.push(normalize(record));
         pageBudget.remaining--;
-        pageToken = raw.next_page_token || undefined;
+        pageToken = nextToken;
         if (!pageToken) break;
       }
     } catch (error) {
@@ -673,22 +714,16 @@ export class OsvApiService {
 
   /**
    * Fetch the full record for a single OSV vulnerability ID.
-   * Returns null when the ID does not exist (HTTP 404).
+   * Returns null when the ID does not exist (HTTP 404); throws when OSV serves no record for it.
    */
   async getVulnerability(id: string, ctx: Context): Promise<OsvVulnerability | null> {
-    const { status, data } = await getJson<RawOsvVulnerability>(
+    const { status, data } = await getJson(
       `/v1/vulns/${encodeURIComponent(id)}`,
       this.timeoutMs,
       ctx,
     );
-
     if (status === 404) return null;
-
-    if (status !== 200) {
-      throw serviceUnavailable(`OSV API returned HTTP ${status} for vuln ${id}.`, { id, status });
-    }
-
-    return normalizeVuln(data as RawOsvVulnerability);
+    return normalizeVuln(requestedAdvisory(id, status, data));
   }
 
   /** Fetch one advisory and retain the original package matcher for fixes and severity. */
@@ -708,15 +743,18 @@ export class OsvApiService {
           : continuation === undefined && ubuntuMappingRelease(query.ecosystem)
             ? await this.ubuntuPackageResolution(query, deadline.ctx)
             : undefined;
-      const { status, data } = await getJson<RawOsvVulnerability>(
+      const { status, data } = await getJson(
         `/v1/vulns/${encodeURIComponent(id)}`,
         this.timeoutMs,
         deadline.ctx,
       );
       if (status === 404) return { advisory: null };
-      if (status !== 200) throw serviceUnavailable('OSV advisory lookup failed.', { status });
       return {
-        advisory: normalizePackageVuln(data as RawOsvVulnerability, query, resolution?.sourceNames),
+        advisory: normalizePackageVuln(
+          requestedAdvisory(id, status, data),
+          query,
+          resolution?.sourceNames,
+        ),
         ...resolution,
       };
     } catch (error) {
@@ -808,7 +846,7 @@ export class OsvApiService {
           while (row.pageBudget.remaining > 0) {
             signal.throwIfAborted();
             row.pageBudget.remaining--;
-            const { status, data } = await postJson<RawOsvQueryResponse>(
+            const { status, data } = await postJson(
               '/v1/query',
               bodyFor(row),
               this.timeoutMs,
@@ -820,23 +858,11 @@ export class OsvApiService {
             }
             if (status !== 200)
               throw serviceUnavailable(`OSV API returned HTTP ${status}.`, { status });
-            const raw = data as RawOsvQueryResponse;
-            if (
-              !raw ||
-              typeof raw !== 'object' ||
-              Array.isArray(raw) ||
-              (raw.vulns !== undefined && !Array.isArray(raw.vulns)) ||
-              (raw.next_page_token !== undefined && typeof raw.next_page_token !== 'string')
-            ) {
-              throw serviceUnavailable('OSV API returned a malformed package page.');
-            }
-            const ids = (raw.vulns ?? []).map((record) => {
-              if (!record || typeof record.id !== 'string' || !record.id)
-                throw serviceUnavailable('OSV API returned an advisory without an ID.');
+            const { records, nextToken } = parseQueryPage(data);
+            const ids = records.map((record) => {
               if (!rawRecords.has(record.id)) rawRecords.set(record.id, record);
               return record.id;
             });
-            const nextToken = raw.next_page_token || undefined;
             row.pages.push({ ids, nextToken });
             if (!nextToken) break;
           }
@@ -851,15 +877,12 @@ export class OsvApiService {
         [...new Set(ids)].filter((id) => !rawRecords.has(id) && !detailErrors.has(id)),
         async (id) => {
           try {
-            const { status, data } = await getJson<RawOsvVulnerability>(
+            const { status, data } = await getJson(
               `/v1/vulns/${encodeURIComponent(id)}`,
               this.timeoutMs,
               batchCtx,
             );
-            const record = data as RawOsvVulnerability;
-            if (status !== 200 || !record || record.id !== id)
-              throw serviceUnavailable(`OSV could not retrieve advisory ${id}.`, { id, status });
-            rawRecords.set(id, record);
+            rawRecords.set(id, requestedAdvisory(id, status, data));
           } catch (error) {
             checkCancelled();
             if (!deadline.expired()) detailErrors.set(id, lookupError(error));
@@ -881,7 +904,7 @@ export class OsvApiService {
         });
         try {
           signal.throwIfAborted();
-          const { status, data } = await postJson<unknown>(
+          const { status, data } = await postJson(
             '/v1/querybatch',
             { queries: round.map(bodyFor) },
             this.timeoutMs,
@@ -960,56 +983,53 @@ export class OsvApiService {
       }
       checkCancelled();
       return rows.map(({ pkg, targets: rowTargets, mapping, failure }) => {
+        if (failure) return failedRow(pkg, failure, false);
         const truncated = rowTargets.some((target) => Boolean(latestToken(target)));
-        try {
-          if (failure) return failedRow(pkg, failure, false);
-          const ids = new Set<string>();
-          let error: McpError | string | null = null;
-          let hasCheckpoint = false;
-          const sources: SourceCheckpoint[] = [];
-          for (const target of rowTargets) {
-            error ??= target.error;
-            let checkpoint: (typeof target.pages)[number] | undefined;
-            for (const page of target.pages) {
-              const missing = page.ids.find((id) => !rawRecords.has(id));
-              if (missing !== undefined) {
-                error ??= detailErrors.get(missing) ?? null;
-                break;
-              }
-              for (const id of page.ids) ids.add(id);
-              checkpoint = page;
+        const ids = new Set<string>();
+        let error: McpError | string | null = null;
+        let hasCheckpoint = false;
+        const sources: SourceCheckpoint[] = [];
+        for (const target of rowTargets) {
+          error ??= target.error;
+          let checkpoint: (typeof target.pages)[number] | undefined;
+          for (const page of target.pages) {
+            const missing = page.ids.find((id) => !rawRecords.has(id));
+            if (missing !== undefined) {
+              error ??= detailErrors.get(missing) ?? null;
+              break;
             }
-            hasCheckpoint ||= checkpoint !== undefined;
-            sources.push({
-              name: target.pkg.name,
-              token: checkpoint === undefined ? undefined : (checkpoint.nextToken ?? null),
-            });
+            for (const id of page.ids) ids.add(id);
+            checkpoint = page;
           }
-          if (!hasCheckpoint && deadline.expired()) error ??= timeout(deadline.reason.message);
-          if (error) return { ...failedRow(pkg, error, truncated), ...mapping };
-          const vulns = [...ids].map((id) => {
-            // biome-ignore lint/style/noNonNullAssertion: all IDs have records or a detail error above
-            return toBrief(normalizePackageVuln(rawRecords.get(id)!, pkg, mapping?.sourceNames));
+          hasCheckpoint ||= checkpoint !== undefined;
+          sources.push({
+            name: target.pkg.name,
+            token: checkpoint === undefined ? undefined : (checkpoint.nextToken ?? null),
           });
-          const token = sources[0]?.token;
-          const nextCursor = mapping
-            ? sources.some((source) => source.token !== null)
-              ? encodeSourceCursor(packageBody(pkg), sources, mapping.sourceResolutionUnavailable)
-              : undefined
-            : token
-              ? encodeQueryCursor(packageBody(pkg), token)
-              : undefined;
-          return {
-            ...pkg,
-            ...mapping,
-            vulns,
-            error: null,
-            truncated: nextCursor !== undefined,
-            ...(nextCursor === undefined ? {} : { nextCursor }),
-          };
-        } catch (error) {
-          return { ...failedRow(pkg, message(error), truncated), ...mapping };
         }
+        if (!hasCheckpoint && deadline.expired()) error ??= timeout(deadline.reason.message);
+        if (error) return { ...failedRow(pkg, error, truncated), ...mapping };
+        // Hydration validated every record, so normalization cannot fail on upstream data here.
+        const vulns = [...ids].map((id) => {
+          // biome-ignore lint/style/noNonNullAssertion: all IDs have records or a detail error above
+          return toBrief(normalizePackageVuln(rawRecords.get(id)!, pkg, mapping?.sourceNames));
+        });
+        const token = sources[0]?.token;
+        const nextCursor = mapping
+          ? sources.some((source) => source.token !== null)
+            ? encodeSourceCursor(packageBody(pkg), sources, mapping.sourceResolutionUnavailable)
+            : undefined
+          : token
+            ? encodeQueryCursor(packageBody(pkg), token)
+            : undefined;
+        return {
+          ...pkg,
+          ...mapping,
+          vulns,
+          error: null,
+          truncated: nextCursor !== undefined,
+          ...(nextCursor === undefined ? {} : { nextCursor }),
+        };
       });
     } finally {
       if (operationDeadline === undefined) deadline.stop();

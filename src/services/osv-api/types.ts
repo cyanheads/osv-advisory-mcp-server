@@ -1,114 +1,117 @@
 /**
  * @fileoverview Domain types for the OSV.dev API v1 service.
- * Covers raw API shapes, normalized output shapes, and service params.
+ * Covers raw API schemas and the types derived from them, and normalized output shapes.
  * @module services/osv-api/types
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
+
 // ---------------------------------------------------------------------------
-// Raw API response shapes
+// Raw API response schemas
 // ---------------------------------------------------------------------------
 
 /**
- * Raw severity entry from OSV API. The schema defines `CVSS_V2`, `CVSS_V3`, `CVSS_V4` (score is
- * a vector) and `Ubuntu` (score is an Ubuntu priority); other types pass through untouched.
+ * Raw severity entry. The OSV schema defines `CVSS_V2`, `CVSS_V3`, `CVSS_V4` (score is a vector)
+ * and `Ubuntu` (score is an Ubuntu priority); other types pass through untouched.
  */
-export interface RawOsvSeverity {
-  score: string;
-  type: string;
-}
+const RawOsvSeveritySchema = z.object({ type: z.string(), score: z.string() });
+
+/**
+ * Severity entries normalization can read. The OSV schema requires `type` and `score`, but OSV
+ * serves entries missing one (Ubuntu records carry `{"score":"medium"}` alone), so such an
+ * entry reads as absent instead of failing the record.
+ */
+const RawOsvSeverityListSchema = z
+  .array(RawOsvSeveritySchema.optional().catch(undefined))
+  .transform((entries) => entries.filter((entry): entry is RawOsvSeverity => entry !== undefined));
 
 /** Raw event in an affected range. Each event object carries exactly one boundary key. */
-export interface RawOsvEvent {
-  fixed?: string;
-  introduced?: string;
-  last_affected?: string;
+const RawOsvEventSchema = z.object({
+  introduced: z.string().optional(),
+  fixed: z.string().optional(),
+  last_affected: z.string().optional(),
   /** OSV's fourth event type — an upper bound on a fuzzed range (rare). */
-  limit?: string;
-}
+  limit: z.string().optional(),
+});
 
-/** Raw version range in an affected entry. */
-export interface RawOsvRange {
-  database_specific?: Record<string, unknown>;
-  events?: RawOsvEvent[];
+/** Raw version range in an affected entry: `SEMVER`, `ECOSYSTEM`, or `GIT`. */
+const RawOsvRangeSchema = z.object({
+  type: z.string().nullish(),
   /** Source repository URL — populated on GIT ranges, absent on version ranges. */
-  repo?: string;
-  type: 'SEMVER' | 'ECOSYSTEM' | 'GIT';
-}
+  repo: z.string().optional(),
+  events: z.array(RawOsvEventSchema).nullish(),
+  database_specific: z.unknown().optional(),
+});
 
 /** Raw package descriptor. */
-export interface RawOsvPackage {
-  ecosystem?: string;
-  name?: string;
-  purl?: string;
-}
+const RawOsvPackageSchema = z.object({
+  name: z.string().nullish(),
+  ecosystem: z.string().nullish(),
+  purl: z.string().nullish(),
+});
 
 /** Raw affected entry. */
-export interface RawOsvAffected {
-  database_specific?: Record<string, unknown>;
-  ecosystem_specific?: Record<string, unknown>;
-  package?: RawOsvPackage;
-  ranges?: RawOsvRange[];
+const RawOsvAffectedSchema = z.object({
+  package: RawOsvPackageSchema.optional(),
   /** Package-level severity — set only when the record-level `severity` is not. */
-  severity?: RawOsvSeverity[];
+  severity: RawOsvSeverityListSchema.nullish(),
   /** Explicitly enumerated affected versions, when the advisory lists them. */
-  versions?: string[];
-}
+  versions: z.array(z.string()).nullish(),
+  ranges: z.array(RawOsvRangeSchema).nullish(),
+  ecosystem_specific: z.unknown().optional(),
+  database_specific: z.unknown().optional(),
+});
 
-/** Raw reference entry. */
-export interface RawOsvReference {
-  type?: string;
-  url?: string;
-}
-
-/** Database-specific fields (GHSA-sourced). */
-export interface RawOsvDatabaseSpecific {
-  cwe_ids?: string[];
-  severity?: string;
-}
-
-/** Full vulnerability record as returned by POST /v1/query and GET /v1/vulns/{id}. */
-export interface RawOsvVulnerability {
-  affected?: RawOsvAffected[];
-  aliases?: string[];
-  database_specific?: RawOsvDatabaseSpecific;
-  details?: string;
-  id?: string;
-  modified?: string;
-  published?: string;
-  references?: RawOsvReference[];
-  related?: string[];
-  schema_version?: string;
-  severity?: RawOsvSeverity[];
-  summary?: string;
-  upstream?: string[];
+/**
+ * A full vulnerability record, as `GET /v1/vulns/{id}` and `POST /v1/query` pages return it,
+ * narrowed to the fields normalization reads; other keys are dropped. OSV omits whatever a
+ * source database lacks, so every field but `id` is optional. `null` is admitted only where
+ * normalization reads it as absent (`?? ''`, `?? []`, a truthiness test); a field forwarded
+ * as-is must be absent or well typed. Free-form metadata stays `unknown` and passes by
+ * reference, keeping own keys such as `"__proto__"`.
+ */
+export const RawOsvVulnerabilitySchema = z.object({
+  id: z.string().min(1),
+  summary: z.string().nullish(),
+  details: z.string().nullish(),
+  aliases: z.array(z.string()).nullish(),
+  upstream: z.array(z.string()).optional(),
+  related: z.array(z.string()).optional(),
+  published: z.string().nullish(),
+  modified: z.string().nullish(),
+  schema_version: z.string().nullish(),
   /** ISO 8601 timestamp present only on withdrawn advisories. */
-  withdrawn?: string;
-}
+  withdrawn: z.string().nullish(),
+  severity: RawOsvSeverityListSchema.nullish(),
+  affected: z.array(RawOsvAffectedSchema).optional(),
+  references: z
+    .array(z.object({ type: z.string().nullish(), url: z.string().nullish() }))
+    .nullish(),
+  /**
+   * Database-specific fields normalization reads: GHSA's CWE IDs and severity label. The OSV
+   * schema leaves `database_specific` free-form, so a value of another type reads as absent
+   * instead of failing the record.
+   */
+  database_specific: z
+    .object({
+      cwe_ids: z.array(z.string()).nullish().catch(undefined),
+      severity: z.string().nullish().catch(undefined),
+    })
+    .nullish(),
+});
 
-/** Abbreviated vuln entry as returned inside POST /v1/querybatch results. */
-export interface RawOsvBatchVulnEntry {
-  id?: string;
-  modified?: string;
-}
-
-/** Response envelope from POST /v1/query (success). */
-export interface RawOsvQueryResponse {
+/** A `POST /v1/query` page; each record is validated on its own so a failure can name its ID. */
+export const RawOsvQueryPageSchema = z.object({
+  vulns: z.array(z.unknown()).optional(),
   /** Opaque continuation token — present when more result pages remain. */
-  next_page_token?: string;
-  vulns?: RawOsvVulnerability[];
-}
+  next_page_token: z.string().optional(),
+});
 
-/** Single positional result inside POST /v1/querybatch response. */
-export interface RawOsvBatchResultEntry {
-  /** Independent continuation token for this query's next page. */
-  next_page_token?: string;
-  vulns?: RawOsvBatchVulnEntry[];
-}
-
-/** Response envelope from POST /v1/querybatch. */
-export interface RawOsvQueryBatchResponse {
-  results?: RawOsvBatchResultEntry[];
-}
+export type RawOsvSeverity = z.infer<typeof RawOsvSeveritySchema>;
+export type RawOsvEvent = z.infer<typeof RawOsvEventSchema>;
+export type RawOsvPackage = z.infer<typeof RawOsvPackageSchema>;
+export type RawOsvAffected = z.infer<typeof RawOsvAffectedSchema>;
+export type RawOsvVulnerability = z.infer<typeof RawOsvVulnerabilitySchema>;
 
 /** Google API error body. */
 export interface OsvApiError {
@@ -166,11 +169,11 @@ export interface OsvAffectedRange {
   versions?: string[];
 }
 
-/** Normalized vulnerability record (full). */
+/** Normalized vulnerability record (full). Metadata is the JSON OSV published, unparsed. */
 export interface OsvVulnerability {
   affected: Array<{
-    database_specific?: Record<string, unknown>;
-    ecosystem_specific?: Record<string, unknown>;
+    database_specific?: unknown;
+    ecosystem_specific?: unknown;
     packageName: string;
     ecosystem: string;
     purl?: string;
@@ -180,7 +183,7 @@ export interface OsvVulnerability {
     versions?: string[];
     ranges: Array<{
       /** Source database context for this range, separate from its ordered events. */
-      database_specific?: Record<string, unknown>;
+      database_specific?: unknown;
       rangeType: string;
       introduced?: string;
       fixed?: string;

@@ -3,6 +3,8 @@
  * @module tests/services/osv-api-service.test
  */
 
+import { readdirSync } from 'node:fs';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { OsvApiService } from '@/services/osv-api/osv-api-service.js';
@@ -1089,6 +1091,445 @@ describe('OsvApiService', () => {
       );
       expect(results[0]!.truncated).toBe(true);
       expect(results[1]!.truncated).toBe(false);
+    });
+  });
+
+  describe('advisory records validated at the OSV edge', () => {
+    const MALFORMED = 'OSV returned a malformed record for advisory GHSA-x.';
+    const pkgA = { name: 'a', ecosystem: 'npm', version: '1.0.0' };
+    const FIXTURE_IDS = readdirSync(new URL('../fixtures/osv/', import.meta.url))
+      .filter((file) => file.endsWith('.json'))
+      .map((file) => file.slice(0, -'.json'.length));
+
+    /** Preflight answers each package with `ids(name)`; each advisory GET answers `detail(id)`. */
+    function stubHydration(ids: (name: string) => string[], detail: (id: string) => unknown) {
+      const fetch = vi.fn((url: string, init?: RequestInit) => {
+        const path = new URL(url).pathname;
+        if (path === '/v1/querybatch') {
+          const { queries } = JSON.parse(String(init?.body)) as {
+            queries: Array<{ package: { name: string } }>;
+          };
+          return Promise.resolve(
+            Response.json({
+              results: queries.map((query) => ({
+                vulns: ids(query.package.name).map((id) => ({ id })),
+              })),
+            }),
+          );
+        }
+        return Promise.resolve(
+          Response.json(detail(decodeURIComponent(path.slice('/v1/vulns/'.length)))),
+        );
+      });
+      vi.stubGlobal('fetch', fetch);
+      return fetch;
+    }
+
+    const packageA = (fields: object) => [{ package: { name: 'a', ecosystem: 'npm' }, ...fields }];
+
+    it.each([
+      ['affected as an object', { affected: {} }],
+      ['an aliases string', { aliases: 'CVE-1' }],
+      ['an upstream string', { upstream: 'CVE-1' }],
+      ['a null affected entry', { affected: [null] }],
+      ['a numeric package name', { affected: [{ package: { name: 7, ecosystem: 'npm' } }] }],
+      ['ranges as an object', { affected: packageA({ ranges: {} }) }],
+      [
+        'a numeric fixed event',
+        {
+          affected: packageA({
+            ranges: [{ type: 'SEMVER', events: [{ introduced: '0' }, { fixed: 5 }] }],
+          }),
+        },
+      ],
+      ['a numeric explicit version', { affected: packageA({ versions: ['1.0.0', 2] }) }],
+      ['a numeric reference URL', { references: [{ type: 'WEB', url: 1 }] }],
+    ])('fails a batch row as a typed lookup failure for %s', async (_case, fields) => {
+      stubHydration(
+        () => ['GHSA-x'],
+        (id) => ({ id, ...fields }),
+      );
+      const [row] = await service.queryBatch([pkgA], createMockContext());
+      expect(row).toMatchObject({
+        error: MALFORMED,
+        vulns: [],
+        lookupFailure: {
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          message: MALFORMED,
+          data: { id: 'GHSA-x' },
+        },
+      });
+    });
+
+    it('fails every row sharing a malformed advisory, fetches it once, and keeps a clean row', async () => {
+      const fetch = stubHydration(
+        (name) => (name === 'clean' ? [] : ['GHSA-x']),
+        (id) => ({ id, affected: {} }),
+      );
+      const rows = await service.queryBatch(
+        [pkgA, { ...pkgA, name: 'b' }, { ...pkgA, name: 'clean' }],
+        createMockContext(),
+      );
+      expect(rows.map((row) => row.lookupFailure?.message ?? null)).toEqual([
+        MALFORMED,
+        MALFORMED,
+        null,
+      ]);
+      expect(rows[2]).toMatchObject({ error: null, vulns: [] });
+      expect(fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('fails a fallback row whose /v1/query page carries a malformed record', async () => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((url: string, init?: RequestInit) => {
+          if (new URL(url).pathname === '/v1/querybatch')
+            return Promise.resolve(
+              Response.json({ code: 3, message: 'invalid query' }, { status: 400 }),
+            );
+          const { package: queried } = JSON.parse(String(init?.body)) as {
+            package: { name: string };
+          };
+          return Promise.resolve(
+            Response.json(queried.name === 'a' ? { vulns: [{ id: 'GHSA-x', affected: {} }] } : {}),
+          );
+        }),
+      );
+      const rows = await new OsvApiService({ batchConcurrency: 1 }).queryBatch(
+        [pkgA, { ...pkgA, name: 'clean' }],
+        createMockContext(),
+      );
+      expect(rows[0]).toMatchObject({
+        error: MALFORMED,
+        lookupFailure: { code: JsonRpcErrorCode.ServiceUnavailable, data: { id: 'GHSA-x' } },
+      });
+      expect(rows[1]).toMatchObject({ error: null, vulns: [] });
+    });
+
+    it.each([
+      ['only an ID', {}],
+      [
+        'nulls where record text and lists are absent',
+        {
+          summary: null,
+          details: null,
+          aliases: null,
+          severity: null,
+          references: null,
+          published: null,
+          modified: null,
+          schema_version: null,
+          withdrawn: null,
+          database_specific: null,
+        },
+      ],
+      [
+        'nulls inside an affected entry',
+        {
+          affected: [
+            {
+              package: { name: 'a', ecosystem: 'npm', purl: null },
+              severity: null,
+              versions: null,
+              ranges: [{ type: null, events: null }],
+              ecosystem_specific: null,
+              database_specific: { informational: null },
+            },
+          ],
+        },
+      ],
+      [
+        'fields normalization does not read',
+        {
+          credits: [{ name: 'x' }],
+          database_specific: { CWE: { id: 'CWE-1' }, 'malicious-packages-origins': [] },
+        },
+      ],
+      [
+        'free-form database_specific keys of another type',
+        { database_specific: { severity: 3, cwe_ids: 'CWE-79' } },
+      ],
+      // OSV serves Ubuntu records whose severity entry has a score and no type.
+      ['record severity without a type', { severity: [{ score: 'medium' }] }],
+      ['record severity without a score', { severity: [{ type: 'CVSS_V3' }] }],
+      [
+        'package severity without a type',
+        { affected: packageA({ severity: [{ score: 'medium' }] }) },
+      ],
+      [
+        'package severity without a score',
+        { affected: packageA({ severity: [{ type: 'Ubuntu' }] }) },
+      ],
+    ])('admits a batch record with %s', async (_case, fields) => {
+      stubHydration(
+        () => ['GHSA-x'],
+        (id) => ({ id, ...fields }),
+      );
+      const [row] = await service.queryBatch([pkgA], createMockContext());
+      expect(row).toMatchObject({
+        error: null,
+        vulns: [{ id: 'GHSA-x', summary: '', aliases: [], severityLabel: null, fixedVersions: [] }],
+      });
+      expect(row).not.toHaveProperty('lookupFailure');
+    });
+
+    it.each(FIXTURE_IDS)('hydrates the saved live record %s into a batch row', async (id) => {
+      const record = loadOsvRecord(id);
+      stubHydration(
+        () => [id],
+        () => record,
+      );
+      const [row] = await service.queryBatch([pkgA], createMockContext());
+      expect(row).toMatchObject({
+        error: null,
+        vulns: [{ id, summary: record.summary ?? '', aliases: record.aliases ?? [] }],
+      });
+    });
+
+    it.each(FIXTURE_IDS)('keeps every field of %s that normalization reads', async (id) => {
+      const record = loadOsvRecord(id);
+      stubOsvApi({ vuln: record });
+      const vuln = (await service.getVulnerability(id, createMockContext()))!;
+      expect(vuln).toMatchObject({
+        id,
+        summary: record.summary ?? '',
+        details: record.details ?? '',
+        aliases: record.aliases ?? [],
+        published: record.published ?? '',
+        modified: record.modified ?? '',
+        schemaVersion: record.schema_version ?? '',
+        severity: record.severity ?? [],
+        cweIds: record.database_specific?.cwe_ids ?? [],
+        references: record.references ?? [],
+      });
+      expect([vuln.upstream, vuln.related, vuln.withdrawn]).toEqual([
+        record.upstream,
+        record.related,
+        record.withdrawn,
+      ]);
+      expect(
+        vuln.affected.map((entry) => [
+          entry.ecosystem_specific,
+          entry.database_specific,
+          entry.versions,
+          entry.ranges.map((range) => [
+            range.rangeType,
+            range.repo,
+            range.database_specific,
+            range.events?.length,
+          ]),
+        ]),
+      ).toEqual(
+        (record.affected ?? []).map((entry) => [
+          entry.ecosystem_specific,
+          entry.database_specific,
+          entry.versions ?? [],
+          (entry.ranges ?? []).map((range) => [
+            range.type,
+            range.repo,
+            range.database_specific,
+            range.events?.length ?? 0,
+          ]),
+        ]),
+      );
+    });
+
+    it('reads free-form database_specific keys of another type as absent on a fetched record', async () => {
+      const record = {
+        id: 'GHSA-x',
+        severity: [{ type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:L' }],
+        database_specific: { severity: { level: 'HIGH' }, cwe_ids: 'CWE-79' },
+      };
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(() => Promise.resolve(Response.json(record))),
+      );
+      const vuln = (await service.getVulnerability('GHSA-x', createMockContext()))!;
+      expect(vuln).toMatchObject({ cweIds: [], severityLabel: 'MODERATE' });
+      expect(vuln.severitySource).toMatchObject({ type: 'CVSS_V3' });
+    });
+
+    describe('a severity entry without a type or score', () => {
+      const CVSS = { type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:L/I:L/A:N' };
+      const pkg = { name: 'a', ecosystem: 'npm' };
+      const cases = [
+        ['record severity without a type', { severity: [CVSS, { score: 'medium' }] }],
+        ['record severity without a score', { severity: [CVSS, { type: 'Ubuntu' }] }],
+        [
+          'package severity without a type',
+          { affected: [{ package: pkg, severity: [CVSS, { score: 'medium' }] }] },
+        ],
+        [
+          'package severity without a score',
+          { affected: [{ package: pkg, severity: [CVSS, { type: 'Ubuntu' }] }] },
+        ],
+      ] as const;
+      const record = (fields: object) => ({ id: 'GHSA-x', ...fields }) as RawOsvVulnerability;
+      const readable = (fields: object) =>
+        'severity' in fields ? { severity: [CVSS] } : { affected: [{ severity: [CVSS] }] };
+
+      it.each(cases)(
+        'drops the unreadable entry of %s from a fetched record',
+        async (_case, fields) => {
+          vi.stubGlobal(
+            'fetch',
+            vi.fn(() => Promise.resolve(Response.json(record(fields)))),
+          );
+          const vuln = (await service.getVulnerability('GHSA-x', createMockContext()))!;
+          expect(vuln).toMatchObject({
+            id: 'GHSA-x',
+            severityLabel: 'MODERATE',
+            ...readable(fields),
+          });
+        },
+      );
+
+      it.each(cases)('keeps the advisory of %s on a package query page', async (_case, fields) => {
+        stubOsvApi({ query: () => [record(fields)] });
+        const result = await service.queryPackage('a', 'npm', '1.0.0', createMockContext());
+        if (result.invalid) throw new Error('unexpected invalid query');
+        expect(result.vulns).toHaveLength(1);
+        expect(result.vulns[0]).toMatchObject({ id: 'GHSA-x', severityLabel: 'MODERATE' });
+      });
+
+      it.each(cases)('keeps the advisory of %s in a batch row', async (_case, fields) => {
+        stubOsvApi({ query: () => [record(fields)] });
+        const [row] = await service.queryBatch(
+          [{ name: 'a', ecosystem: 'npm', version: '1.0.0' }],
+          createMockContext(),
+        );
+        expect(row).toMatchObject({
+          error: null,
+          vulns: [{ id: 'GHSA-x', severityLabel: 'MODERATE' }],
+        });
+        expect(row).not.toHaveProperty('lookupFailure');
+      });
+    });
+
+    it('passes affected metadata through untouched, own __proto__ keys included', async () => {
+      const body =
+        '{"id":"GHSA-x","affected":[{"ecosystem_specific":{"__proto__":{"polluted":true},"k":1},"ranges":[{"type":"GIT","events":[],"database_specific":{"__proto__":1}}]}]}';
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(() => Promise.resolve(new Response(body, { status: 200 }))),
+      );
+      const vuln = (await service.getVulnerability('GHSA-x', createMockContext()))!;
+      const [entry] = vuln.affected;
+      expect(Object.hasOwn(entry!.ecosystem_specific as object, '__proto__')).toBe(true);
+      expect(JSON.stringify(entry!.ecosystem_specific)).toBe(
+        '{"__proto__":{"polluted":true},"k":1}',
+      );
+      expect(JSON.stringify(entry!.ranges[0]!.database_specific)).toBe('{"__proto__":1}');
+    });
+
+    describe.each(['getVulnerability', 'getPackageVulnerability'] as const)('%s', (method) => {
+      const ID = VULN_DETAIL_RESPONSE.id;
+
+      /** Fetch `id` through `method`; the advisory, or null on a 404. */
+      async function fetchAdvisory(id: string) {
+        const ctx = createMockContext();
+        if (method === 'getVulnerability') return service.getVulnerability(id, ctx);
+        const query = { name: 'lodash', ecosystem: 'npm', version: '4.17.1' };
+        return (await service.getPackageVulnerability(id, query, ctx)).advisory;
+      }
+
+      it.each([
+        ['no ID', {}],
+        ['another advisory ID', { ...VULN_DETAIL_RESPONSE, id: 'GHSA-other' }],
+      ])(
+        'rejects a 200 body with %s as ServiceUnavailable naming the requested ID',
+        async (_case, body) => {
+          vi.stubGlobal('fetch', mockFetch([{ status: 200, body }]));
+          await expect(fetchAdvisory(ID)).rejects.toMatchObject({
+            code: JsonRpcErrorCode.ServiceUnavailable,
+            message: `OSV could not retrieve advisory ${ID}.`,
+            data: { id: ID, status: 200 },
+          });
+        },
+      );
+
+      it('rejects a malformed record served for the requested ID', async () => {
+        vi.stubGlobal(
+          'fetch',
+          mockFetch([{ status: 200, body: { ...VULN_DETAIL_RESPONSE, affected: {} } }]),
+        );
+        await expect(fetchAdvisory(ID)).rejects.toMatchObject({
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          message: `OSV returned a malformed record for advisory ${ID}.`,
+          data: { id: ID },
+        });
+      });
+
+      it.each(['SUSE-SU-403 Forbidden-1', 'ALSA-2022:1065', 'openSUSE-SU-2016:1623-1'])(
+        'accepts the byte-exact echo of %s',
+        async (id) => {
+          const fetch = mockFetch([{ status: 200, body: { ...VULN_DETAIL_RESPONSE, id } }]);
+          vi.stubGlobal('fetch', fetch);
+          await expect(fetchAdvisory(id)).resolves.toMatchObject({ id });
+          expect(new URL(fetch.mock.calls[0]![0]).pathname).toBe(
+            `/v1/vulns/${encodeURIComponent(id)}`,
+          );
+        },
+      );
+
+      it('returns no advisory for a 404', async () => {
+        vi.stubGlobal('fetch', mockFetch([{ status: 404, body: VULN_NOT_FOUND_RESPONSE }]));
+        await expect(fetchAdvisory(ID)).resolves.toBeNull();
+      });
+    });
+
+    it.each([
+      ['a malformed record', { vulns: [{ id: 'GHSA-x', affected: {} }] }, MALFORMED],
+      [
+        'a record without an ID',
+        { vulns: [{ summary: 'no id' }] },
+        'OSV API returned an advisory without an ID.',
+      ],
+      ['a vulns object', { vulns: {} }, 'OSV API returned a malformed query page.'],
+      [
+        'a numeric page token',
+        { vulns: [], next_page_token: 5 },
+        'OSV API returned a malformed query page.',
+      ],
+    ])('fails a package query page with %s as ServiceUnavailable', async (_case, body, message) => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(() => Promise.resolve(Response.json(body))),
+      );
+      await expect(
+        service.queryPackage('a', 'npm', '1.0.0', createMockContext()),
+      ).rejects.toMatchObject({ code: JsonRpcErrorCode.ServiceUnavailable, message });
+    });
+
+    it('fails a commit query page carrying a malformed record', async () => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(() => Promise.resolve(Response.json({ vulns: [{ id: 'GHSA-x', affected: {} }] }))),
+      );
+      await expect(
+        service.queryCommit('6879efc2c1596d11a6a6ad296f80063b558d5e0f', createMockContext()),
+      ).rejects.toMatchObject({ code: JsonRpcErrorCode.ServiceUnavailable, message: MALFORMED });
+    });
+
+    it('fails a mapped Ubuntu query page carrying a record without an ID', async () => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((url: string) =>
+          Promise.resolve(
+            Response.json(
+              new URL(url).pathname === '/v1experimental/ubuntu/binary-to-source'
+                ? { results: [{ source_names: ['openssl'] }] }
+                : { vulns: [{ summary: 'no id' }] },
+            ),
+          ),
+        ),
+      );
+      await expect(
+        service.queryPackage('libssl3', 'Ubuntu:22.04:LTS', '3.0.2-0ubuntu1', createMockContext()),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        message: 'OSV API returned an advisory without an ID.',
+      });
     });
   });
 });
