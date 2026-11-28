@@ -125,7 +125,7 @@ const PerPackageResultSchema = z.object({
     .describe(
       'Ubuntu source resolution was unavailable. A result without findings is inconclusive.',
     ),
-  vulnerable: z.boolean().describe('True if any vulnerabilities were found.'),
+  vulnerable: z.boolean().describe('True if any vulnerabilities were found. False on error.'),
   nextCursor: RowNextCursor,
   truncated: z
     .boolean()
@@ -141,8 +141,34 @@ const PerPackageResultSchema = z.object({
     .describe('Number of vulnerabilities found. 0 when not vulnerable or on error.'),
   vulns: z
     .array(BatchVulnSchema.describe('One vulnerability found for this package.'))
-    .describe('Vulnerabilities found. Empty array when clean.'),
+    .describe('Vulnerabilities found. Empty array when clean or on error.'),
 });
+
+/**
+ * Row fields a failed lookup still answers: the caller's identifier, the Ubuntu source
+ * resolution that ran before the advisory lookup, and the failure itself.
+ */
+const FAILED_ROW_FIELDS: ReadonlySet<string> = new Set([
+  'name',
+  'ecosystem',
+  'version',
+  'purl',
+  'sourceNames',
+  'sourceResolutionUnavailable',
+  'error',
+] satisfies Array<keyof z.infer<typeof PerPackageResultSchema>>);
+
+/**
+ * True when a row page path selects a field a failed lookup left unknown. Every other declared
+ * row field is withheld, so a field added later defaults to the failure; an undeclared key keeps
+ * its invalid_page_path. Field names carry no `~` or `/`, so the raw first token suffices.
+ */
+function withheldByFailure(path: string): boolean {
+  if (path === '') return false;
+  const end = path.indexOf('/', 1);
+  const field = path.slice(1, end === -1 ? undefined : end);
+  return Object.hasOwn(PerPackageResultSchema.shape, field) && !FAILED_ROW_FIELDS.has(field);
+}
 
 const BatchFullOutput = z.object({
   results: z
@@ -366,6 +392,8 @@ export function createOsvQueryBatch(serveOverCap: boolean) {
           'Packages to audit. Release-qualified Ubuntu tuples and PURLs resolve binary names to source packages. One entry per dependency. Positional: result[i] corresponds to packages[i].',
         ),
     }),
+    // OSV's own querybatch body names this list `queries`.
+    inputAliases: { queries: 'packages' },
 
     output: BatchOutput,
 
@@ -472,8 +500,7 @@ export function createOsvQueryBatch(serveOverCap: boolean) {
           });
         const result = await fetchRow(index);
         const path = match[2] ?? '';
-        if (result.lookupFailure && /^\/vulns\/(0|[1-9]\d*)(\/|$)/.test(path))
-          throw result.lookupFailure;
+        if (result.lookupFailure && withheldByFailure(path)) throw result.lookupFailure;
         const row = project(result);
         const node = resolvePointer(row, path);
         const retained = row.nextCursor === undefined ? {} : { nextCursor: row.nextCursor };

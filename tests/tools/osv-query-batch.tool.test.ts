@@ -1173,6 +1173,395 @@ describe('osvQueryBatch over a real service and stubbed OSV HTTP', () => {
       caller.abort(reason);
       await cancelled;
     });
+
+    it('returns the deadline timeout for the advisory list of a row left without a checkpoint (#62)', async () => {
+      const { stalled } = stubDeadlineFetch(false);
+      const pending = runToolContract(osvQueryBatch, {
+        packages,
+        page: { path: '/results/1/vulns' },
+      });
+      await stalled;
+      await vi.advanceTimersByTimeAsync(50_000);
+      const reply = await pending;
+      expect(reply).toMatchObject({
+        isError: true,
+        structuredContent: { error: { code: JsonRpcErrorCode.Timeout } },
+      });
+      expect(contentText(reply)).toContain('50-second deadline');
+    });
+
+    it('keeps nextCursor readable on a row that reached a checkpoint before the deadline (#62)', async () => {
+      const { stalled } = stubDeadlineFetch();
+      const pending = runToolContract(osvQueryBatch, {
+        packages,
+        page: { path: '/results/1/nextCursor' },
+      });
+      await stalled;
+      await vi.advanceTimersByTimeAsync(50_000);
+      const reply = await pending;
+      expect(reply.isError).not.toBe(true);
+      const { page, nextCursor } = osvQueryBatch.output.parse(reply.structuredContent);
+      expect(nextCursor).toEqual(expect.any(String));
+      expect(page?.text).toBe(nextCursor);
+      expect(contentText(reply)).toContain(nextCursor);
+    });
+
+    it('propagates caller cancellation during the row re-fetch behind its advisory list (#62)', async () => {
+      const { stalled } = stubDeadlineFetch(false);
+      const caller = new AbortController();
+      const reason = new DOMException('Cancelled by caller', 'AbortError');
+      const pending = osvQueryBatch.handler(
+        osvQueryBatch.input.parse({ packages, page: { path: '/results/1/vulns' } }),
+        createMockContext({ signal: caller.signal, errors: osvQueryBatch.errors }),
+      );
+      const cancelled = expect(pending).rejects.toBe(reason);
+      await stalled;
+      caller.abort(reason);
+      await cancelled;
+    });
+  });
+
+  describe('field pages under a row whose lookup failed (#62)', () => {
+    const packages = [{ name: 'a', ecosystem: 'npm', version: '1.0.0' }];
+    const failure = 'OSV could not retrieve advisory GHSA-x.';
+
+    /**
+     * Preflight `ids` for every row; `detail` answers each advisory GET; `mapping`, when set,
+     * answers the Ubuntu binary-to-source request.
+     */
+    function stubRowLookup(
+      ids = ['GHSA-x', 'GHSA-y'],
+      detail: (id: string) => Response = () => Response.json({}),
+      mapping?: unknown,
+    ) {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string) => {
+          const path = new URL(url).pathname;
+          if (mapping !== undefined && path === '/v1experimental/ubuntu/binary-to-source')
+            return Response.json(mapping);
+          if (path === '/v1/querybatch')
+            return Response.json({ results: [{ vulns: ids.map((id) => ({ id })) }] });
+          expect(path).toMatch(/^\/v1\/vulns\//);
+          return detail(decodeURIComponent(path.slice('/v1/vulns/'.length)));
+        }),
+      );
+    }
+
+    it.each([
+      '/vulns',
+      '/vulnerable',
+      '/vulnCount',
+      '/truncated',
+      '/nextCursor',
+      '/vulns/x',
+      '/vulns/00/id',
+    ])('returns the row lookup failure for /results/0%s', async (field) => {
+      stubRowLookup();
+      const reply = await runToolContract(osvQueryBatch, {
+        packages,
+        page: { path: `/results/0${field}` },
+      });
+      expect(reply).toMatchObject({
+        isError: true,
+        structuredContent: {
+          error: {
+            code: JsonRpcErrorCode.ServiceUnavailable,
+            message: failure,
+            data: { id: 'GHSA-x', status: 200 },
+          },
+        },
+      });
+      expect(contentText(reply)).toContain(failure);
+    });
+
+    it('keeps the row root, its error, and the caller identifier readable', async () => {
+      stubRowLookup();
+      const root = await runToolContract(osvQueryBatch, { packages, page: { path: '/results/0' } });
+      expect(root.isError).not.toBe(true);
+      expect(osvQueryBatch.output.parse(root.structuredContent).page?.entries).toEqual(
+        expect.arrayContaining([
+          { key: 'error', value: failure },
+          { key: 'vulns', value: [] },
+        ]),
+      );
+      expect(contentText(root)).toContain(failure);
+      const purl = 'pkg:npm/a@1.0.0';
+      const readable: Array<[Record<string, unknown>, string, string]> = [
+        [{ packages }, '/error', failure],
+        [{ packages }, '/name', 'a'],
+        [{ packages }, '/ecosystem', 'npm'],
+        [{ packages }, '/version', '1.0.0'],
+        [{ packages: [{ purl }] }, '/purl', purl],
+      ];
+      for (const [input, field, text] of readable) {
+        const reply = await runToolContract(osvQueryBatch, {
+          ...(input as { packages: typeof packages }),
+          page: { path: `/results/0${field}` },
+        });
+        expect(reply.isError).not.toBe(true);
+        expect(osvQueryBatch.output.parse(reply.structuredContent).page?.text).toBe(text);
+        expect(contentText(reply)).toContain(text);
+      }
+      const below = await runToolContract(osvQueryBatch, {
+        packages,
+        page: { path: '/results/0/name/x' },
+      });
+      expect(below).toMatchObject({
+        isError: true,
+        structuredContent: { error: { data: { reason: 'invalid_page_path' } } },
+      });
+    });
+
+    it('returns the lookup failure when continuing an advisory list the row can no longer hydrate', async () => {
+      const ids = ['GHSA-1', 'GHSA-2', 'GHSA-3', 'GHSA-4', 'GHSA-5', 'GHSA-6'];
+      let failing = false;
+      stubRowLookup(ids, (id) =>
+        Response.json(failing ? {} : { id, summary: 's'.repeat(6000), affected: [] }),
+      );
+      const first = await runToolContract(osvQueryBatch, {
+        packages,
+        page: { path: '/results/0/vulns' },
+      });
+      const { page } = osvQueryBatch.output.parse(first.structuredContent);
+      expect(page).toMatchObject({ type: 'array', total: 6, nextOffset: expect.any(Number) });
+      failing = true;
+      const continued = await runToolContract(osvQueryBatch, {
+        packages,
+        page: { path: '/results/0/vulns', offset: page!.nextOffset!, revision: page!.revision },
+      });
+      const restarted = await runToolContract(osvQueryBatch, {
+        packages,
+        page: { path: '/results/0/vulns' },
+      });
+      for (const reply of [continued, restarted]) {
+        expect(reply).toMatchObject({
+          isError: true,
+          structuredContent: {
+            error: {
+              code: JsonRpcErrorCode.ServiceUnavailable,
+              message: 'OSV could not retrieve advisory GHSA-1.',
+            },
+          },
+        });
+        expect(contentText(reply)).toContain('OSV could not retrieve advisory GHSA-1.');
+      }
+    });
+
+    it('keeps the fields of a row whose input OSV rejected', async () => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string) => {
+          expect(new URL(url).pathname).toBe('/v1/querybatch');
+          return Response.json(
+            { code: 3, message: 'error in query at index 0: invalid ecosystem' },
+            { status: 400 },
+          );
+        }),
+      );
+      const vulns = await runToolContract(osvQueryBatch, {
+        packages,
+        page: { path: '/results/0/vulns' },
+      });
+      expect(vulns.isError).not.toBe(true);
+      expect(osvQueryBatch.output.parse(vulns.structuredContent).page).toMatchObject({
+        type: 'array',
+        total: 0,
+        entries: [],
+      });
+      const vulnerable = await runToolContract(osvQueryBatch, {
+        packages,
+        page: { path: '/results/0/vulnerable' },
+      });
+      expect(vulnerable.isError).not.toBe(true);
+      expect(osvQueryBatch.output.parse(vulnerable.structuredContent).page?.entries).toEqual([
+        { key: '', value: false },
+      ]);
+    });
+
+    it.each([
+      [
+        'mapped',
+        { results: [{ source_names: ['openssl'] }] },
+        '/sourceNames',
+        { type: 'array', total: 1, entries: [{ key: '0', value: 'openssl' }] },
+      ],
+      [
+        'unavailable',
+        { results: [] },
+        '/sourceResolutionUnavailable',
+        { type: 'scalar', total: 1, entries: [{ key: '', value: true }] },
+      ],
+    ])(
+      'keeps the %s Ubuntu source resolution of a row whose advisory lookup failed',
+      async (_resolution, mapping, field, expected) => {
+        const ubuntu = [
+          { name: 'libssl3', ecosystem: 'Ubuntu:22.04:LTS', version: '3.0.2-0ubuntu1' },
+        ];
+        stubRowLookup(['GHSA-x'], () => Response.json({}), mapping);
+        const vulns = await runToolContract(osvQueryBatch, {
+          packages: ubuntu,
+          page: { path: '/results/0/vulns' },
+        });
+        expect(vulns).toMatchObject({
+          isError: true,
+          structuredContent: {
+            error: { code: JsonRpcErrorCode.ServiceUnavailable, message: failure },
+          },
+        });
+        const reply = await runToolContract(osvQueryBatch, {
+          packages: ubuntu,
+          page: { path: `/results/0${field}` },
+        });
+        expect(reply.isError).not.toBe(true);
+        expect(osvQueryBatch.output.parse(reply.structuredContent).page).toMatchObject(expected);
+        expect(contentText(reply)).toContain(JSON.stringify(expected.entries[0]));
+      },
+    );
+
+    it('returns the preflight failure for the advisory list of a row /v1/querybatch misanswered', async () => {
+      const message = 'OSV API returned a malformed or misaligned batch response.';
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string) => {
+          expect(new URL(url).pathname).toBe('/v1/querybatch');
+          return Response.json({ results: [] });
+        }),
+      );
+      const scan = await runToolContract(osvQueryBatch, { packages });
+      expect(scan.structuredContent).toMatchObject({ results: [{ error: message, vulns: [] }] });
+      expect(contentText(scan)).toContain(message);
+      const reply = await runToolContract(osvQueryBatch, {
+        packages,
+        page: { path: '/results/0/vulns' },
+      });
+      expect(reply).toMatchObject({
+        isError: true,
+        structuredContent: {
+          error: { code: JsonRpcErrorCode.ServiceUnavailable, message, data: { status: 200 } },
+        },
+      });
+      expect(contentText(reply)).toContain(message);
+    });
+
+    it('fails the row when advisory hydration serves another advisory for the requested ID', async () => {
+      stubRowLookup(['GHSA-x'], () =>
+        Response.json({ id: 'GHSA-other', summary: 'other advisory', affected: [] }),
+      );
+      const scan = await runToolContract(osvQueryBatch, { packages });
+      expect(scan.structuredContent).toMatchObject({
+        results: [{ error: failure, vulnerable: false, vulns: [] }],
+        summary: { errorRows: [0], vulnerableRows: [] },
+      });
+      const reply = await runToolContract(osvQueryBatch, {
+        packages,
+        page: { path: '/results/0/vulns' },
+      });
+      expect(reply).toMatchObject({
+        isError: true,
+        structuredContent: {
+          error: {
+            code: JsonRpcErrorCode.ServiceUnavailable,
+            message: failure,
+            data: { id: 'GHSA-x', status: 200 },
+          },
+        },
+      });
+      for (const result of [scan, reply]) {
+        expect(contentText(result)).toContain(failure);
+        expect(JSON.stringify(result)).not.toContain('GHSA-other');
+      }
+    });
+  });
+
+  describe('queries alias for packages (#64)', () => {
+    const packages = [{ name: 'lodash', ecosystem: 'npm', version: '4.17.20' }];
+    /** Arguments as a caller sends them, before the framework applies the alias. */
+    const raw = (args: Record<string, unknown>) => args as z.input<typeof osvQueryBatch.input>;
+
+    it('sends the same OSV requests and returns the same result as packages, row pages included', async () => {
+      const bodies = captureOsvQueries([loadOsvRecord('GHSA-29mw-wpgm-hmr9')]);
+      for (const page of [undefined, { path: '/results' }]) {
+        const canonical = await runToolContract(osvQueryBatch, {
+          packages,
+          ...(page && { page }),
+        });
+        const sent = bodies.splice(0);
+        expect(sent).toEqual([
+          { package: { name: 'lodash', ecosystem: 'npm' }, version: '4.17.20' },
+        ]);
+        const aliased = await runToolContract(
+          osvQueryBatch,
+          raw({ queries: packages, ...(page && { page }) }),
+        );
+        expect(aliased.isError).not.toBe(true);
+        expect(bodies.splice(0)).toEqual(sent);
+        expect(aliased.structuredContent).toEqual(canonical.structuredContent);
+        expect(aliased.content).toEqual(canonical.content);
+      }
+    });
+
+    it('rejects queries sent beside packages before any OSV request', async () => {
+      const fetchSpy = vi.fn();
+      vi.stubGlobal('fetch', fetchSpy);
+      const reply = await runToolContract(osvQueryBatch, raw({ packages, queries: packages }));
+      const hint = 'queries is an alias of packages; send one of them, not both.';
+      expect(reply).toMatchObject({
+        isError: true,
+        structuredContent: {
+          error: {
+            code: JsonRpcErrorCode.InvalidParams,
+            data: { recovery: { hint: expect.stringContaining(hint) } },
+          },
+        },
+      });
+      expect(contentText(reply)).toContain(hint);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it("rejects OSV's nested package element under queries before any OSV request", async () => {
+      const fetchSpy = vi.fn();
+      vi.stubGlobal('fetch', fetchSpy);
+      const reply = await runToolContract(
+        osvQueryBatch,
+        raw({ queries: [{ package: { name: 'axios', ecosystem: 'npm' }, version: '0.21.1' }] }),
+      );
+      const { error } = reply.structuredContent as {
+        error: {
+          code: number;
+          data: { issues: Array<{ path: Array<string | number> }>; recovery: { hint: string } };
+        };
+      };
+      expect(reply.isError).toBe(true);
+      expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(error.data.issues.length).toBeGreaterThan(0);
+      for (const issue of error.data.issues)
+        expect(issue.path.slice(0, 2)).toEqual(['packages', 0]);
+      expect(error.data.recovery.hint).toContain('Validated queries as packages.');
+      expect(contentText(reply)).toContain('Validated queries as packages.');
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it('advertises packages alone; the alias never reaches the input schema yet still validates as packages', async () => {
+      const { jsonSchema } = osvQueryBatch.input['~standard'] as unknown as {
+        jsonSchema: { input: (options: { target: string }) => Record<string, unknown> };
+      };
+      const schema = jsonSchema.input({ target: 'draft-2020-12' }) as {
+        properties: Record<string, unknown>;
+        required: string[];
+      };
+      expect(Object.keys(schema.properties)).toEqual(['page', 'packages']);
+      expect(schema.required).toEqual(['packages']);
+      expect(JSON.stringify(schema)).not.toContain('queries');
+      const bodies = captureOsvQueries([]);
+      const reply = await runToolContract(osvQueryBatch, raw({ queries: packages }));
+      expect(reply.isError).not.toBe(true);
+      expect(reply.structuredContent).toMatchObject({ results: [{ name: 'lodash', error: null }] });
+      expect(contentText(reply)).toContain('`lodash` @ `4.17.20` (npm) — clean');
+      expect(bodies).toEqual([
+        { package: { name: 'lodash', ecosystem: 'npm' }, version: '4.17.20' },
+      ]);
+    });
   });
 
   it('limits real upstream requests to selected and emitted row-page indices', async () => {
@@ -1409,6 +1798,43 @@ describe('osvQueryBatch over a real service and stubbed OSV HTTP', () => {
       const text = contentText(result);
       expect(text).toContain('### `lodash` @ `4.17.20` (npm)');
       expect(text).toContain('`openssl` @ `1.0.0` (Rocky Linux)');
+    });
+  });
+
+  describe('bare package-manager ecosystem names (#65)', () => {
+    it('queries a cargo row as crates.io and echoes crates.io on both surfaces', async () => {
+      const bodies = captureOsvQueries([
+        {
+          id: 'RUSTSEC-2020-0071',
+          affected: [
+            {
+              package: { name: 'time', ecosystem: 'crates.io' },
+              ranges: [{ type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '0.2.23' }] }],
+            },
+          ],
+        },
+      ]);
+      const result = await runToolContract(osvQueryBatch, {
+        packages: [{ name: 'time', ecosystem: 'cargo', version: '0.1.44' }],
+      });
+
+      expect(bodies).toEqual([
+        { package: { name: 'time', ecosystem: 'crates.io' }, version: '0.1.44' },
+      ]);
+      expect(result.structuredContent).toMatchObject({
+        results: [
+          {
+            name: 'time',
+            ecosystem: 'crates.io',
+            vulnCount: 1,
+            error: null,
+            vulns: [{ id: 'RUSTSEC-2020-0071', fixedVersions: ['0.2.23'] }],
+          },
+        ],
+      });
+      const text = contentText(result);
+      expect(text).toContain('### `time` @ `0.1.44` (crates.io)');
+      expect(text).not.toContain('(cargo)');
     });
   });
 });
