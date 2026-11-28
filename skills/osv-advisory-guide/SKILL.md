@@ -4,7 +4,7 @@ description: Use osv_* tools to audit resolved dependencies or Git commits, retr
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.3"
+  version: "1.4"
 ---
 
 ## Scope
@@ -17,7 +17,7 @@ Take advisory IDs from `osv_query_package`, `osv_query_batch`, or `osv_query_com
 
 Page paths and revisions come from the response being retrieved. Batch row indexes refer to the original input order, including failed rows.
 
-Take the release from the audited system or SBOM. `Alpine:v3.17` and `distro=alpine-3.17.3` select the same branch. Debian PURLs can use a known release or codename such as `debian-12` or `bookworm`. Use a numeric Ubuntu PURL qualifier such as `ubuntu-22.04` to select `Ubuntu:22.04`.
+Take the release from the audited system or SBOM. `Alpine:v3.17` and `distro=alpine-3.17.3` select the same branch. Debian PURLs can use a release, point release, or codename such as `debian-12`, `debian-12.4`, or `bookworm`. Use a numeric Ubuntu PURL qualifier such as `ubuntu-22.04` to select `Ubuntu:22.04`.
 
 For Ubuntu binaries, pass the installed name, version, and release, including its Pro or LTS scope. OSV indexes advisories by source package. A binary can map to several sources on one release and a single source on another. If source resolution is unavailable, record the audit as incomplete even when the supplied name returns no findings. In a batch, `summary.sourceResolutionUnavailableRowRanges` identifies the rows to retry by their original indices.
 
@@ -42,7 +42,7 @@ If `summary.nextInputOffset` is set, the scan processed only the prefix. Slice t
 
 ## Workflows
 
-**Retrieve an oversized result.** Repeat the original tool input with the announced `overflow.page`. Continue the same path using the returned next offset and revision until the next offset is null. Retrieve each deferred child separately from offset zero without the parent's revision. Reuse the announced advisory ID for package advisory pages. Do not pass an output page object back as a request. A stale revision requires restarting that node without a revision; pages are fresh lookups, not a historical snapshot.
+**Retrieve an oversized result.** Repeat the original tool input with the announced `overflow.page`. Continue the same path using the returned next offset and revision until the next offset is null. Retrieve each deferred child separately from offset zero without the parent's revision. Reuse the announced advisory ID for package advisory pages. A lookup error on a batch row's field page, other than `stale_page_revision`, means the row is unchecked, not clean: retry the same path. Do not pass an output page object back as a request. A stale revision requires restarting that node without a revision; pages are fresh lookups, not a historical snapshot.
 
 **Resume OSV matching.** Pass `nextCursor` as `cursor` with the same package identifier or commit. For a batch row, resume with `osv_query_package` and that row's original identifier. Repeat the input cursor when retrieving fields from a resumed reply. An empty terminal resume confirms exhaustion of that continuation.
 

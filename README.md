@@ -46,7 +46,7 @@ Vulnerability data from OSV.dev, the open-source vulnerability database. Query a
 ### `osv_query_package` <sub>tool</sub>
 
 - Provide `name`, `ecosystem`, and `version`, or a `purl` such as `pkg:pypi/jinja2@3.1.4`. Known ecosystem bases normalize case (`pypi` → `PyPI`); release and repository suffixes retain their spelling. A PURL needs exactly one version: embedded in the URL or supplied separately. Versions are exact, never ranges
-- Alpine needs a release branch, such as `Alpine:v3.17` or `distro=alpine-3.17.3` in a PURL. Debian PURLs accept known releases or codenames, with an optional `debian-` prefix. Numeric Ubuntu PURL qualifiers such as `distro=ubuntu-22.04.1` select the release `Ubuntu:22.04`
+- Alpine needs a release branch, such as `Alpine:v3.17` or `distro=alpine-3.17.3` in a PURL. Debian PURLs accept a release (`12`), a point release (`12.4`), or a codename, with an optional `debian-` prefix. Releases before 7 carry a minor number (`3.1`, `4.0`): a bare `4`, `5`, or `6` selects `4.0`, `5.0`, or `6.0`, and a bare `1`, `2`, or `3` is rejected because it names several releases. Numeric Ubuntu PURL qualifiers such as `distro=ubuntu-22.04.1` select the release `Ubuntu:22.04`
 - For a release-qualified Ubuntu query, supply the installed binary name and version. Both package tools look up the source packages OSV indexes for that release. For example, `libssl3` on `Ubuntu:22.04:LTS` resolves to `openssl`. A fallback lookup covers only the supplied name and marks coverage incomplete. A mapping rate limit or exhausted deadline requires a retry
 - Maven needs `groupId:artifactId` (a single `groupId/artifactId` slash normalizes). Composer PURLs map to Packagist; an optional `repository_url` keeps repository scope
 - Unsupported ecosystem-specific constraints fail as `invalid_version`; npm/crates.io exact pins with `=` or `==` normalize to the installed version
@@ -65,7 +65,7 @@ Vulnerability data from OSV.dev, the open-source vulnerability database. Query a
 - `vulnerableRows`, `errorRows`, and `truncatedRows` in `summary` retain original zero-based indices even when the preview omits those rows. Lists can overlap; retrieve a row with `/results/<index>`
 - `summary.sourceResolutionUnavailableRowRanges` identifies rows checked under their supplied Ubuntu names after a mapping failure. For example, `0,3-5` means rows 0, 3, 4, and 5. Those rows are excluded from `cleanCount`
 - Resume a row through `osv_query_package` with its original identifier and `nextCursor` as `cursor`
-- If a nested advisory page returns a timeout or upstream error, retry the same path. You can also retrieve `/results/<index>/error` for the row diagnostic
+- If a row's field page (`/results/<index>/vulns` or any other derived field) returns a timeout or upstream error, retry the same path; the row is unchecked, not clean. You can also retrieve `/results/<index>/error` for the row diagnostic
 
 ---
 
@@ -89,7 +89,7 @@ Vulnerability data from OSV.dev, the open-source vulnerability database. Query a
 ### `osv_list_ecosystems` <sub>tool</sub>
 
 - No input; returns the `ecosystems` strings the query tools accept, plus a `note` with the date the list was last checked against OSV.dev
-- Returns canonical spellings. Query tools normalize known base names case-insensitively and forward unknown names to OSV.dev; release and repository suffixes remain unchanged
+- Returns canonical spellings. Query tools normalize known base names case-insensitively and forward unknown names to OSV.dev; release and repository suffixes remain unchanged. The bare names `cargo` and `crates` also resolve to `crates.io`, `composer` to `Packagist`, and `python` to `PyPI` (any case, no suffix), in both `osv_query_package` and `osv_query_batch`
 
 ## Features
 
