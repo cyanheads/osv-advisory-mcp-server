@@ -200,7 +200,7 @@ Every advisory record is parsed through one schema (`RawOsvVulnerabilitySchema` 
 - **Every field optional except `id`** — OSV omits fields freely across databases, and a missing field stays absent in the output. `null` is accepted only where normalization already coalesces it.
 - **Free-form metadata passes by reference** — an affected entry's `ecosystem_specific` and `database_specific`, and a range's `database_specific`, keep their nested keys, including own `__proto__` keys, unparsed.
 - **Root `database_specific.cwe_ids` and `.severity` read as absent when OSV serves another type** — the OSV schema leaves `database_specific` free-form, so a record using those keys differently is not malformed.
-- **A `severity` entry without its `type` or `score` reads as absent**, at record level and on an affected entry — the OSV schema requires both, but one unreadable entry does not make the advisory unreadable: failing the record would drop it from a batch row, while the record's other severity sources can still label it.
+- **A `severity` entry without its `type` or `score` reads as absent**, at record level and on an affected entry — the OSV schema requires both, but OSV serves Ubuntu records whose entry carries only a score (`UBUNTU-CVE-2025-46336` pairs a CVSS vector with `{"score":"medium"}`); failing the record would drop a live advisory from a batch row, while the record's other severity sources can still label it.
 - **ID echo on `GET /v1/vulns/{id}`** — a 200 whose `id` differs from the requested one, or has none, fails as `OSV could not retrieve advisory <id>.`, so another advisory is never returned as the one asked for. The same check covers package `page.advisoryId` and batch hydration.
 
 ### Advisory relationships and affected metadata

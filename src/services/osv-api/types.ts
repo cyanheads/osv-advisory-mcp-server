@@ -17,9 +17,9 @@ import { z } from '@cyanheads/mcp-ts-core';
 const RawOsvSeveritySchema = z.object({ type: z.string(), score: z.string() });
 
 /**
- * Severity entries normalization can read. The OSV schema requires `type` and `score`; an entry
- * missing either reads as absent instead of failing the record, whose other severity sources
- * can still label it.
+ * Severity entries normalization can read. The OSV schema requires `type` and `score`, but OSV
+ * serves entries missing one (`UBUNTU-CVE-2025-46336` carries `{"score":"medium"}` beside a
+ * CVSS entry), so such an entry reads as absent instead of failing the record.
  */
 const RawOsvSeverityListSchema = z
   .array(RawOsvSeveritySchema.optional().catch(undefined))

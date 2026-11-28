@@ -1249,7 +1249,7 @@ describe('OsvApiService', () => {
         'free-form database_specific keys of another type',
         { database_specific: { severity: 3, cwe_ids: 'CWE-79' } },
       ],
-      // The OSV schema requires both keys; an entry missing one is dropped, not fatal.
+      // OSV serves Ubuntu records whose severity entry has a score and no type (UBUNTU-CVE-2025-46336).
       ['record severity without a type', { severity: [{ score: 'medium' }] }],
       ['record severity without a score', { severity: [{ type: 'CVSS_V3' }] }],
       [
