@@ -1052,4 +1052,216 @@ describe('osvQueryPackage over a real service and stubbed OSV HTTP', () => {
       expect(bodies[0]?.package).toEqual({ name: 'openssl', ecosystem: 'Rocky Linux' });
     });
   });
+
+  describe('name key aliases (#64)', () => {
+    const CANONICAL = { ecosystem: 'npm', name: 'lodash', version: '4.17.20' };
+
+    it.each(['package', 'package_name'])(
+      'sends %s as name with the same OSV request, result and advisory page',
+      async (key) => {
+        const record = loadOsvRecord('GHSA-29mw-wpgm-hmr9');
+        const bodies = captureOsvQueries([record]);
+        const aliased = { ecosystem: 'npm', [key]: 'lodash', version: '4.17.20' };
+        const page = { advisoryId: record.id, path: '/fixedVersions' };
+        const expected = await runToolContract(osvQueryPackage, CANONICAL);
+        const reply = await runToolContract(osvQueryPackage, aliased);
+        expect(reply.isError).not.toBe(true);
+        expect(reply.structuredContent).toEqual(expected.structuredContent);
+        expect(reply.content).toEqual(expected.content);
+        expect(contentText(reply)).toContain('**Package:** `lodash` @ `4.17.20` (npm)');
+        const expectedPage = await runToolContract(osvQueryPackage, { ...CANONICAL, page });
+        const aliasedPage = await runToolContract(osvQueryPackage, { ...aliased, page });
+        expect(aliasedPage.structuredContent).toEqual(expectedPage.structuredContent);
+        expect(aliasedPage.content).toEqual(expectedPage.content);
+        expect(bodies).toEqual([
+          { package: { name: 'lodash', ecosystem: 'npm' }, version: '4.17.20' },
+          { package: { name: 'lodash', ecosystem: 'npm' }, version: '4.17.20' },
+        ]);
+      },
+    );
+
+    it.each([
+      [
+        { ...CANONICAL, package: 'lodash' },
+        'package is an alias of name; send one of them, not both.',
+      ],
+      [
+        { package: { name: 'lodash', ecosystem: 'npm' }, version: '4.17.20' },
+        'Validated package as name.',
+      ],
+    ])('rejects %j before any request', async (args, hint) => {
+      const fetchSpy = vi.fn();
+      vi.stubGlobal('fetch', fetchSpy);
+      const reply = await runToolContract(osvQueryPackage, args);
+      expect(reply.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.InvalidParams,
+          data: { reason: 'invalid_arguments', recovery: { hint: expect.stringContaining(hint) } },
+        },
+      });
+      expect(contentText(reply)).toContain(hint);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it('advertises the canonical keys alone and still validates each alias as name', async () => {
+      expect(osvQueryPackage.inputAliases).toEqual({ package: 'name', package_name: 'name' });
+      const schema = osvQueryPackage.input['~standard'].jsonSchema.input({
+        target: 'draft-2020-12',
+      }) as { properties: Record<string, unknown>; required?: string[] };
+      expect(Object.keys(schema.properties)).toEqual([
+        'name',
+        'ecosystem',
+        'version',
+        'purl',
+        'page',
+        'cursor',
+      ]);
+      expect(schema.required).toBeUndefined();
+      const bodies = captureOsvQueries([]);
+      for (const key of ['package', 'package_name']) {
+        const reply = await runToolContract(osvQueryPackage, {
+          ecosystem: 'npm',
+          [key]: 'lodash',
+          version: '4.17.20',
+        });
+        expect(reply.isError).not.toBe(true);
+        expect(reply.structuredContent).toMatchObject({ queryMeta: { package: 'lodash' } });
+        expect(contentText(reply)).toContain('**Package:** `lodash` @ `4.17.20` (npm)');
+      }
+      expect(bodies).toEqual([
+        { package: { name: 'lodash', ecosystem: 'npm' }, version: '4.17.20' },
+        { package: { name: 'lodash', ecosystem: 'npm' }, version: '4.17.20' },
+      ]);
+    });
+  });
+
+  describe('bare package-manager ecosystem names (#65)', () => {
+    const records: RawOsvVulnerability[] = ['GHSA-wcg3-cvx6-7396', 'RUSTSEC-2020-0071'].map(
+      (id) => ({
+        id,
+        affected: [
+          {
+            package: { name: 'time', ecosystem: 'crates.io' },
+            ranges: [{ type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '0.2.23' }] }],
+          },
+        ],
+      }),
+    );
+
+    it('queries a cargo tuple as crates.io and echoes crates.io on both surfaces', async () => {
+      const bodies = captureOsvQueries(records);
+      const expected = await runToolContract(osvQueryPackage, {
+        name: 'time',
+        ecosystem: 'crates.io',
+        version: '0.1.44',
+      });
+      const reply = await runToolContract(osvQueryPackage, {
+        name: 'time',
+        ecosystem: 'Cargo',
+        version: '0.1.44',
+      });
+      expect(reply.structuredContent).toEqual(expected.structuredContent);
+      expect(reply.structuredContent).toMatchObject({
+        queryMeta: { ecosystem: 'crates.io', vulnCount: 2 },
+        vulns: [{ id: 'GHSA-wcg3-cvx6-7396' }, { id: 'RUSTSEC-2020-0071' }],
+      });
+      expect(contentText(reply)).toContain('**Package:** `time` @ `0.1.44` (crates.io)');
+      expect(contentText(reply)).toContain('RUSTSEC-2020-0071');
+      expect(bodies).toEqual([
+        { package: { name: 'time', ecosystem: 'crates.io' }, version: '0.1.44' },
+        { package: { name: 'time', ecosystem: 'crates.io' }, version: '0.1.44' },
+      ]);
+    });
+
+    it.each(['cargo:foo', 'deb', 'rpm'])(
+      'forwards %s unchanged and keeps the invalid_ecosystem rejection',
+      async (ecosystem) => {
+        const bodies: unknown[] = [];
+        vi.stubGlobal(
+          'fetch',
+          vi.fn((_url: unknown, init?: RequestInit) => {
+            bodies.push(JSON.parse(String(init?.body)));
+            return Promise.resolve(
+              Response.json({ code: 3, message: 'invalid ecosystem' }, { status: 400 }),
+            );
+          }),
+        );
+        const reply = await runToolContract(osvQueryPackage, {
+          name: 'time',
+          ecosystem,
+          version: '0.1.44',
+        });
+        expect(reply.structuredContent).toMatchObject({
+          error: {
+            message: `Ecosystem "${ecosystem}" is not recognized by OSV.`,
+            data: { reason: 'invalid_ecosystem' },
+          },
+        });
+        expect(contentText(reply)).toContain(`Ecosystem "${ecosystem}" is not recognized by OSV.`);
+        expect(bodies).toEqual([{ package: { name: 'time', ecosystem }, version: '0.1.44' }]);
+      },
+    );
+  });
+
+  describe('selected advisory page (page.advisoryId)', () => {
+    const tuple = { name: 'lodash', ecosystem: 'npm', version: '4.17.20' };
+
+    it('fetches a whitespace-padded advisory ID by its trimmed form', async () => {
+      const record = loadOsvRecord('GHSA-29mw-wpgm-hmr9');
+      stubOsvApi({ vuln: record });
+      const reply = await runToolContract(osvQueryPackage, {
+        ...tuple,
+        page: { advisoryId: ` ${record.id}\t`, path: '/fixedVersions' },
+      });
+      expect(reply.isError).not.toBe(true);
+      expect(osvQueryPackage.output.parse(reply.structuredContent).page).toMatchObject({
+        path: '/fixedVersions',
+        entries: [{ key: '0', value: '4.17.21' }],
+      });
+      expect(vi.mocked(fetch).mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
+        `/v1/vulns/${record.id}`,
+      ]);
+    });
+
+    it('fails ServiceUnavailable on both surfaces when OSV serves another advisory for the ID', async () => {
+      const record = loadOsvRecord('GHSA-29mw-wpgm-hmr9');
+      stubOsvApi({ vuln: { ...record, id: 'GHSA-other' } });
+      const reply = await runToolContract(osvQueryPackage, {
+        ...tuple,
+        page: { advisoryId: record.id, path: '/fixedVersions' },
+      });
+      const message = `OSV could not retrieve advisory ${record.id}.`;
+      expect(reply).toMatchObject({
+        isError: true,
+        structuredContent: { error: { code: JsonRpcErrorCode.ServiceUnavailable, message } },
+      });
+      expect(contentText(reply)).toContain(message);
+    });
+
+    it('checks the 1,024-character limit before trimming', async () => {
+      const fetchSpy = vi.fn();
+      vi.stubGlobal('fetch', fetchSpy);
+      const padded = await runToolContract(osvQueryPackage, {
+        ...tuple,
+        page: { advisoryId: ` ${'A'.repeat(1023)} `, path: '/id' },
+      });
+      expect(expectSingleArgumentIssue(padded, ['page', 'advisoryId'])).toMatch(
+        /<=1024 characters/,
+      );
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      const id = 'A'.repeat(1024);
+      stubOsvApi({ vuln: { id, affected: [] } });
+      const reply = await runToolContract(osvQueryPackage, {
+        ...tuple,
+        page: { advisoryId: id, path: '/id' },
+      });
+      expect(reply.isError).not.toBe(true);
+      expect(osvQueryPackage.output.parse(reply.structuredContent).page?.text).toBe(id);
+      expect(contentText(reply)).toContain(id);
+      expect(vi.mocked(fetch).mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
+        `/v1/vulns/${id}`,
+      ]);
+    });
+  });
 });

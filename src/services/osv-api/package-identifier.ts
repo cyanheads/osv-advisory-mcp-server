@@ -64,18 +64,23 @@ const ECOSYSTEMS: Record<string, string> = {
   'apk/dhi': 'Docker Hardened Images',
   'deb/dhi': 'Docker Hardened Images',
 };
-const DEBIAN_VERSIONS = new Map([
+/**
+ * Debian releases by codename, numbered as distro-info-data numbers them: the
+ * `Debian:<release>` suffixes OSV's Debian converters write. Releases before 7 keep a
+ * minor component (`4.0`); later releases are a bare major (`12`).
+ */
+const DEBIAN_RELEASES = new Map([
   ['buzz', '1.1'],
   ['rex', '1.2'],
   ['bo', '1.3'],
-  ['hamm', '2'],
+  ['hamm', '2.0'],
   ['slink', '2.1'],
   ['potato', '2.2'],
-  ['woody', '3'],
+  ['woody', '3.0'],
   ['sarge', '3.1'],
-  ['etch', '4'],
-  ['lenny', '5'],
-  ['squeeze', '6'],
+  ['etch', '4.0'],
+  ['lenny', '5.0'],
+  ['squeeze', '6.0'],
   ['wheezy', '7'],
   ['jessie', '8'],
   ['stretch', '9'],
@@ -86,7 +91,41 @@ const DEBIAN_VERSIONS = new Map([
   ['forky', '14'],
   ['duke', '15'],
 ]);
-const DEBIAN_RELEASES = new Set(DEBIAN_VERSIONS.values());
+const DEBIAN_RELEASE_NUMBERS = new Set(DEBIAN_RELEASES.values());
+/** Each major to the releases carrying it: `4` → `4.0`, `2` → `2.0`, `2.1`, `2.2`. */
+const DEBIAN_MAJORS = new Map<string, string[]>();
+for (const release of DEBIAN_RELEASE_NUMBERS) {
+  const major = release.split('.')[0] ?? release;
+  DEBIAN_MAJORS.set(major, [...(DEBIAN_MAJORS.get(major) ?? []), release]);
+}
+
+/**
+ * The release a lowercased Debian distro qualifier without its `debian-` prefix selects:
+ * a codename, a release, a release plus one numeric point component (`12.4`, `6.0.10`),
+ * or a bare major that only one release carries (`4` → `4.0`; `2` names three).
+ */
+function debianRelease(value: string): string | undefined {
+  const named = DEBIAN_RELEASES.get(value);
+  if (named !== undefined) return named;
+  if (DEBIAN_RELEASE_NUMBERS.has(value)) return value;
+  const owners = DEBIAN_MAJORS.get(value);
+  if (owners?.length === 1) return owners[0];
+  const dot = value.lastIndexOf('.');
+  if (dot <= 0 || !numericIdentifier(value.slice(dot + 1))) return undefined;
+  const release = value.slice(0, dot);
+  return DEBIAN_RELEASE_NUMBERS.has(release) ? release : undefined;
+}
+
+/**
+ * The release OSV's own PURL parser reads from a lowercased distro qualifier
+ * (google/osv.dev go/purl/ecosystem_debian.go): a codename becomes its release without a
+ * `.0` minor, so `etch` reads as `4`, and any other value is read as written.
+ */
+function osvDebianRelease(folded: string): string {
+  const release = DEBIAN_RELEASES.get(folded);
+  if (release === undefined) return folded;
+  return release.endsWith('.0') ? release.slice(0, -'.0'.length) : release;
+}
 
 /** OSV accepts leading zeros in exact numeric components for npm and crates.io. */
 function numericIdentifier(value: string): boolean {
@@ -232,18 +271,26 @@ export function resolvePackage(input: PackageIdentifier): ResolvedPackage {
   let wirePurl = input.purl;
   if (ecosystem === 'Debian' && distro) {
     const folded = distro.toLowerCase();
-    const prefixed = folded.startsWith('debian-');
-    const release = prefixed ? folded.slice('debian-'.length) : folded;
-    const canonical = DEBIAN_VERSIONS.get(release) ?? release;
-    if (!DEBIAN_RELEASES.has(canonical)) {
+    const value = folded.startsWith('debian-') ? folded.slice('debian-'.length) : folded;
+    const release = debianRelease(value);
+    // A bare major several releases carry (`2`) names them, so the hint never points elsewhere.
+    const candidates = release === undefined ? DEBIAN_MAJORS.get(value) : undefined;
+    if (candidates !== undefined && candidates.length > 1) {
       throw validationError(
-        'Provide a Debian major release or codename, such as debian-12 or bookworm, or use a release-qualified tuple such as Debian:12.',
+        `Debian ${value} names several releases (${candidates.join(', ')}). Provide one of them, a point release of it, or its codename, or use a release-qualified tuple such as Debian:${candidates[0]}.`,
         { reason: 'invalid_debian_distro' },
       );
     }
-    ecosystem += `:${canonical}`;
-    if (prefixed) {
-      parsed.qualifiers = { ...parsed.qualifiers, distro: canonical };
+    if (release === undefined) {
+      throw validationError(
+        'Provide a Debian release, point release, or codename, such as debian-12, debian-12.4, or bookworm, or use a release-qualified tuple such as Debian:12.',
+        { reason: 'invalid_debian_distro' },
+      );
+    }
+    ecosystem += `:${release}`;
+    // Rewrite only qualifiers OSV would read as another release, keeping existing cursors valid.
+    if (osvDebianRelease(folded) !== release) {
+      parsed.qualifiers = { ...parsed.qualifiers, distro: release };
       wirePurl = parsed.toString();
     }
   }

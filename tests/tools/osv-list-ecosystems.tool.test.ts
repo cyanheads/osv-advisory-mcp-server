@@ -6,7 +6,7 @@
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it } from 'vitest';
 import { osvListEcosystems } from '@/mcp-server/tools/definitions/osv-list-ecosystems.tool.js';
-import { SUPPORTED_ECOSYSTEMS } from '@/services/osv-api/ecosystem-catalog.js';
+import { canonicalEcosystem, SUPPORTED_ECOSYSTEMS } from '@/services/osv-api/ecosystem-catalog.js';
 
 describe('osvListEcosystems', () => {
   it('returns all supported ecosystems', async () => {
@@ -86,6 +86,26 @@ describe('osvListEcosystems', () => {
       expect(text).toMatch(/accept/i);
       expect(text).toContain('Alpine:v3.17');
       expect(text).toContain('Preserve suffix spelling.');
+    }
+  });
+
+  it('keeps bare package-manager names off the list and mapped to listed ecosystems', async () => {
+    const { ecosystems } = await osvListEcosystems.handler({}, createMockContext());
+    // A listed name always folds to itself, so a new catalog entry never hides behind a mapping.
+    for (const ecosystem of ecosystems) {
+      expect(canonicalEcosystem(ecosystem.toLowerCase())).toBe(ecosystem);
+      expect(canonicalEcosystem(ecosystem.toUpperCase())).toBe(ecosystem);
+    }
+    const folded = ecosystems.map((ecosystem) => ecosystem.toLowerCase());
+    for (const [name, ecosystem] of [
+      ['cargo', 'crates.io'],
+      ['crates', 'crates.io'],
+      ['composer', 'Packagist'],
+      ['python', 'PyPI'],
+    ] as const) {
+      expect(folded).not.toContain(name);
+      expect(ecosystems).toContain(ecosystem);
+      expect(canonicalEcosystem(name)).toBe(ecosystem);
     }
   });
 

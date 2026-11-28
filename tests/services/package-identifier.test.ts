@@ -41,8 +41,32 @@ describe('OSV wire package coordinates', () => {
     ['rubygems', 'RubyGems'],
     ['debian:11', 'Debian:11'],
     ['ubuntu:Pro:22.04:LTS', 'Ubuntu:Pro:22.04:LTS'],
+    ['cargo', 'crates.io'],
+    ['Cargo', 'crates.io'],
+    ['crates', 'crates.io'],
+    ['CRATES', 'crates.io'],
+    ['composer', 'Packagist'],
+    ['Composer', 'Packagist'],
+    ['python', 'PyPI'],
+    ['PYTHON', 'PyPI'],
+    ['cargo:foo', 'cargo:foo'],
+    ['Python:3.12', 'Python:3.12'],
+    ['deb', 'deb'],
+    ['rpm', 'rpm'],
   ])('canonicalizes %s', (ecosystem, canonical) => {
-    expect(resolvePackage({ name: 'example', ecosystem, version: '1' }).ecosystem).toBe(canonical);
+    expect(resolvePackage({ name: 'example', ecosystem, version: '1.0.0' }).ecosystem).toBe(
+      canonical,
+    );
+  });
+
+  it.each([
+    ['cargo', '0.1'],
+    ['CRATES', '^0.1.44'],
+    ['python', '>=3.2.0'],
+  ])('validates a bare %s name against its mapped ecosystem', (ecosystem, version) => {
+    expect(() => resolvePackage({ name: 'example', ecosystem, version })).toThrow(
+      expect.objectContaining({ data: expect.objectContaining({ reason: 'invalid_version' }) }),
+    );
   });
 
   it('validates versions against the canonical ecosystem', () => {
@@ -83,6 +107,93 @@ describe('OSV wire package coordinates', () => {
     expect(packageBody(resolved)).toEqual({
       package: { purl: 'pkg:deb/debian/openssl@3.0.8-1?arch=source&distro=12' },
     });
+  });
+
+  // `wire` is the distro the outbound PURL carries; null keeps the caller's PURL byte for byte.
+  it.each([
+    ['12', 'Debian:12', null],
+    ['bookworm', 'Debian:12', null],
+    ['Bookworm', 'Debian:12', null],
+    ['debian-12', 'Debian:12', '12'],
+    ['DEBIAN-Bookworm', 'Debian:12', '12'],
+    ['wheezy', 'Debian:7', null],
+    ['sarge', 'Debian:3.1', null],
+    ['debian-potato', 'Debian:2.2', '2.2'],
+    ['1.3', 'Debian:1.3', null],
+    ['debian-12.4', 'Debian:12', '12'],
+    ['Debian-12.4', 'Debian:12', '12'],
+    ['12.4', 'Debian:12', '12'],
+    ['12.0', 'Debian:12', '12'],
+    ['debian-12.15', 'Debian:12', '12'],
+    ['7.11', 'Debian:7', '7'],
+    ['13.8', 'Debian:13', '13'],
+    ['etch', 'Debian:4.0', '4.0'],
+    ['debian-etch', 'Debian:4.0', '4.0'],
+    ['ETCH', 'Debian:4.0', '4.0'],
+    ['4', 'Debian:4.0', '4.0'],
+    ['4.0', 'Debian:4.0', null],
+    ['debian-4.0', 'Debian:4.0', '4.0'],
+    ['lenny', 'Debian:5.0', '5.0'],
+    ['5', 'Debian:5.0', '5.0'],
+    ['5.0.10', 'Debian:5.0', '5.0'],
+    ['squeeze', 'Debian:6.0', '6.0'],
+    ['6.0.10', 'Debian:6.0', '6.0'],
+    ['debian-6.0.10', 'Debian:6.0', '6.0'],
+    ['woody', 'Debian:3.0', '3.0'],
+    ['3.0', 'Debian:3.0', null],
+    ['hamm', 'Debian:2.0', '2.0'],
+    ['2.0', 'Debian:2.0', null],
+    ['1.3.1', 'Debian:1.3', '1.3'],
+  ])('resolves Debian distro %s to %s', (distro, ecosystem, wire) => {
+    const purl = `pkg:deb/debian/openssl@3.0.8-1?arch=amd64&distro=${distro}`;
+    const resolved = resolvePackage({ purl });
+    expect(resolved).toMatchObject({ purl, ecosystem });
+    expect(packageBody(resolved)).toEqual({
+      package: {
+        purl: wire === null ? purl : `pkg:deb/debian/openssl@3.0.8-1?arch=amd64&distro=${wire}`,
+      },
+    });
+  });
+
+  it.each([
+    ['1', 'Debian 1 names several releases (1.1, 1.2, 1.3).', 'Debian:1.1'],
+    ['2', 'Debian 2 names several releases (2.0, 2.1, 2.2).', 'Debian:2.0'],
+    ['debian-2', 'Debian 2 names several releases (2.0, 2.1, 2.2).', 'Debian:2.0'],
+    ['DEBIAN-3', 'Debian 3 names several releases (3.0, 3.1).', 'Debian:3.0'],
+  ])(
+    'rejects the ambiguous Debian major %s, naming the releases it could mean',
+    (distro, names, tuple) => {
+      expect(() =>
+        resolvePackage({ purl: `pkg:deb/debian/openssl@3.0.8-1?distro=${distro}` }),
+      ).toThrow(
+        expect.objectContaining({
+          message: `${names} Provide one of them, a point release of it, or its codename, or use a release-qualified tuple such as ${tuple}.`,
+          data: expect.objectContaining({ reason: 'invalid_debian_distro' }),
+        }),
+      );
+    },
+  );
+
+  it.each([
+    '4.1',
+    '6.10',
+    '12.4.1',
+    '12.',
+    '.12',
+    '12.4a',
+    'debian-unknown',
+    'trixie/sid',
+    'debian-trixie/sid',
+    '99999',
+  ])('rejects Debian distro %s before any request', (distro) => {
+    expect(() =>
+      resolvePackage({ purl: `pkg:deb/debian/openssl@3.0.8-1?distro=${distro}` }),
+    ).toThrow(
+      expect.objectContaining({
+        message: expect.stringContaining('debian-12.4'),
+        data: expect.objectContaining({ reason: 'invalid_debian_distro' }),
+      }),
+    );
   });
 
   it.each([
@@ -269,5 +380,75 @@ describe('linear version and name scans', () => {
         if (size === 320_000) expect(cost / baseline).toBeLessThan(256);
       }
     },
+    0,
+  );
+
+  it.each([
+    ['a point component digit run', (size: number) => `12.${'1'.repeat(size)}`, null],
+    ['a digit run without a point', (size: number) => '1'.repeat(size), 'invalid_debian_distro'],
+    ['repeated point components', (size: number) => '1.'.repeat(size / 2), 'invalid_debian_distro'],
+    ['repeated prefixes', (size: number) => 'debian-'.repeat(size / 7), 'invalid_debian_distro'],
+    [
+      'one long line ending in a break',
+      (size: number) => `12.${'1'.repeat(size)}\ny`,
+      'invalid_debian_distro',
+    ],
+    [
+      'breaks throughout',
+      (size: number) => `${'1 \r\n'.repeat(size / 4)}1`,
+      'invalid_debian_distro',
+    ],
+  ] as const)(
+    'bounds the Debian distro scan over %s across a 64-fold span',
+    (_shape, build, reason) => {
+      const runFor = (size: number) => {
+        const purl = `pkg:deb/debian/a@1?distro=${encodeURIComponent(build(size))}`;
+        if (reason === null) expect(resolvePackage({ purl }).ecosystem).toBe('Debian:12');
+        else
+          expect(() => resolvePackage({ purl })).toThrow(
+            expect.objectContaining({ data: expect.objectContaining({ reason }) }),
+          );
+        return () => {
+          try {
+            resolvePackage({ purl });
+          } catch (error) {
+            if (reason === null) throw error;
+          }
+        };
+      };
+      // Least per-call CPU of three trials, each repeating the call for at least 5 ms.
+      const measure = (run: () => void) => {
+        let best = Number.POSITIVE_INFINITY;
+        for (let trial = 0; trial < 3; trial++) {
+          const start = process.threadCpuUsage();
+          let runs = 0;
+          let elapsed = 0;
+          do {
+            run();
+            runs++;
+            const cpu = process.threadCpuUsage(start);
+            elapsed = cpu.user + cpu.system;
+          } while (elapsed < 5_000);
+          best = Math.min(best, elapsed / runs);
+        }
+        return best;
+      };
+      const base = runFor(5_000);
+      for (const size of [10_000, 20_000, 40_000, 80_000, 160_000, 320_000]) {
+        const sample = runFor(size);
+        let leastGrowth = Number.POSITIVE_INFINITY;
+        let leastCpu = Number.POSITIVE_INFINITY;
+        for (let trial = 0; trial < 3; trial++) {
+          const baseline = measure(base);
+          const cpu = measure(sample);
+          leastGrowth = Math.min(leastGrowth, cpu / baseline);
+          leastCpu = Math.min(leastCpu, cpu);
+        }
+        expect(leastCpu).toBeLessThan(50_000);
+        // Linear growth with fourfold slack: below 256 across the full 5k → 320k span.
+        expect(leastGrowth).toBeLessThan(4 * (size / 5_000));
+      }
+    },
+    0,
   );
 });

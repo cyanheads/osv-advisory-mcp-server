@@ -325,6 +325,7 @@ const PackagePageInput = PageInput.extend({
   advisoryId: z
     .string()
     .max(1024)
+    .trim()
     .optional()
     .describe(
       'ID from this query’s advisory list. Retain this ID when continuing its fields with fixes and severity for the original package.',
@@ -373,6 +374,7 @@ export const osvQueryPackage = tool('osv_query_package', {
             });
       }
     }),
+  inputAliases: { package: 'name', package_name: 'name' },
 
   output: PackageOutput,
 
@@ -473,9 +475,9 @@ export const osvQueryPackage = tool('osv_query_package', {
     {
       reason: 'invalid_debian_distro',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A Debian PURL has an explicit distro qualifier that cannot be resolved to a release.',
+      when: 'A Debian PURL distro qualifier names no Debian release, point release, or codename.',
       recovery:
-        'Use a Debian major release or codename, or a tuple with an ecosystem such as Debian:12.',
+        'Use a Debian release, point release, or codename such as 12, 12.4, or bookworm, or a tuple with an ecosystem such as Debian:12.',
       thrownBy: 'service',
     },
     {

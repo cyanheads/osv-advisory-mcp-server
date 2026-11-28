@@ -75,11 +75,28 @@ for (const ecosystem of SUPPORTED_ECOSYSTEMS) {
   byFoldedName.set(folded, byFoldedName.has(folded) ? undefined : ecosystem);
 }
 
-/** Fold a known base name to its canonical spelling, preserving any suffix verbatim. */
+/**
+ * Package-manager and language names that each name exactly one OSV ecosystem, matched in
+ * any case but only bare: OSV answers a suffix on a known base with no results, so
+ * `cargo:foo` stays an unknown base OSV rejects rather than becoming a false clean.
+ */
+const BARE_NAME_ECOSYSTEMS = new Map([
+  ['cargo', 'crates.io'],
+  ['crates', 'crates.io'],
+  ['composer', 'Packagist'],
+  ['python', 'PyPI'],
+]);
+
+/**
+ * Fold a known base name to its canonical spelling, preserving any suffix verbatim, or map a
+ * bare package-manager name to its ecosystem. A catalog name always wins over a bare-name mapping.
+ */
 export function canonicalEcosystem(ecosystem: string): string {
   const separator = ecosystem.indexOf(':');
   const base = separator < 0 ? ecosystem : ecosystem.slice(0, separator);
-  const canonical = byFoldedName.get(base.toLowerCase());
+  const folded = base.toLowerCase();
+  const canonical =
+    byFoldedName.get(folded) ?? (separator < 0 ? BARE_NAME_ECOSYSTEMS.get(folded) : undefined);
   if (canonical === undefined || canonical === base) return ecosystem;
   return separator < 0 ? canonical : canonical + ecosystem.slice(separator);
 }

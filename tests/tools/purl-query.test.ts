@@ -38,6 +38,69 @@ describe('PURL package queries', () => {
     expect(bodies).toEqual([]);
   });
 
+  it('rejects an ambiguous Debian major before any request, naming its releases on both surfaces', async () => {
+    const bodies = captureOsvQueries([]);
+    initOsvApiService();
+    const reply = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:deb/debian/openssl@3.0.8-1?distro=3',
+    });
+    const message =
+      'Debian 3 names several releases (3.0, 3.1). Provide one of them, a point release of it, or its codename, or use a release-qualified tuple such as Debian:3.0.';
+    expect(reply.structuredContent).toMatchObject({
+      error: { message, data: { reason: 'invalid_debian_distro' } },
+    });
+    expect(JSON.stringify(reply.content)).toContain('Debian 3 names several releases (3.0, 3.1).');
+    expect(bodies).toEqual([]);
+  });
+
+  it.each(['4.1', '6.10', '12.4.1', 'debian-unknown'])(
+    'rejects Debian distro %s before any request, naming a point release on both surfaces',
+    async (distro) => {
+      const bodies = captureOsvQueries([]);
+      initOsvApiService();
+      const reply = await runToolContract(osvQueryPackage, {
+        purl: `pkg:deb/debian/openssl@3.0.8-1?distro=${distro}`,
+      });
+      expect(reply.structuredContent).toMatchObject({
+        error: {
+          message: expect.stringContaining('debian-12.4'),
+          data: {
+            reason: 'invalid_debian_distro',
+            recovery: { hint: expect.stringContaining('12.4') },
+          },
+        },
+      });
+      const text = JSON.stringify(reply.content);
+      expect(text).toContain('debian-12.4');
+      expect(text).toContain('point release');
+      expect(bodies).toEqual([]);
+    },
+  );
+
+  it('fails a rejected Debian distro on its own batch row and scopes the point-release row', async () => {
+    const bodies = captureOsvQueries([]);
+    initOsvApiService();
+    const packages = [
+      { purl: 'pkg:deb/debian/openssl@3.0.8-1?distro=2' },
+      { purl: 'pkg:deb/debian/openssl@3.0.8-1?arch=amd64&distro=debian-12.4' },
+    ];
+    const reply = await runToolContract(osvQueryBatch, { packages });
+    expect(osvQueryBatch.output.parse(reply.structuredContent)).toMatchObject({
+      summary: { errorRows: [0], cleanCount: 1 },
+      results: [
+        {
+          purl: packages[0]!.purl,
+          error: expect.stringContaining('Debian 2 names several releases (2.0, 2.1, 2.2).'),
+        },
+        { purl: packages[1]!.purl, ecosystem: 'Debian:12', error: null },
+      ],
+    });
+    expect(JSON.stringify(reply.content)).toContain('Debian 2 names several releases');
+    expect(bodies).toEqual([
+      { package: { purl: 'pkg:deb/debian/openssl@3.0.8-1?arch=amd64&distro=12' } },
+    ]);
+  });
+
   it('explains indexed and fallback ecosystem rejections at their original batch rows', async () => {
     const native = vi.fn().mockImplementation(() =>
       Promise.resolve(
@@ -124,6 +187,29 @@ describe('PURL package queries', () => {
       },
       invalid: 'pkg:deb/debian/openssl@3.0.8-1?distro=debian-unknown',
       guidance: 'Debian:12',
+    },
+    {
+      purl: 'pkg:deb/debian/openssl?arch=amd64&distro=debian-12.4',
+      otherPurl: 'pkg:deb/debian/openssl?arch=amd64&distro=debian-13.8',
+      version: '3.0.8-1',
+      ecosystem: 'Debian:12',
+      other: 'Debian:13',
+      query: {
+        package: { purl: 'pkg:deb/debian/openssl?arch=amd64&distro=12' },
+        version: '3.0.8-1',
+      },
+      invalid: 'pkg:deb/debian/openssl@3.0.8-1?distro=12.4.1',
+      guidance: 'debian-12.4',
+    },
+    {
+      purl: 'pkg:deb/debian/openssl?distro=etch',
+      otherPurl: 'pkg:deb/debian/openssl?distro=lenny',
+      version: '0.9.8c-4',
+      ecosystem: 'Debian:4.0',
+      other: 'Debian:4',
+      query: { package: { purl: 'pkg:deb/debian/openssl?distro=4.0' }, version: '0.9.8c-4' },
+      invalid: 'pkg:deb/debian/openssl@0.9.8c-4?distro=4.1',
+      guidance: 'debian-12.4',
     },
     {
       purl: 'pkg:deb/ubuntu/openssl?distro=ubuntu-22.04.1',
