@@ -17,9 +17,9 @@ import { z } from '@cyanheads/mcp-ts-core';
 const RawOsvSeveritySchema = z.object({ type: z.string(), score: z.string() });
 
 /**
- * Severity entries normalization can read. The OSV schema requires `type` and `score`, but OSV
- * serves entries missing one (Ubuntu records carry `{"score":"medium"}` alone), so such an
- * entry reads as absent instead of failing the record.
+ * Severity entries normalization can read. The OSV schema requires `type` and `score`; an entry
+ * missing either reads as absent instead of failing the record, whose other severity sources
+ * can still label it.
  */
 const RawOsvSeverityListSchema = z
   .array(RawOsvSeveritySchema.optional().catch(undefined))
