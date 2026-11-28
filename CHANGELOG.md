@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.6.1](changelog/0.6.x/0.6.1.md) — 2026-11-27
+
+Debian point releases and pre-7 releases resolve to the right OSV ecosystem, field pages under a failed batch row return the row's failure instead of reading clean, and malformed OSV records fail loudly. Bare ecosystem names and key aliases are accepted.
+
 ## [0.6.0](changelog/0.6.x/0.6.0.md) — 2026-11-20 · ⚠️ Breaking
 
 Resolve Ubuntu binary packages before dependency audits
