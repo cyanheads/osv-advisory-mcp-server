@@ -7,6 +7,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import {
   JsonRpcErrorCode,
+  McpError,
   serviceUnavailable,
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
@@ -17,7 +18,13 @@ import {
   renderAdvisoryIds,
 } from '@/mcp-server/tools/render-escape.js';
 import { getOsvApiService, startQueryDeadline } from '@/services/osv-api/osv-api-service.js';
+import { type AliasIdentity, aliasGroups } from '../alias-groups.js';
 import { cursorBlock, NextCursor } from '../continuation-fields.js';
+import {
+  isInconclusive,
+  VERSION_ORDERING_UNAVAILABLE,
+  VersionOrderingUnavailableField,
+} from '../inconclusive-result.js';
 import { PackagePurlInput, PackageTupleInput } from '../package-input.js';
 import {
   boundResponse,
@@ -53,6 +60,18 @@ function worstSeverity(labels: Array<string | null | undefined>): string | null 
     }
   }
   return best;
+}
+
+/** One row's distinct count, and its findings with their alias-equivalent findings in the row. */
+function groupRowFindings<T extends AliasIdentity>(vulns: T[]) {
+  const groups = aliasGroups(vulns);
+  return {
+    distinctVulnCount: groups.distinctCount,
+    vulns: vulns.map((vuln, index) => {
+      const sameAs = groups.sameAs[index];
+      return sameAs === undefined ? vuln : { ...vuln, sameAs };
+    }),
+  };
 }
 
 const PackageInputSchema = z.union([
@@ -100,10 +119,22 @@ const BatchVulnSchema = z.object({
     .describe(
       'Severity label: "LOW", "MODERATE", "HIGH", "CRITICAL", or null. Same derivation as osv_query_package: database_specific.severity, then an Ubuntu priority, then the highest CVSS v3/v4 score, using this row\'s package-level severity entries when the record has none.',
     ),
+  informational: z
+    .string()
+    .optional()
+    .describe(
+      'RustSec informational kind ("unmaintained", "unsound" or "notice") when every affected entry for this row\'s package publishes the same database_specific.informational value. Marks a warning rather than an ordinary vulnerability; an unmaintained crate is replaced rather than upgraded. Absent on ordinary vulnerabilities and on advisories from other databases, including a GHSA advisory for the same notice.',
+    ),
   fixedVersions: z
     .array(z.string().describe('A version that fixes the vulnerability for this package.'))
     .describe(
       "Every fixed version the advisory lists for this row's package, in record order — one per affected interval, typically one per release line. Excludes other packages' fixes and GIT commits. Empty when the advisory lists no fix for this package.",
+    ),
+  sameAs: z
+    .array(z.string().describe('ID of a finding for the same vulnerability.'))
+    .optional()
+    .describe(
+      "IDs of this row's other findings for the same vulnerability, in finding order: they share an ID or alias with this finding, directly or through other findings in the row. upstream and related IDs never join. Absent when no other finding in the row shares one.",
     ),
 });
 
@@ -125,6 +156,7 @@ const PerPackageResultSchema = z.object({
     .describe(
       'Ubuntu source resolution was unavailable. A result without findings is inconclusive.',
     ),
+  versionOrderingUnavailable: VersionOrderingUnavailableField,
   vulnerable: z.boolean().describe('True if any vulnerabilities were found. False on error.'),
   nextCursor: RowNextCursor,
   truncated: z
@@ -138,7 +170,14 @@ const PerPackageResultSchema = z.object({
     .describe('Per-package error message (e.g. invalid ecosystem). Null on success.'),
   vulnCount: z
     .number()
-    .describe('Number of vulnerabilities found. 0 when not vulnerable or on error.'),
+    .describe(
+      'Number of findings, counting findings for one vulnerability separately. 0 when not vulnerable or on error.',
+    ),
+  distinctVulnCount: z
+    .number()
+    .describe(
+      "Number of distinct vulnerabilities among vulns: findings joined through sameAs count once. 0 when not vulnerable or on error. Covers only this row's findings; findings resumed with nextCursor are grouped separately, so the counts do not add up.",
+    ),
   vulns: z
     .array(BatchVulnSchema.describe('One vulnerability found for this package.'))
     .describe('Vulnerabilities found. Empty array when clean or on error.'),
@@ -146,7 +185,8 @@ const PerPackageResultSchema = z.object({
 
 /**
  * Row fields a failed lookup still answers: the caller's identifier, the Ubuntu source
- * resolution that ran before the advisory lookup, and the failure itself.
+ * resolution that ran before the advisory lookup, whether the version can be ordered, and the
+ * failure itself.
  */
 const FAILED_ROW_FIELDS: ReadonlySet<string> = new Set([
   'name',
@@ -155,6 +195,7 @@ const FAILED_ROW_FIELDS: ReadonlySet<string> = new Set([
   'purl',
   'sourceNames',
   'sourceResolutionUnavailable',
+  'versionOrderingUnavailable',
   'error',
 ] satisfies Array<keyof z.infer<typeof PerPackageResultSchema>>);
 
@@ -193,7 +234,7 @@ const BatchFullOutput = z.object({
       cleanCount: z
         .number()
         .describe(
-          'Packages checked completely with no vulnerabilities, including Ubuntu source resolution when applicable.',
+          'Packages checked completely with no vulnerabilities, including Ubuntu source resolution and version ordering when applicable.',
         ),
       truncatedCount: z
         .number()
@@ -204,6 +245,11 @@ const BatchFullOutput = z.object({
       vulnerableRows: z
         .array(z.number().int().describe('Zero-based original input index.'))
         .describe('Ascending indices of vulnerable rows; may overlap truncatedRows.'),
+      informationalOnlyRows: z
+        .array(z.number().int().describe('Zero-based original input index.'))
+        .describe(
+          'Ascending indices of vulnerable rows whose every finding carries informational, checked completely: no upstream truncation, and Ubuntu source resolution and version ordering available when applicable. A subset of vulnerableRows; these rows still count in vulnerableCount.',
+        ),
       errorRows: z
         .array(z.number().int().describe('Zero-based original input index.'))
         .describe('Ascending indices of errored rows; may overlap truncatedRows.'),
@@ -218,10 +264,21 @@ const BatchFullOutput = z.object({
         .describe(
           'Zero-based original rows with unavailable Ubuntu source resolution, as comma-separated indices and inclusive ranges (e.g. 0,3-5). Retrieve details at /results/<index>.',
         ),
+      versionOrderingUnavailableRowRanges: z
+        .string()
+        .optional()
+        .describe(
+          'Zero-based original rows whose version could not be compared with an advisory range, in the same format. These rows are never counted clean. Retrieve details at /results/<index>.',
+        ),
       totalVulns: z
         .number()
         .describe(
           'Total vulnerability instances across all packages (may double-count shared advisories).',
+        ),
+      totalDistinctVulns: z
+        .number()
+        .describe(
+          'Sum of the rows’ distinctVulnCount values; errored rows add 0. Like totalVulns, counts a vulnerability once per row that reports it.',
         ),
       worstSeverity: z
         .string()
@@ -238,9 +295,34 @@ const BatchOutput = BatchFullOutput.partial().extend({
 });
 
 function isConfirmedClean(row: z.infer<typeof PerPackageResultSchema>): boolean {
+  return !row.vulnerable && row.error === null && !row.truncated && !isInconclusive(row);
+}
+
+/** A complete vulnerable row whose every finding is a RustSec informational advisory. */
+function isInformationalOnly(row: z.infer<typeof PerPackageResultSchema>): boolean {
   return (
-    !row.vulnerable && row.error === null && !row.truncated && !row.sourceResolutionUnavailable
+    row.vulnerable &&
+    row.error === null &&
+    !row.truncated &&
+    !isInconclusive(row) &&
+    row.vulns.every((vuln) => vuln.informational !== undefined)
   );
+}
+
+/** Zero-based rows carrying `flag`, as comma-separated indices and inclusive ranges. */
+function rowRanges(
+  rows: Array<z.infer<typeof PerPackageResultSchema>>,
+  flag: 'sourceResolutionUnavailable' | 'versionOrderingUnavailable',
+): string | undefined {
+  const marks = rows.map((row) => row[flag] === true);
+  const ranges: string[] = [];
+  for (let index = 0; index < marks.length; index++) {
+    if (!marks[index]) continue;
+    const start = index;
+    while (marks[index + 1]) index++;
+    ranges.push(start === index ? String(start) : `${start}-${index}`);
+  }
+  return ranges.length === 0 ? undefined : ranges.join(',');
 }
 
 function renderBatch(result: z.infer<typeof BatchOutput>): Array<{ type: 'text'; text: string }> {
@@ -278,13 +360,23 @@ function renderBatch(result: z.infer<typeof BatchOutput>): Array<{ type: 'text';
   lines.push(`| Truncated | ${summary.truncatedCount} |`);
   lines.push(`| Errors | ${summary.errorCount} |`);
   lines.push(`| Total vulns | ${summary.totalVulns} |`);
+  lines.push(`| Total distinct vulns | ${summary.totalDistinctVulns} |`);
   lines.push(`| Worst severity | ${summary.worstSeverity ?? 'N/A'} |`);
   if (summary.inputRemainder !== undefined) lines.push('', summary.inputRemainder, '');
-  for (const key of ['vulnerableRows', 'errorRows', 'truncatedRows'] as const)
+  for (const key of [
+    'vulnerableRows',
+    'informationalOnlyRows',
+    'errorRows',
+    'truncatedRows',
+  ] as const)
     lines.push(`${key}: ${JSON.stringify(summary[key])}`);
   if (summary.sourceResolutionUnavailableRowRanges !== undefined)
     lines.push(
       `sourceResolutionUnavailableRowRanges: ${summary.sourceResolutionUnavailableRowRanges}`,
+    );
+  if (summary.versionOrderingUnavailableRowRanges !== undefined)
+    lines.push(
+      `versionOrderingUnavailableRowRanges: ${summary.versionOrderingUnavailableRowRanges}`,
     );
 
   const vulnerable = result.results.filter((r) => r.vulnerable);
@@ -297,18 +389,23 @@ function renderBatch(result: z.infer<typeof BatchOutput>): Array<{ type: 'text';
       lines.push(
         `### ${callerCode(pkg.name)} @ ${callerCode(pkg.version)} (${escapeMarkdownInline(pkg.ecosystem)})${trunc}`,
       );
-      lines.push(`**Vulnerabilities: ${pkg.vulnCount}**`);
+      lines.push(`**Vulnerabilities: ${pkg.vulnCount}** (${pkg.distinctVulnCount} distinct)`);
       for (const vuln of pkg.vulns) {
         const aliases =
           vuln.aliases.length > 0
             ? ` — **${vuln.aliases.map((a) => `\`${esc(a)}\``).join(', ')}**`
             : '';
         const sev = vuln.severityLabel ? ` [${esc(vuln.severityLabel)}]` : '';
+        const kind =
+          vuln.informational === undefined ? '' : ` (informational: ${esc(vuln.informational)})`;
         const fix =
           vuln.fixedVersions.length > 0 ? ` → fix: ${vuln.fixedVersions.map(esc).join(', ')}` : '';
-        lines.push(`- \`${esc(vuln.id)}\`${sev}${aliases}${fix}`);
+        lines.push(`- \`${esc(vuln.id)}\`${sev}${kind}${aliases}${fix}`);
         if (vuln.upstream !== undefined) {
           lines.push(`  ${renderAdvisoryIds('Upstream', vuln.upstream).replaceAll('\n', '\n  ')}`);
+        }
+        if (vuln.sameAs !== undefined) {
+          lines.push(`  ${renderAdvisoryIds('Same as', vuln.sameAs).replaceAll('\n', '\n  ')}`);
         }
         if (vuln.summary) {
           lines.push(`  <advisory_summary>${esc(vuln.summary)}</advisory_summary>`);
@@ -362,6 +459,13 @@ function renderBatch(result: z.infer<typeof BatchOutput>): Array<{ type: 'text';
         `Row ${index}: ${callerCode(row.name)} @ ${callerCode(row.version)} (${escapeMarkdownInline(row.ecosystem)}) — Ubuntu source resolution unavailable.${outcome} An empty result is inconclusive.`,
       );
     }
+    if (row.versionOrderingUnavailable) {
+      const outcome =
+        !row.vulnerable && row.error === null && !row.truncated ? ' No findings.' : '';
+      lines.push(
+        `Row ${index}: ${callerCode(row.name)} @ ${callerCode(row.version)} (${escapeMarkdownInline(row.ecosystem)}) —${outcome} ${VERSION_ORDERING_UNAVAILABLE}`,
+      );
+    }
     if (row.nextCursor !== undefined)
       lines.push(`Row ${index} → osv_query_package: ${cursorBlock(row.nextCursor).text}`);
   });
@@ -373,11 +477,7 @@ function renderBatch(result: z.infer<typeof BatchOutput>): Array<{ type: 'text';
 export function createOsvQueryBatch(serveOverCap: boolean) {
   const maxSubmitted = serveOverCap ? BATCH_SUBMISSION_LIMIT : BATCH_PROCESS_LIMIT;
   return tool('osv_query_batch', {
-    description:
-      'Query vulnerabilities for multiple packages in one call — the primary tool for dependency audits, ' +
-      `SBOM scanning, and lockfile triage. Submit up to ${maxSubmitted} mixed {name, ecosystem, version} tuples and {purl, version?} identifiers, with exactly one embedded or separate version per PURL. The first ${BATCH_PROCESS_LIMIT} entries are processed. Follow summary.nextInputOffset to submit the remaining slice. Pass a row's nextCursor as cursor to osv_query_package with that row's identifier. ` +
-      'Each entry in the response corresponds positionally to the input. ' +
-      'Each finding includes CVE aliases for chaining to nist-nvd-mcp-server for CVSS scoring. Large replies retain the complete summary. For overflow, repeat the original packages array with page: overflow.page. Continue the same path with offset: page.nextOffset and revision: page.revision until nextOffset is null. Retrieve each entries[].deferred.path separately at offset zero without a revision. Do not pass the output page object as input. /results/17 selects original input row 17, even when earlier rows failed. Pages are fresh lookups and do not recompute the initial summary; restart a changed node without a revision. Transmission overflow and upstream truncated are separate; neither confirms clean.',
+    description: `Query vulnerabilities for multiple packages in one call — the primary tool for dependency audits, SBOM scanning, and lockfile triage. Submit up to ${maxSubmitted} mixed {name, ecosystem, version} tuples and {purl, version?} identifiers, with exactly one embedded or separate version per PURL. The first ${BATCH_PROCESS_LIMIT} entries are processed. Follow summary.nextInputOffset to submit the remaining slice. Pass a row's nextCursor as cursor to osv_query_package with that row's identifier. Each entry in the response corresponds positionally to the input. Each finding includes CVE aliases for chaining to nist-nvd-mcp-server for CVSS scoring. Large replies retain the complete summary. For overflow, repeat the original packages array with page: overflow.page. Continue the same path with offset: page.nextOffset and revision: page.revision until nextOffset is null. Retrieve each entries[].deferred.path separately at offset zero without a revision. Do not pass the output page object as input. /results/17 selects original input row 17, even when earlier rows failed. Pages are fresh lookups and do not recompute the initial summary; restart a changed node without a revision. Transmission overflow and upstream truncated are separate; neither confirms clean.`,
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
     input: z.object({
@@ -454,12 +554,15 @@ export function createOsvQueryBatch(serveOverCap: boolean) {
         ...(r.sourceResolutionUnavailable === undefined
           ? {}
           : { sourceResolutionUnavailable: r.sourceResolutionUnavailable }),
+        ...(r.versionOrderingUnavailable === undefined
+          ? {}
+          : { versionOrderingUnavailable: r.versionOrderingUnavailable }),
         vulnerable: r.vulns.length > 0,
         truncated: r.truncated,
         ...(r.nextCursor === undefined ? {} : { nextCursor: r.nextCursor }),
         error: r.error,
         vulnCount: r.vulns.length,
-        vulns: r.vulns,
+        ...groupRowFindings(r.vulns),
       });
       const fetchRow = async (index: number, deadline?: ReturnType<typeof startQueryDeadline>) => {
         const pkg = packages[index];
@@ -523,18 +626,14 @@ export function createOsvQueryBatch(serveOverCap: boolean) {
       const vulnerableRows = results.flatMap((row, index) => (row.vulnerable ? [index] : []));
       const errorRows = results.flatMap((row, index) => (row.error !== null ? [index] : []));
       const truncatedRows = results.flatMap((row, index) => (row.truncated ? [index] : []));
-      const unresolvedRanges: string[] = [];
-      for (let index = 0; index < results.length; index++) {
-        if (!results[index]?.sourceResolutionUnavailable) continue;
-        const start = index;
-        while (results[index + 1]?.sourceResolutionUnavailable) index++;
-        unresolvedRanges.push(start === index ? String(start) : `${start}-${index}`);
-      }
+      const unresolvedRanges = rowRanges(results, 'sourceResolutionUnavailable');
+      const unorderedRanges = rowRanges(results, 'versionOrderingUnavailable');
       const vulnerableCount = vulnerableRows.length;
       const errorCount = errorRows.length;
       const truncatedCount = truncatedRows.length;
       const cleanCount = results.filter(isConfirmedClean).length;
       const totalVulns = results.reduce((sum, r) => sum + r.vulnCount, 0);
+      const totalDistinctVulns = results.reduce((sum, r) => sum + r.distinctVulnCount, 0);
       const allSeverities = results.flatMap((r) => r.vulns.map((v) => v.severityLabel));
       const worst = worstSeverity(allSeverities);
 
@@ -549,12 +648,19 @@ export function createOsvQueryBatch(serveOverCap: boolean) {
         truncatedCount,
         errorCount,
         vulnerableRows,
+        informationalOnlyRows: results.flatMap((row, index) =>
+          isInformationalOnly(row) ? [index] : [],
+        ),
         errorRows,
         truncatedRows,
-        ...(unresolvedRanges.length === 0
+        ...(unresolvedRanges === undefined
           ? {}
-          : { sourceResolutionUnavailableRowRanges: unresolvedRanges.join(',') }),
+          : { sourceResolutionUnavailableRowRanges: unresolvedRanges }),
+        ...(unorderedRanges === undefined
+          ? {}
+          : { versionOrderingUnavailableRowRanges: unorderedRanges }),
         totalVulns,
+        totalDistinctVulns,
         worstSeverity: worst,
       };
 
@@ -581,25 +687,39 @@ export function createOsvQueryBatch(serveOverCap: boolean) {
       });
       if ('overflow' in shaped && shaped.overflow) {
         shaped.overflow.page.path = '/results';
-        const preview = (page: NonNullable<Retrieval['page']>) => ({
-          rows: page.entries,
-          totalRows: page.total,
-          nextOffset: page.nextOffset,
+        type PreviewRows = Pick<NonNullable<Retrieval['page']>, 'entries' | 'total' | 'nextOffset'>;
+        const preview = ({ entries, total, nextOffset }: PreviewRows) => ({
+          rows: entries,
+          totalRows: total,
+          nextOffset,
           notice:
             'Initial-scan preview; row keys are original input indices. Remaining rows and deferred values are omitted, never confirmed clean. Retrieve /results for fresh row pages.',
         });
-        const previewPage = pageValue(
-          results,
-          { path: '/results', offset: 0 },
-          (value) =>
-            measureBatch({
-              ...shaped,
-              preview: preview(RetrievalOutput.shape.page.unwrap().parse(value.page)),
-            }),
-          {},
-          nodeRevision(input.packages),
-        );
-        shaped.preview = preview(RetrievalOutput.shape.page.unwrap().parse(previewPage.page));
+        let firstRows: PreviewRows;
+        try {
+          const previewPage = pageValue(
+            results,
+            { path: '/results', offset: 0 },
+            (value) =>
+              measureBatch({
+                ...shaped,
+                preview: preview(RetrievalOutput.shape.page.unwrap().parse(value.page)),
+              }),
+            {},
+            nodeRevision(input.packages),
+          );
+          firstRows = RetrievalOutput.shape.page.unwrap().parse(previewPage.page);
+        } catch (error) {
+          /**
+           * Paging an array from offset zero fails this way only when not even one deferred row
+           * fits beside the complete summary. The preview then starts empty; every row stays
+           * retrievable from /results.
+           */
+          if (!(error instanceof McpError) || error.data?.reason !== 'invalid_page_path')
+            throw error;
+          firstRows = { entries: [], total: results.length, nextOffset: 0 };
+        }
+        shaped.preview = preview(firstRows);
       }
       if (!('overflow' in shaped)) {
         if (enrichment.notice !== undefined) ctx.enrich.notice(enrichment.notice);

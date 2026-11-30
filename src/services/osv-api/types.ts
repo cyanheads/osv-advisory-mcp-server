@@ -62,13 +62,32 @@ const RawOsvAffectedSchema = z.object({
   database_specific: z.unknown().optional(),
 });
 
+/** Raw credit entry; a `contact` or `type` of another type reads as absent. */
+const RawOsvCreditSchema = z.object({
+  name: z.string(),
+  contact: z.array(z.string()).optional().catch(undefined),
+  type: z.string().optional().catch(undefined),
+});
+
+/**
+ * Credit entries normalization can read. OSV omits an empty `name` (proto3), so an entry without
+ * a string `name`, or a `credits` value that is not a list, reads as absent instead of failing the
+ * record.
+ */
+const RawOsvCreditsSchema = z
+  .array(RawOsvCreditSchema.optional().catch(undefined))
+  .transform((entries) => entries.filter((entry): entry is RawOsvCredit => entry !== undefined))
+  .optional()
+  .catch(undefined);
+
 /**
  * A full vulnerability record, as `GET /v1/vulns/{id}` and `POST /v1/query` pages return it,
  * narrowed to the fields normalization reads; other keys are dropped. OSV omits whatever a
  * source database lacks, so every field but `id` is optional. `null` is admitted only where
  * normalization reads it as absent (`?? ''`, `?? []`, a truthiness test); a field forwarded
- * as-is must be absent or well typed. Free-form metadata stays `unknown` and passes by
- * reference, keeping own keys such as `"__proto__"`.
+ * as-is must be absent or well typed. Free-form metadata stays `unknown` here; normalization
+ * rebuilds it with sorted keys, keeping every key and value, own keys such as `"__proto__"`
+ * included.
  */
 export const RawOsvVulnerabilitySchema = z.object({
   id: z.string().min(1),
@@ -87,18 +106,37 @@ export const RawOsvVulnerabilitySchema = z.object({
   references: z
     .array(z.object({ type: z.string().nullish(), url: z.string().nullish() }))
     .nullish(),
+  credits: RawOsvCreditsSchema,
   /**
-   * Database-specific fields normalization reads: GHSA's CWE IDs and severity label. The OSV
-   * schema leaves `database_specific` free-form, so a value of another type reads as absent
-   * instead of failing the record.
+   * Free-form record metadata. `cweIds` and the severity label read it through
+   * {@link RawOsvDatabaseFieldsSchema}.
    */
-  database_specific: z
-    .object({
-      cwe_ids: z.array(z.string()).nullish().catch(undefined),
-      severity: z.string().nullish().catch(undefined),
-    })
-    .nullish(),
+  database_specific: z.unknown().optional(),
 });
+
+/**
+ * The record-level `database_specific` fields normalization derives from: GHSA's CWE IDs and
+ * severity label. The object is free-form, so a value of another shape, or either field of
+ * another type, reads as absent instead of failing the record.
+ */
+export const RawOsvDatabaseFieldsSchema = z
+  .object({
+    cwe_ids: z.array(z.string()).nullish().catch(undefined),
+    severity: z.string().nullish().catch(undefined),
+  })
+  .nullish()
+  .catch(undefined);
+
+/**
+ * The affected-entry `database_specific` field normalization derives from: RustSec's
+ * `informational` kind (`"unmaintained"`, `"unsound"`, `"notice"`; `null` on an ordinary
+ * vulnerability). The object is free-form, so a value of another shape, or a kind of another
+ * type, reads as absent.
+ */
+export const RawOsvAffectedDatabaseFieldsSchema = z
+  .object({ informational: z.string().nullish().catch(undefined) })
+  .nullish()
+  .catch(undefined);
 
 /** A `POST /v1/query` page; each record is validated on its own so a failure can name its ID. */
 export const RawOsvQueryPageSchema = z.object({
@@ -108,6 +146,7 @@ export const RawOsvQueryPageSchema = z.object({
 });
 
 export type RawOsvSeverity = z.infer<typeof RawOsvSeveritySchema>;
+type RawOsvCredit = z.infer<typeof RawOsvCreditSchema>;
 export type RawOsvEvent = z.infer<typeof RawOsvEventSchema>;
 export type RawOsvPackage = z.infer<typeof RawOsvPackageSchema>;
 export type RawOsvAffected = z.infer<typeof RawOsvAffectedSchema>;
@@ -122,6 +161,13 @@ export interface OsvApiError {
 // ---------------------------------------------------------------------------
 // Normalized output shapes
 // ---------------------------------------------------------------------------
+
+/** Normalized credit entry. */
+export interface OsvCredit {
+  contact?: string[];
+  name: string;
+  type?: string;
+}
 
 /** Normalized severity entry. */
 export interface OsvSeverityEntry {
@@ -169,7 +215,10 @@ export interface OsvAffectedRange {
   versions?: string[];
 }
 
-/** Normalized vulnerability record (full). Metadata is the JSON OSV published, unparsed. */
+/**
+ * Normalized vulnerability record (full). Metadata is the JSON OSV published, unparsed, with every
+ * object's keys sorted: OSV serves them in a different order per request.
+ */
 export interface OsvVulnerability {
   affected: Array<{
     database_specific?: unknown;
@@ -197,7 +246,11 @@ export interface OsvVulnerability {
   /** Flat ranges extracted for query output. */
   affectedRanges: OsvAffectedRange[];
   aliases: string[];
+  /** Credited parties, `name` then `contact` and `type` when OSV supplies them; absent when it lists none. */
+  credits?: OsvCredit[];
   cweIds: string[];
+  /** Record-level metadata published by the source database; absent when OSV omits it. */
+  database_specific?: unknown;
   details: string;
   id: string;
   modified: string;
@@ -223,6 +276,12 @@ export interface OsvPackageVulnerability extends OsvVulnerability {
    * are excluded; empty when no matching entry lists a fix.
    */
   fixedVersions: string[];
+  /**
+   * The `database_specific.informational` string every `affected[]` entry matching the queried
+   * package carries; absent when no entry matches, or any matching entry carries none, `null`, a
+   * non-string, or a different string. Read from this record only, never from an alias.
+   */
+  informational?: string;
 }
 
 /** Brief per-package vuln entry for batch output. */
@@ -231,6 +290,8 @@ export interface BatchVulnBrief {
   /** The queried package's fixed versions — see {@link OsvPackageVulnerability.fixedVersions}. */
   fixedVersions: string[];
   id: string;
+  /** See {@link OsvPackageVulnerability.informational}. */
+  informational?: string;
   severityLabel: string | null;
   summary: string;
   upstream?: string[];

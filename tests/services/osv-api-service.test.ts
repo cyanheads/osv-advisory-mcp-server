@@ -8,6 +8,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { OsvApiService } from '@/services/osv-api/osv-api-service.js';
+import { resolvePackage } from '@/services/osv-api/package-identifier.js';
 import type { RawOsvVulnerability } from '@/services/osv-api/types.js';
 import { loadOsvRecord, stubOsvApi } from '../helpers/osv-fixtures.js';
 
@@ -1299,9 +1300,10 @@ describe('OsvApiService', () => {
         modified: record.modified ?? '',
         schemaVersion: record.schema_version ?? '',
         severity: record.severity ?? [],
-        cweIds: record.database_specific?.cwe_ids ?? [],
+        cweIds: (record.database_specific as { cwe_ids?: string[] } | undefined)?.cwe_ids ?? [],
         references: record.references ?? [],
       });
+      expect(vuln.database_specific).toEqual(record.database_specific);
       expect([vuln.upstream, vuln.related, vuln.withdrawn]).toEqual([
         record.upstream,
         record.related,
@@ -1531,5 +1533,652 @@ describe('OsvApiService', () => {
         message: 'OSV API returned an advisory without an ID.',
       });
     });
+  });
+});
+
+describe('OsvApiService record-level database_specific and credits (#72)', () => {
+  const CVSS = { type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:L' };
+  const FROM_CVSS = { severityLabel: 'MODERATE', severitySource: { ...CVSS, computedScore: 5.3 } };
+  const fromDatabase = (score: string, severityLabel: string) => ({
+    severityLabel,
+    severitySource: { type: 'database_specific', score },
+  });
+
+  /** Fetch advisory GHSA-x as OSV serves `fields` beside one CVSS vector. */
+  async function fetched(fields: object) {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => Promise.resolve(Response.json({ id: 'GHSA-x', severity: [CVSS], ...fields }))),
+    );
+    const vuln = await new OsvApiService().getVulnerability('GHSA-x', createMockContext());
+    if (!vuln) throw new Error('GHSA-x was not served.');
+    return vuln;
+  }
+
+  it.each([
+    [
+      'the GHSA shape with a null nvd_published_at',
+      {
+        cwe_ids: ['CWE-79'],
+        github_reviewed: true,
+        github_reviewed_at: '2026-06-15T20:01:45Z',
+        nvd_published_at: null,
+        severity: 'MODERATE',
+      },
+      ['CWE-79'],
+      fromDatabase('MODERATE', 'MODERATE'),
+    ],
+    ['a cwe_ids string and a numeric severity', { cwe_ids: 'CWE-79', severity: 5 }, [], FROM_CVSS],
+    [
+      'a cwe_ids list holding a number',
+      { cwe_ids: ['CWE-79', 7], severity: 'HIGH' },
+      [],
+      fromDatabase('HIGH', 'HIGH'),
+    ],
+    [
+      'objects in place of both fields',
+      { cwe_ids: { id: 'CWE-79' }, severity: { level: 'HIGH' } },
+      [],
+      FROM_CVSS,
+    ],
+    ['null fields', { cwe_ids: null, severity: null }, [], FROM_CVSS],
+    ['a null object', null, [], FROM_CVSS],
+    ['an unknown severity spelling', { severity: 'important', cwe_ids: [] }, [], FROM_CVSS],
+    [
+      'an own __proto__ key',
+      { ['__proto__']: { severity: 'critical', cwe_ids: ['CWE-1'] }, severity: 'low' },
+      [],
+      fromDatabase('low', 'LOW'),
+    ],
+  ])(
+    'derives cweIds and severity from %s as 0.6.1 did',
+    async (_case, database_specific, cweIds, severity) => {
+      const {
+        cweIds: derived,
+        severityLabel,
+        severitySource,
+      } = await fetched({ database_specific });
+      expect({ cweIds: derived, severityLabel, severitySource }).toEqual({ cweIds, ...severity });
+    },
+  );
+
+  it.each([
+    [
+      'nested values and an own __proto__ key',
+      { ['__proto__']: { polluted: true }, n: 1.5, t: true, z: null, list: [{ a: 2, b: 1 }, 'x'] },
+    ],
+    ['null', null],
+    ['a string', 'free text'],
+    ['a list', ['a']],
+  ])('keeps a record database_specific of %s whole', async (_case, database_specific) => {
+    const vuln = await fetched({ database_specific });
+    expect(vuln.database_specific).toEqual(database_specific);
+    expect({ cweIds: vuln.cweIds, severityLabel: vuln.severityLabel }).toEqual({
+      cweIds: [],
+      severityLabel: 'MODERATE',
+    });
+    expect(({} as { polluted?: unknown }).polluted).toBeUndefined();
+  });
+
+  it.each([
+    [
+      'entries rebuilt as name, contact, type',
+      [{ type: 'FINDER', contact: ['https://example.com/a'], name: 'A' }, { name: 'B' }],
+      '[{"name":"A","contact":["https://example.com/a"],"type":"FINDER"},{"name":"B"}]',
+    ],
+    [
+      'unreadable entries and fields read as absent',
+      [
+        { name: 5 },
+        { name: 'C', contact: 'x', type: 3 },
+        'str',
+        { contact: ['y'] },
+        null,
+        { name: 'D', contact: ['m', 7], extra: true },
+      ],
+      '[{"name":"C"},{"name":"D"}]',
+    ],
+    ['an empty name and contact list', [{ name: '', contact: [] }], '[{"name":"","contact":[]}]'],
+  ])('keeps credits of %s', async (_case, credits, json) => {
+    expect(JSON.stringify((await fetched({ credits })).credits)).toBe(json);
+  });
+
+  it.each([
+    ['a string', 'someone'],
+    ['null', null],
+    ['an object', { name: 'x' }],
+    ['an empty list', []],
+    ['only unreadable entries', [{ name: 1 }, {}]],
+  ])('answers a record whose credits are %s, with credits absent', async (_case, credits) => {
+    expect(await fetched({ credits })).not.toHaveProperty('credits');
+  });
+
+  it('leaves both fields absent when OSV omits them', async () => {
+    const vuln = await fetched({});
+    expect(vuln).not.toHaveProperty('credits');
+    expect(vuln).not.toHaveProperty('database_specific');
+  });
+});
+
+describe('OsvApiService free-form metadata key order (#73)', () => {
+  /** Rebuild every object with its keys reversed; arrays keep their order. */
+  const reverseKeys = (value: unknown): unknown =>
+    Array.isArray(value)
+      ? value.map(reverseKeys)
+      : value !== null && typeof value === 'object'
+        ? Object.fromEntries(
+            Object.entries(value)
+              .reverse()
+              .map(([key, child]) => [key, reverseKeys(child)]),
+          )
+        : value;
+
+  const RECORD = {
+    id: 'GHSA-x',
+    affected: [
+      {
+        package: { name: 'a', ecosystem: 'npm' },
+        ecosystem_specific: { z: [{ y: 1, x: 2 }, 'b', 'a'], m: { q: null, p: false } },
+        database_specific: { source: 's', last: 'l' },
+        ranges: [
+          {
+            type: 'GIT',
+            events: [{ introduced: '0' }],
+            database_specific: { versions: [{ fixed: '2', introduced: '1' }], cpe: 'c' },
+          },
+        ],
+      },
+    ],
+    database_specific: { url: 'u', review_status: 'UNREVIEWED', nested: { b: 1, a: [3, 1, 2] } },
+  };
+
+  it('normalizes a record byte-identically however OSV orders metadata keys', async () => {
+    const served = [RECORD, reverseKeys(RECORD)];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => Promise.resolve(Response.json(served.shift()))),
+    );
+    const service = new OsvApiService();
+    const first = (await service.getVulnerability('GHSA-x', createMockContext()))!;
+    const second = (await service.getVulnerability('GHSA-x', createMockContext()))!;
+    expect(JSON.stringify(second)).toBe(JSON.stringify(first));
+    const [entry] = first.affected;
+    expect(JSON.stringify(entry!.ecosystem_specific)).toBe(
+      '{"m":{"p":false,"q":null},"z":[{"x":2,"y":1},"b","a"]}',
+    );
+    expect(JSON.stringify(entry!.database_specific)).toBe('{"last":"l","source":"s"}');
+    expect(JSON.stringify(entry!.ranges[0]!.database_specific)).toBe(
+      '{"cpe":"c","versions":[{"fixed":"2","introduced":"1"}]}',
+    );
+    expect(JSON.stringify(first.database_specific)).toBe(
+      '{"nested":{"a":[3,1,2],"b":1},"review_status":"UNREVIEWED","url":"u"}',
+    );
+  });
+
+  it('sorts own __proto__ keys with the rest and keeps them own', async () => {
+    const body =
+      '{"id":"GHSA-x","database_specific":{"z":1,"__proto__":{"polluted":true}},"affected":[{"ecosystem_specific":{"k":1,"__proto__":{"b":2,"a":1}},"ranges":[{"type":"GIT","events":[],"database_specific":{"y":[{"b":1,"__proto__":0}],"__proto__":1}}]}]}';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => Promise.resolve(new Response(body, { status: 200 }))),
+    );
+    const vuln = (await new OsvApiService().getVulnerability('GHSA-x', createMockContext()))!;
+    const [entry] = vuln.affected;
+    const range = entry!.ranges[0]!;
+    expect(JSON.stringify(entry!.ecosystem_specific)).toBe('{"__proto__":{"a":1,"b":2},"k":1}');
+    expect(JSON.stringify(range.database_specific)).toBe(
+      '{"__proto__":1,"y":[{"__proto__":0,"b":1}]}',
+    );
+    expect(JSON.stringify(vuln.database_specific)).toBe('{"__proto__":{"polluted":true},"z":1}');
+    for (const metadata of [
+      entry!.ecosystem_specific,
+      range.database_specific,
+      vuln.database_specific,
+    ])
+      expect(Object.hasOwn(metadata as object, '__proto__')).toBe(true);
+    expect(({} as { polluted?: unknown }).polluted).toBeUndefined();
+  });
+});
+
+describe('versioned OSV query bodies outside GitHub Actions (#69)', () => {
+  /** Record each request body by path; `pages` answers successive `/v1/query` calls. */
+  function captureBodies(pages: unknown[] = [{}], batchStatus = 200) {
+    const requests: Array<{ path: string; body: string }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string, init?: RequestInit) => {
+        const path = new URL(url).pathname;
+        const body = String(init?.body);
+        requests.push({ path, body });
+        if (path === '/v1/querybatch') {
+          if (batchStatus !== 200)
+            return Promise.resolve(
+              Response.json({ code: 3, message: 'invalid query' }, { status: batchStatus }),
+            );
+          const { queries } = JSON.parse(body) as { queries: unknown[] };
+          return Promise.resolve(Response.json({ results: queries.map(() => ({})) }));
+        }
+        const queryCalls = requests.filter((request) => request.path === '/v1/query').length;
+        return Promise.resolve(Response.json(pages[queryCalls - 1] ?? {}));
+      }),
+    );
+    return requests;
+  }
+  const service = new OsvApiService({ timeoutMs: 5000 });
+
+  it('sends the version on every page of a tuple query', async () => {
+    const requests = captureBodies([{ next_page_token: 'tok-1' }, {}]);
+    await service.queryPackage('lodash', 'npm', '4.17.1', createMockContext());
+    expect(requests.map(({ body }) => body)).toEqual([
+      '{"package":{"name":"lodash","ecosystem":"npm"},"version":"4.17.1"}',
+      '{"package":{"name":"lodash","ecosystem":"npm"},"version":"4.17.1","page_token":"tok-1"}',
+    ]);
+  });
+
+  it('sends a PURL body unchanged', async () => {
+    const requests = captureBodies();
+    const pkg = resolvePackage({ purl: 'pkg:npm/lodash@4.17.1' });
+    await service.queryPackage(pkg.name, pkg.ecosystem, pkg.version, createMockContext(), pkg);
+    expect(requests.map(({ body }) => body)).toEqual([
+      '{"package":{"purl":"pkg:npm/lodash@4.17.1"}}',
+    ]);
+  });
+
+  it('binds a cursor to the versioned query', async () => {
+    captureBodies([{ next_page_token: 'tok-1' }]);
+    const first = await new OsvApiService({ timeoutMs: 5000, maxQueryPages: 1 }).queryPackage(
+      'lodash',
+      'npm',
+      '4.17.1',
+      createMockContext(),
+    );
+    if (first.invalid) throw new Error('unexpected invalid result');
+    const resume = (version: string) =>
+      service.queryPackage(
+        'lodash',
+        'npm',
+        version,
+        createMockContext(),
+        { name: 'lodash', ecosystem: 'npm', version },
+        first.nextCursor,
+      );
+    const requests = captureBodies();
+    await resume('4.17.1');
+    expect(requests.map(({ body }) => body)).toEqual([
+      '{"package":{"name":"lodash","ecosystem":"npm"},"version":"4.17.1","page_token":"tok-1"}',
+    ]);
+    await expect(resume('4.17.2')).rejects.toMatchObject({ data: { reason: 'invalid_cursor' } });
+  });
+
+  it.each([
+    ['native preflight', 200, '/v1/querybatch'],
+    ['fallback', 400, '/v1/query'],
+  ])('sends versioned batch bodies on the %s path', async (_path, status, endpoint) => {
+    const requests = captureBodies([{}, {}], status);
+    await service.queryBatch(
+      [
+        { name: 'a', ecosystem: 'npm', version: '1.0.0' },
+        { name: 'b', ecosystem: 'PyPI', version: '2.0' },
+      ],
+      createMockContext(),
+    );
+    const bodies = [
+      '{"package":{"name":"a","ecosystem":"npm"},"version":"1.0.0"}',
+      '{"package":{"name":"b","ecosystem":"PyPI"},"version":"2.0"}',
+    ];
+    expect(requests.filter(({ path }) => path === endpoint).map(({ body }) => body)).toEqual(
+      endpoint === '/v1/querybatch' ? [`{"queries":[${bodies.join(',')}]}`] : bodies,
+    );
+  });
+});
+
+describe('GitHub Actions versions matched locally (#69)', () => {
+  const GHA = 'GitHub Actions';
+  const TJ = 'tj-actions/changed-files';
+  const MRRH = 'GHSA-mrrh-fwg8-r2c3';
+  const tjRecords = ['GHSA-mcph-m25j-8j63', MRRH].map(loadOsvRecord);
+  const tjBody = `{"package":{"name":"${TJ}","ecosystem":"GitHub Actions"}}`;
+  const service = new OsvApiService({ timeoutMs: 5000 });
+  type PackageResult = Awaited<ReturnType<OsvApiService['queryPackage']>>;
+  const valid = (result: PackageResult) => {
+    if (result.invalid) throw new Error(`unexpected invalid result: ${result.message}`);
+    return result;
+  };
+
+  /**
+   * Answer as OSV does for an ecosystem it cannot order: a version-less query returns every
+   * advisory for the package, a versioned one only those whose explicit versions list it.
+   * `pages` splits the version-less answer across page tokens. Returns each query body sent.
+   */
+  function stubGitHubActions(records: RawOsvVulnerability[], pages?: string[][]) {
+    const bodies: string[] = [];
+    const strip = (value: string) => (value.startsWith('v') ? value.slice(1) : value);
+    const answer = (query: {
+      package: { name: string; ecosystem: string };
+      version?: string;
+      page_token?: string;
+    }) => {
+      const matched = records.filter((record) =>
+        record.affected?.some(
+          (entry) =>
+            entry.package?.name === query.package.name &&
+            entry.package?.ecosystem === query.package.ecosystem &&
+            (query.version === undefined ||
+              (entry.versions ?? []).some((listed) => strip(listed) === strip(query.version!))),
+        ),
+      );
+      if (pages === undefined || query.version !== undefined) return { vulns: matched };
+      const index = Number(query.page_token ?? 0);
+      return {
+        vulns: matched.filter(({ id }) => pages[index]!.includes(id)),
+        ...(index + 1 < pages.length ? { next_page_token: String(index + 1) } : {}),
+      };
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string, init?: RequestInit) => {
+        const path = new URL(url).pathname;
+        if (path.startsWith('/v1/vulns/'))
+          return Promise.resolve(
+            Response.json(records.find(({ id }) => path === `/v1/vulns/${id}`)),
+          );
+        bodies.push(String(init?.body));
+        return Promise.resolve(Response.json(answer(JSON.parse(String(init?.body)))));
+      }),
+    );
+    return bodies;
+  }
+
+  it('returns an advisory whose range covers a version OSV only string-matches', async () => {
+    const bodies = stubGitHubActions(tjRecords);
+    const result = valid(await service.queryPackage(TJ, GHA, '45.0.7', createMockContext()));
+    expect(result).toMatchObject({
+      truncated: false,
+      vulns: [{ id: MRRH, fixedVersions: ['46.0.1'], severityLabel: 'HIGH' }],
+    });
+    expect(result.vulns).toHaveLength(1);
+    expect(result).not.toHaveProperty('versionOrderingUnavailable');
+    expect(bodies).toEqual([tjBody]);
+  });
+
+  it('flags a version it cannot order and keeps explicitly listed matches', async () => {
+    stubGitHubActions(['GHSA-5xjx-3w67-w9x9', 'GHSA-vxmw-7h4f-hqxh'].map(loadOsvRecord));
+    const result = valid(
+      await service.queryPackage(
+        'pypa/gh-action-pypi-publish',
+        GHA,
+        'v1.0.0a0',
+        createMockContext(),
+      ),
+    );
+    expect(result).toMatchObject({
+      vulns: [{ id: 'GHSA-5xjx-3w67-w9x9' }],
+      versionOrderingUnavailable: true,
+    });
+    expect(result.vulns).toHaveLength(1);
+  });
+
+  it('does not flag an unordered version whose advisories only list versions', async () => {
+    stubGitHubActions([loadOsvRecord('GHSA-qmg3-hpqr-gqvc')]);
+    const result = valid(
+      await service.queryPackage('reviewdog/action-setup', GHA, 'v1', createMockContext()),
+    );
+    expect(result).toMatchObject({ vulns: [{ id: 'GHSA-qmg3-hpqr-gqvc' }] });
+    expect(result).not.toHaveProperty('versionOrderingUnavailable');
+  });
+
+  it('keeps a package without advisories clean for a version it cannot order', async () => {
+    stubGitHubActions(tjRecords);
+    const result = valid(
+      await service.queryPackage('actions/checkout', GHA, 'v4', createMockContext()),
+    );
+    expect(result).toMatchObject({ vulns: [], truncated: false });
+    expect(result).not.toHaveProperty('versionOrderingUnavailable');
+  });
+
+  it('scopes fixed versions and severity to the queried action', async () => {
+    const entry = (name: string, priority: string, fixed: string) => ({
+      package: { name, ecosystem: GHA },
+      severity: [{ type: 'Ubuntu', score: priority }],
+      ranges: [{ type: 'ECOSYSTEM', events: [{ introduced: '0' }, { fixed }] }],
+    });
+    stubGitHubActions([
+      {
+        id: 'GHSA-shared',
+        affected: [
+          entry('other/action', 'critical', '9.0.0'),
+          entry('owner/action', 'low', '2.0.0'),
+        ],
+      },
+    ]);
+    const query = async (name: string, version: string) =>
+      valid(await service.queryPackage(name, GHA, version, createMockContext())).vulns;
+    expect(await query('owner/action', '1.5.0')).toMatchObject([
+      { id: 'GHSA-shared', fixedVersions: ['2.0.0'], severityLabel: 'LOW' },
+    ]);
+    expect(await query('owner/action', '5.0.0')).toEqual([]);
+    expect(await query('other/action', '5.0.0')).toMatchObject([
+      { id: 'GHSA-shared', fixedVersions: ['9.0.0'], severityLabel: 'CRITICAL' },
+    ]);
+  });
+
+  it('resumes version-less matching through a cursor bound to the versioned query', async () => {
+    const paged = new OsvApiService({ timeoutMs: 5000, maxQueryPages: 1 });
+    const bodies = stubGitHubActions(tjRecords, [['GHSA-mcph-m25j-8j63'], [MRRH]]);
+    const pkg = { name: TJ, ecosystem: GHA, version: '45.0.7' };
+    const first = valid(await paged.queryPackage(TJ, GHA, '45.0.7', createMockContext()));
+    expect(first).toMatchObject({ vulns: [], truncated: true, nextCursor: expect.any(String) });
+    const resumed = valid(
+      await paged.queryPackage(TJ, GHA, '45.0.7', createMockContext(), pkg, first.nextCursor),
+    );
+    expect(resumed).toMatchObject({ vulns: [{ id: MRRH }], truncated: false });
+    expect(bodies).toEqual([tjBody, tjBody.replace(/}$/, ',"page_token":"1"}')]);
+    await expect(
+      paged.queryPackage(
+        TJ,
+        GHA,
+        '40.2.3',
+        createMockContext(),
+        { ...pkg, version: '40.2.3' },
+        first.nextCursor,
+      ),
+    ).rejects.toMatchObject({ data: { reason: 'invalid_cursor' } });
+  });
+
+  it('stops at the page cap and leaves an empty unordered result unconfirmed', async () => {
+    const bodies: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((_url: string, init?: RequestInit) => {
+        bodies.push(String(init?.body));
+        return Promise.resolve(Response.json({ next_page_token: 'more' }));
+      }),
+    );
+    const capped = new OsvApiService({ timeoutMs: 5000, maxQueryPages: 3 });
+    const result = valid(
+      await capped.queryPackage('actions/download-artifact', GHA, 'v4', createMockContext()),
+    );
+    expect(result).toMatchObject({ vulns: [], truncated: true, versionOrderingUnavailable: true });
+    expect(bodies).toHaveLength(3);
+    for (const body of bodies) expect(JSON.parse(body)).not.toHaveProperty('version');
+  });
+
+  it.each([false, true])(
+    'settles at the operation deadline with a completed checkpoint = %s',
+    async (checkpoint) => {
+      vi.useFakeTimers();
+      try {
+        const stalled = (signal: AbortSignal) =>
+          new Response(
+            new ReadableStream({
+              start(controller) {
+                signal.addEventListener('abort', () => controller.error(signal.reason), {
+                  once: true,
+                });
+              },
+            }),
+          );
+        const fetch = vi.fn((_url: string, init: RequestInit) =>
+          Promise.resolve(stalled(init.signal!)),
+        );
+        if (checkpoint)
+          fetch.mockResolvedValueOnce(
+            Response.json({ vulns: tjRecords, next_page_token: 'page-1' }),
+          );
+        vi.stubGlobal('fetch', fetch);
+        const pending = new OsvApiService({ timeoutMs: 60_000 }).queryPackage(
+          TJ,
+          GHA,
+          '45.0.7',
+          createMockContext(),
+        );
+        const assertion = checkpoint
+          ? expect(pending).resolves.toMatchObject({
+              truncated: true,
+              nextCursor: expect.any(String),
+              vulns: [{ id: MRRH }],
+            })
+          : expect(pending).rejects.toMatchObject({ code: JsonRpcErrorCode.Timeout });
+        await vi.advanceTimersByTimeAsync(50_000);
+        await assertion;
+        expect(fetch).toHaveBeenCalledTimes(checkpoint ? 2 : 1);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+});
+
+describe('OsvApiService RUSTSEC informational kind (#70)', () => {
+  /** A crates.io affected entry for `name`, carrying `databaseSpecific` when it is not undefined. */
+  const crate = (name: string, databaseSpecific?: unknown) => ({
+    package: { name, ecosystem: 'crates.io' },
+    ranges: [{ type: 'SEMVER', events: [{ introduced: '0.0.0-0' }] }],
+    ...(databaseSpecific === undefined ? {} : { database_specific: databaseSpecific }),
+  });
+
+  /** Query `ansi_term` 0.12.1 against one advisory with `affected`; returns its package vuln. */
+  async function queried(affected: object[]) {
+    stubOsvApi({ query: () => [{ id: 'RUSTSEC-2026-0001', affected } as RawOsvVulnerability] });
+    const result = await new OsvApiService().queryPackage(
+      'ansi_term',
+      'crates.io',
+      '0.12.1',
+      createMockContext(),
+    );
+    if (result.invalid) throw new Error(result.message);
+    return result.vulns[0]!;
+  }
+
+  it.each([
+    [
+      'the single matching entry',
+      [crate('ansi_term', { informational: 'unmaintained' })],
+      'unmaintained',
+    ],
+    [
+      'the matching entry beside the other RUSTSEC metadata',
+      [crate('ansi_term', { categories: [], cvss: null, informational: 'unsound', source: 'x' })],
+      'unsound',
+    ],
+    [
+      'every matching entry agreeing, names compared as crates.io normalizes them',
+      [
+        crate('ansi_term', { informational: 'notice' }),
+        crate('Ansi-Term', { informational: 'notice' }),
+      ],
+      'notice',
+    ],
+    [
+      'the matching entry, whatever another package publishes',
+      [
+        crate('ansi_term', { informational: 'unsound' }),
+        crate('yansi', { informational: 'unmaintained' }),
+      ],
+      'unsound',
+    ],
+  ])('carries the value of %s', async (_case, affected, kind) => {
+    expect((await queried(affected)).informational).toBe(kind);
+  });
+
+  it.each([
+    ['a null value', [crate('ansi_term', { informational: null })]],
+    ['a number', [crate('ansi_term', { informational: 1 })]],
+    ['a boolean', [crate('ansi_term', { informational: true })]],
+    ['a list', [crate('ansi_term', { informational: ['unmaintained'] })]],
+    ['an object', [crate('ansi_term', { informational: { kind: 'unmaintained' } })]],
+    ['no informational key', [crate('ansi_term', { categories: [], cvss: null })]],
+    ['a null database_specific', [crate('ansi_term', null)]],
+    ['a string database_specific', [crate('ansi_term', 'unmaintained')]],
+    ['no database_specific', [crate('ansi_term')]],
+    [
+      'matching entries that disagree',
+      [
+        crate('ansi_term', { informational: 'unsound' }),
+        crate('ansi-term', { informational: 'notice' }),
+      ],
+    ],
+    [
+      'a matching entry with a null beside one with a value',
+      [
+        crate('ansi_term', { informational: 'unsound' }),
+        crate('ansi-term', { informational: null }),
+      ],
+    ],
+    [
+      'a matching entry without the key beside one with a value',
+      [crate('ansi_term', {}), crate('ansi-term', { informational: 'unsound' })],
+    ],
+    [
+      'a value on another package’s entry only',
+      [crate('ansi_term', {}), crate('yansi', { informational: 'unmaintained' })],
+    ],
+    ['no matching entry', [crate('yansi', { informational: 'unmaintained' })]],
+  ])('leaves the field absent for %s', async (_case, affected) => {
+    expect(await queried(affected)).not.toHaveProperty('informational');
+  });
+
+  it('carries the live RUSTSEC values and never copies one onto an alias twin', async () => {
+    stubOsvApi({
+      query: (pkg) =>
+        pkg.name === 'typemap'
+          ? [loadOsvRecord('GHSA-vfv3-9w6v-23jp'), loadOsvRecord('RUSTSEC-2019-0039')]
+          : [loadOsvRecord('RUSTSEC-2020-0071')],
+    });
+    const service = new OsvApiService();
+    const typemap = await service.queryPackage(
+      'typemap',
+      'crates.io',
+      '0.3.3',
+      createMockContext(),
+    );
+    const time = await service.queryPackage('time', 'crates.io', '0.1.45', createMockContext());
+    if (typemap.invalid || time.invalid) throw new Error('crates.io was rejected.');
+    expect(typemap.vulns.map((v) => [v.id, v.informational])).toEqual([
+      ['GHSA-vfv3-9w6v-23jp', undefined],
+      ['RUSTSEC-2019-0039', 'unmaintained'],
+    ]);
+    expect(typemap.vulns[0]).not.toHaveProperty('informational');
+    expect(time.vulns[0]).not.toHaveProperty('informational');
+    expect(time.vulns[0]!.affected[0]!.database_specific).toMatchObject({ informational: null });
+  });
+
+  it('carries the value into batch briefs and advisory retrieval, never onto a full record', async () => {
+    stubOsvApi({ query: () => [loadOsvRecord('RUSTSEC-2021-0139')] });
+    const service = new OsvApiService();
+    const ansiTerm = { name: 'ansi_term', ecosystem: 'crates.io', version: '0.12.1' };
+    const [row] = await service.queryBatch([ansiTerm], createMockContext());
+    expect(row!.vulns).toEqual([
+      expect.objectContaining({ id: 'RUSTSEC-2021-0139', informational: 'unmaintained' }),
+    ]);
+    const { advisory } = await service.getPackageVulnerability(
+      'RUSTSEC-2021-0139',
+      resolvePackage(ansiTerm),
+      createMockContext(),
+    );
+    expect(advisory!.informational).toBe('unmaintained');
+    const record = await service.getVulnerability('RUSTSEC-2021-0139', createMockContext());
+    expect(record).not.toHaveProperty('informational');
+    expect(record!.affected[0]!.database_specific).toMatchObject({ informational: 'unmaintained' });
   });
 });

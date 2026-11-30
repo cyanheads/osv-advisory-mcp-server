@@ -5,7 +5,12 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import {
+  createFetchMock,
+  createMockContext,
+  getEnrichment,
+  runToolContract,
+} from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createOsvQueryBatch,
@@ -21,6 +26,7 @@ async function fullHandler(...args: Parameters<typeof osvQueryBatch.handler>) {
     .parse(await osvQueryBatch.handler(...args));
 }
 
+import { VERSION_ORDERING_UNAVAILABLE } from '@/mcp-server/tools/inconclusive-result.js';
 import * as osvApiModule from '@/services/osv-api/osv-api-service.js';
 import { expectSingleArgumentIssue } from '../helpers/argument-rejection.js';
 import { contentText, countFrameClosers, scanMarkdown } from '../helpers/markdown.js';
@@ -640,6 +646,7 @@ describe('osvQueryBatch', () => {
           truncated: false,
           error: null,
           vulnCount: 1,
+          distinctVulnCount: 1,
           vulns: [
             {
               id: 'GHSA-29mw-wpgm-hmr9',
@@ -658,6 +665,7 @@ describe('osvQueryBatch', () => {
           truncated: false,
           error: null,
           vulnCount: 0,
+          distinctVulnCount: 0,
           vulns: [],
         },
       ],
@@ -671,8 +679,10 @@ describe('osvQueryBatch', () => {
         truncatedCount: 0,
         errorCount: 0,
         totalVulns: 1,
+        totalDistinctVulns: 1,
         worstSeverity: 'MODERATE',
         vulnerableRows: [0],
+        informationalOnlyRows: [],
         errorRows: [],
         truncatedRows: [],
       },
@@ -699,6 +709,7 @@ describe('osvQueryBatch', () => {
           truncated: false,
           error: null,
           vulnCount: 0,
+          distinctVulnCount: 0,
           vulns: [],
         },
       ],
@@ -712,8 +723,10 @@ describe('osvQueryBatch', () => {
         truncatedCount: 0,
         errorCount: 0,
         totalVulns: 0,
+        totalDistinctVulns: 0,
         worstSeverity: null,
         vulnerableRows: [],
+        informationalOnlyRows: [],
         errorRows: [],
         truncatedRows: [],
       },
@@ -738,6 +751,7 @@ describe('osvQueryBatch', () => {
           truncated: false,
           error: 'Invalid ecosystem.',
           vulnCount: 0,
+          distinctVulnCount: 0,
           vulns: [],
         },
       ],
@@ -751,8 +765,10 @@ describe('osvQueryBatch', () => {
         truncatedCount: 0,
         errorCount: 1,
         totalVulns: 0,
+        totalDistinctVulns: 0,
         worstSeverity: null,
         vulnerableRows: [],
+        informationalOnlyRows: [],
         errorRows: [0],
         truncatedRows: [],
       },
@@ -865,6 +881,7 @@ describe('osvQueryBatch', () => {
           truncated: true,
           error: null,
           vulnCount: 0,
+          distinctVulnCount: 0,
           vulns: [],
         },
       ],
@@ -878,8 +895,10 @@ describe('osvQueryBatch', () => {
         truncatedCount: 1,
         errorCount: 0,
         totalVulns: 0,
+        totalDistinctVulns: 0,
         worstSeverity: null,
         vulnerableRows: [],
+        informationalOnlyRows: [],
         errorRows: [],
         truncatedRows: [0],
       },
@@ -1649,6 +1668,7 @@ describe('osvQueryBatch over a real service and stubbed OSV HTTP', () => {
             truncated: false,
             error: null,
             vulnCount: 1,
+            distinctVulnCount: 1,
             vulns: [
               {
                 id: tag('id'),
@@ -1667,6 +1687,7 @@ describe('osvQueryBatch over a real service and stubbed OSV HTTP', () => {
             truncated: false,
             error: tag('error'),
             vulnCount: 0,
+            distinctVulnCount: 0,
             vulns: [],
           },
         ],
@@ -1680,8 +1701,10 @@ describe('osvQueryBatch over a real service and stubbed OSV HTTP', () => {
           truncatedCount: 0,
           errorCount: 1,
           totalVulns: 1,
+          totalDistinctVulns: 1,
           worstSeverity: null,
           vulnerableRows: [0],
+          informationalOnlyRows: [],
           errorRows: [1],
           truncatedRows: [],
         },
@@ -1836,5 +1859,689 @@ describe('osvQueryBatch over a real service and stubbed OSV HTTP', () => {
       expect(text).toContain('### `time` @ `0.1.44` (crates.io)');
       expect(text).not.toContain('(cargo)');
     });
+  });
+
+  describe('tuple ecosystem suffixes (#66)', () => {
+    it('fails a suffixed no-suffix row alone with its message and queries the other rows resolved', async () => {
+      const bodies = captureOsvQueries([loadOsvRecord('GHSA-29mw-wpgm-hmr9')]);
+      const result = await runToolContract(osvQueryBatch, {
+        packages: [
+          { name: 'jinja2', ecosystem: 'PyPI:foo', version: '2.4.1' },
+          { name: 'lodash', ecosystem: 'npm', version: '4.17.20' },
+          { name: 'openssl', ecosystem: 'Debian:bookworm', version: '3.0.8-1' },
+        ],
+      });
+      const message = 'Ecosystem "PyPI:foo" is not valid: PyPI takes no suffix. Use "PyPI".';
+      expect(bodies).toEqual([
+        { package: { name: 'lodash', ecosystem: 'npm' }, version: '4.17.20' },
+        { package: { name: 'openssl', ecosystem: 'Debian:12' }, version: '3.0.8-1' },
+      ]);
+      expect(result.structuredContent).toMatchObject({
+        results: [
+          { name: 'jinja2', ecosystem: 'PyPI:foo', vulns: [], error: message },
+          { name: 'lodash', ecosystem: 'npm', vulnCount: 1, error: null },
+          { name: 'openssl', ecosystem: 'Debian:12', error: null },
+        ],
+        summary: { totalPackages: 3, errorCount: 1 },
+      });
+      const text = contentText(result);
+      expect(text).toContain(message);
+      expect(text).toContain('`openssl` @ `3.0.8-1` (Debian:12)');
+    });
+  });
+});
+
+describe('osvQueryBatch alias-equivalent findings (#71)', () => {
+  beforeEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    osvApiModule.initOsvApiService({ timeoutMs: 5000 });
+  });
+
+  type RawRecord = ReturnType<typeof loadOsvRecord>;
+  /** One advisory for `name`; `extra` overrides any raw field. */
+  const aliasRecord = (
+    name: string,
+    id: string,
+    aliases: string[],
+    extra: Partial<RawRecord> = {},
+  ): RawRecord => ({
+    id,
+    summary: `Advisory ${id}`,
+    aliases,
+    published: '2014-01-01T00:00:00Z',
+    modified: '2024-01-01T00:00:00Z',
+    affected: [
+      {
+        package: { name, ecosystem: name === 'lodash' ? 'npm' : 'PyPI' },
+        ranges: [{ type: 'ECOSYSTEM', events: [{ introduced: '0' }, { fixed: '9' }] }],
+      },
+    ],
+    ...extra,
+  });
+  /** jinja2: one GHSA/PYSEC pair, a record related only through upstream, and the pair's twin. */
+  const jinja2 = [
+    aliasRecord('jinja2', 'GHSA-8r7q-cvjq-x353', ['CVE-2014-1402', 'PYSEC-2014-8']),
+    aliasRecord('jinja2', 'OSV-2014-1', [], { upstream: ['CVE-2014-1402'] }),
+    aliasRecord('jinja2', 'PYSEC-2014-8', ['CVE-2014-1402', 'GHSA-8r7q-cvjq-x353']),
+  ];
+  /** lodash: two unrelated advisories. */
+  const lodash = [
+    aliasRecord('lodash', 'GHSA-29mw-wpgm-hmr9', ['CVE-2020-28500']),
+    aliasRecord('lodash', 'GHSA-p6mc-m468-83gw', ['CVE-2020-8203']),
+  ];
+  const packages = [
+    { name: 'jinja2', ecosystem: 'PyPI', version: '2.4.1' },
+    { name: 'lodash', ecosystem: 'npm', version: '4.17.15' },
+    { name: 'musl', ecosystem: 'Alpine', version: '1.2.4-r2' },
+  ];
+  const serve = () =>
+    stubOsvApi({
+      query: (pkg) => (pkg.name === 'jinja2' ? jinja2 : pkg.name === 'lodash' ? lodash : []),
+    });
+
+  it('characterizes row counts, finding order and finding fields of alias twins', async () => {
+    serve();
+    const reply = await runToolContract(osvQueryBatch, { packages });
+    const out = osvQueryBatch.output.parse(reply.structuredContent);
+    expect(out.results?.map((row) => row.vulnCount)).toEqual([3, 2, 0]);
+    expect(out.results?.[0]?.vulns.map((v) => v.id)).toEqual([
+      'GHSA-8r7q-cvjq-x353',
+      'OSV-2014-1',
+      'PYSEC-2014-8',
+    ]);
+    expect(out.results?.[0]?.vulns[1]).toMatchObject({ aliases: [], upstream: ['CVE-2014-1402'] });
+    for (const v of out.results?.flatMap((row) => row.vulns) ?? [])
+      expect(Object.keys(v)).toEqual(
+        expect.arrayContaining(['id', 'summary', 'aliases', 'severityLabel', 'fixedVersions']),
+      );
+    expect(out.results?.[2]).toMatchObject({
+      vulns: [],
+      error: expect.stringContaining('Alpine release branch'),
+    });
+    expect(out.summary).toMatchObject({ totalVulns: 5, errorRows: [2], vulnerableRows: [0, 1] });
+    const text = contentText(reply);
+    expect(text).toContain('| Total vulns | 5 |');
+    expect(text).toContain('**Vulnerabilities: 3**');
+    expect(text).toContain('**Vulnerabilities: 2**');
+  });
+
+  it('names each finding’s equivalents within its row and sums distinct counts on both surfaces', async () => {
+    serve();
+    const reply = await runToolContract(osvQueryBatch, { packages });
+    const out = osvQueryBatch.output.parse(reply.structuredContent);
+    expect(out.results?.map((row) => row.distinctVulnCount)).toEqual([2, 2, 0]);
+    expect(out.results?.[0]?.vulns.map((v) => v.sameAs)).toEqual([
+      ['PYSEC-2014-8'],
+      undefined,
+      ['GHSA-8r7q-cvjq-x353'],
+    ]);
+    expect(out.results?.[0]?.vulns[1]).not.toHaveProperty('sameAs');
+    for (const v of out.results?.[1]?.vulns ?? []) expect(v).not.toHaveProperty('sameAs');
+    expect(out.summary).toMatchObject({ totalVulns: 5, totalDistinctVulns: 4 });
+    const text = contentText(reply);
+    expect(text).toContain('| Total distinct vulns | 4 |');
+    expect(text).toContain('**Vulnerabilities: 3** (2 distinct)');
+    expect(text).toContain('**Vulnerabilities: 2** (2 distinct)');
+    expect(text).toContain(
+      '- `GHSA-8r7q-cvjq-x353` — **`CVE-2014-1402`, `PYSEC-2014-8`** → fix: 9\n  Same as: `PYSEC-2014-8`',
+    );
+    expect(text.match(/Same as/g)).toHaveLength(2);
+  });
+
+  it('computes the same row fields on /results and /results/<index> pages', async () => {
+    serve();
+    const rows = await runToolContract(osvQueryBatch, { packages, page: { path: '/results' } });
+    const entries = osvQueryBatch.output.parse(rows.structuredContent).page?.entries;
+    expect(entries?.map((entry) => entry.value)).toMatchObject([
+      {
+        distinctVulnCount: 2,
+        vulns: [{ sameAs: ['PYSEC-2014-8'] }, {}, { sameAs: ['GHSA-8r7q-cvjq-x353'] }],
+      },
+      { distinctVulnCount: 2 },
+      { distinctVulnCount: 0, error: expect.stringContaining('Alpine release branch') },
+    ]);
+    expect(contentText(rows)).toContain('"distinctVulnCount":2');
+    const sameAs = await runToolContract(osvQueryBatch, {
+      packages,
+      page: { path: '/results/0/vulns/2/sameAs' },
+    });
+    expect(osvQueryBatch.output.parse(sameAs.structuredContent).page).toMatchObject({
+      total: 1,
+      entries: [{ key: '0', value: 'GHSA-8r7q-cvjq-x353' }],
+    });
+    const count = await runToolContract(osvQueryBatch, {
+      packages,
+      page: { path: '/results/0/distinctVulnCount' },
+    });
+    expect(osvQueryBatch.output.parse(count.structuredContent).page).toMatchObject({
+      type: 'scalar',
+      entries: [{ key: '', value: 2 }],
+    });
+  });
+
+  it('withholds a failed row’s distinct count behind its lookup failure and sums it as 0', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) =>
+        new URL(url).pathname === '/v1/querybatch'
+          ? Response.json({ results: [{ vulns: [{ id: 'GHSA-x' }] }] })
+          : Response.json({}),
+      ),
+    );
+    const failing = [{ name: 'a', ecosystem: 'npm', version: '1.0.0' }];
+    const initial = await runToolContract(osvQueryBatch, { packages: failing });
+    expect(initial.structuredContent).toMatchObject({
+      results: [{ error: 'OSV could not retrieve advisory GHSA-x.', distinctVulnCount: 0 }],
+      summary: { errorRows: [0], totalDistinctVulns: 0 },
+    });
+    const field = await runToolContract(osvQueryBatch, {
+      packages: failing,
+      page: { path: '/results/0/distinctVulnCount' },
+    });
+    expect(field).toMatchObject({
+      isError: true,
+      structuredContent: {
+        error: {
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          message: 'OSV could not retrieve advisory GHSA-x.',
+        },
+      },
+    });
+    expect(contentText(field)).toContain('OSV could not retrieve advisory GHSA-x.');
+  });
+});
+
+describe('osvQueryBatch GitHub Actions version ordering (#69)', () => {
+  const GHA = 'GitHub Actions';
+  const ARTIFACT = 'actions/download-artifact';
+  const TJ = 'tj-actions/changed-files';
+  const MRRH = 'GHSA-mrrh-fwg8-r2c3';
+  const records = ['GHSA-cxww-7g56-2vh6', 'GHSA-mcph-m25j-8j63', MRRH].map(loadOsvRecord);
+  const packages = [
+    { name: ARTIFACT, ecosystem: GHA, version: 'v4' },
+    { name: ARTIFACT, ecosystem: GHA, version: 'v4.1' },
+    { name: 'actions/checkout', ecosystem: GHA, version: 'v4' },
+    { name: TJ, ecosystem: GHA, version: '45.0.7' },
+    { name: ARTIFACT, ecosystem: GHA, version: 'main' },
+  ];
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    osvApiModule.initOsvApiService({ timeoutMs: 5000 });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  /** Serve the saved advisories as OSV answers a version-less query for each action. */
+  const serve = () =>
+    stubOsvApi({
+      query: (pkg) =>
+        records.filter((record) =>
+          record.affected?.some((entry) => entry.package?.name === pkg.name),
+        ),
+    });
+
+  it('lists unordered rows in ranges and row lines and never counts them clean', async () => {
+    serve();
+    const reply = await runToolContract(osvQueryBatch, { packages });
+    expect(reply.structuredContent).toMatchObject({
+      results: [
+        { versionOrderingUnavailable: true, vulnerable: false, error: null, truncated: false },
+        { versionOrderingUnavailable: true, vulnerable: false },
+        { vulnerable: false },
+        { vulnerable: true, vulns: [{ id: MRRH }] },
+        { versionOrderingUnavailable: true, vulnerable: false },
+      ],
+      summary: { cleanCount: 1, vulnerableCount: 1, versionOrderingUnavailableRowRanges: '0-1,4' },
+    });
+    const output = osvQueryBatch.output.parse(reply.structuredContent);
+    for (const index of [2, 3])
+      expect(output.results?.[index]).not.toHaveProperty('versionOrderingUnavailable');
+    expect(output.results?.[3]?.vulns).toHaveLength(1);
+    expect(output.summary).not.toHaveProperty('sourceResolutionUnavailableRowRanges');
+    const text = contentText(reply);
+    expect(text).toContain('versionOrderingUnavailableRowRanges: 0-1,4');
+    expect(text).toContain(
+      `Row 0: \`${ARTIFACT}\` @ \`v4\` (GitHub Actions) — No findings. ${VERSION_ORDERING_UNAVAILABLE}`,
+    );
+    expect(text).toContain('`actions/checkout` @ `v4` (GitHub Actions) — clean');
+    expect(text).not.toMatch(/download-artifact` @ `v4` \(GitHub Actions\) — clean/);
+    expect(text).not.toContain('package(s) clean');
+  });
+
+  it('omits the ranges and keeps the all-clean notice when every row is ordered or unflagged', async () => {
+    serve();
+    const reply = await runToolContract(osvQueryBatch, {
+      packages: [
+        { name: 'actions/checkout', ecosystem: GHA, version: 'v4' },
+        { name: TJ, ecosystem: GHA, version: '46.0.1' },
+      ],
+    });
+    const output = osvQueryBatch.output.parse(reply.structuredContent);
+    expect(output.summary).toMatchObject({ cleanCount: 2, vulnerableCount: 0 });
+    expect(output.summary).not.toHaveProperty('versionOrderingUnavailableRowRanges');
+    const text = contentText(reply);
+    expect(text).toContain('All 2 package(s) clean — no known vulnerabilities.');
+    expect(text).not.toContain('versionOrderingUnavailable');
+  });
+
+  it('re-evaluates the row a /results page selects', async () => {
+    serve();
+    const row = await runToolContract(osvQueryBatch, { packages, page: { path: '/results/0' } });
+    expect(row.structuredContent).toMatchObject({
+      page: {
+        entries: expect.arrayContaining([
+          { key: 'versionOrderingUnavailable', value: true },
+          { key: 'vulns', value: [] },
+        ]),
+      },
+    });
+    expect(contentText(row)).toContain('versionOrderingUnavailable');
+    const vulns = await runToolContract(osvQueryBatch, {
+      packages,
+      page: { path: '/results/3/vulns' },
+    });
+    expect(osvQueryBatch.output.parse(vulns.structuredContent).page).toMatchObject({
+      type: 'array',
+      total: 1,
+    });
+    expect(contentText(vulns)).toContain(MRRH);
+    expect(contentText(vulns)).not.toContain('GHSA-mcph-m25j-8j63');
+  });
+
+  it('keeps the flag readable on a row whose lookup failed', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) =>
+        new URL(url).pathname === '/v1/querybatch'
+          ? Response.json({ results: [{ vulns: [{ id: 'GHSA-cxww-7g56-2vh6' }] }] })
+          : Response.json({}),
+      ),
+    );
+    const failed = [{ name: ARTIFACT, ecosystem: GHA, version: 'v4' }];
+    const error = 'OSV could not retrieve advisory GHSA-cxww-7g56-2vh6.';
+    const initial = await runToolContract(osvQueryBatch, { packages: failed });
+    expect(initial.structuredContent).toMatchObject({
+      results: [{ error, versionOrderingUnavailable: true }],
+      summary: { errorCount: 1, cleanCount: 0, versionOrderingUnavailableRowRanges: '0' },
+    });
+    const flag = await runToolContract(osvQueryBatch, {
+      packages: failed,
+      page: { path: '/results/0/versionOrderingUnavailable' },
+    });
+    expect(flag.isError).not.toBe(true);
+    expect(osvQueryBatch.output.parse(flag.structuredContent).page).toMatchObject({
+      type: 'scalar',
+      total: 1,
+      entries: [{ key: '', value: true }],
+    });
+    expect(contentText(flag)).toContain('{"key":"","value":true}');
+    const vulns = await runToolContract(osvQueryBatch, {
+      packages: failed,
+      page: { path: '/results/0/vulns' },
+    });
+    expect(vulns).toMatchObject({
+      isError: true,
+      structuredContent: { error: { code: JsonRpcErrorCode.ServiceUnavailable, message: error } },
+    });
+  });
+
+  it('answers rows whose listed advisory OSV no longer serves from a /v1/query re-read', async () => {
+    const MCPH = 'GHSA-mcph-m25j-8j63';
+    const tj = records.filter(({ id }) => id === MCPH || id === MRRH);
+    const unrouted: string[] = [];
+    const http = createFetchMock([
+      {
+        method: 'POST',
+        match: 'https://api.osv.dev/v1/querybatch',
+        respond: async (request) => {
+          const { queries } = (await request.json()) as { queries: unknown[] };
+          return Response.json({
+            results: queries.map(() => ({ vulns: tj.map(({ id }) => ({ id })) })),
+          });
+        },
+      },
+      {
+        method: 'GET',
+        match: `https://api.osv.dev/v1/vulns/${MRRH}`,
+        respond: () => Response.json(loadOsvRecord(MRRH)),
+      },
+      {
+        method: 'GET',
+        match: `https://api.osv.dev/v1/vulns/${MCPH}`,
+        respond: () =>
+          Response.json({ code: 5, message: 'Vulnerability not found' }, { status: 404 }),
+      },
+      {
+        method: 'POST',
+        match: 'https://api.osv.dev/v1/query',
+        respond: () => Response.json({ vulns: tj }),
+      },
+      {
+        match: () => true,
+        respond: (request) => {
+          unrouted.push(`${request.method} ${request.url}`);
+          return Response.json({ message: 'unrouted' }, { status: 599 });
+        },
+      },
+    ]);
+    http.install();
+    try {
+      const reply = await runToolContract(osvQueryBatch, {
+        packages: ['45.0.7', '46.0.1'].map((version) => ({ name: TJ, ecosystem: GHA, version })),
+      });
+      expect(reply.structuredContent).toMatchObject({
+        results: [
+          { error: null, vulnerable: true, vulns: [{ id: MRRH }] },
+          { error: null, vulnerable: false, vulns: [] },
+        ],
+        summary: { errorCount: 0, cleanCount: 1, vulnerableCount: 1 },
+      });
+      const output = osvQueryBatch.output.parse(reply.structuredContent);
+      for (const row of output.results ?? [])
+        expect(row).not.toHaveProperty('versionOrderingUnavailable');
+      const text = contentText(reply);
+      expect(text).toContain(MRRH);
+      expect(text).toContain(`\`${TJ}\` @ \`46.0.1\` (GitHub Actions) — clean`);
+      expect(text).not.toContain('could not retrieve');
+      expect(unrouted).toEqual([]);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('keeps both interleaved row-range fields within the assembled budget at 1000 rows', async () => {
+    const many = Array.from({ length: 1000 }, (_, i) => ({
+      name: `pkg${i}`,
+      ecosystem: 'npm',
+      version: '1.0.0',
+    }));
+    vi.spyOn(osvApiModule, 'getOsvApiService').mockReturnValue({
+      queryBatch: async (submitted: typeof many) =>
+        submitted.map((pkg, i) => ({
+          ...pkg,
+          vulns: [],
+          error: null,
+          truncated: false,
+          ...(i % 3 === 0
+            ? { sourceNames: [pkg.name], sourceResolutionUnavailable: true }
+            : i % 3 === 1
+              ? { versionOrderingUnavailable: true }
+              : {}),
+        })),
+    } as unknown as ReturnType<typeof osvApiModule.getOsvApiService>);
+    const reply = await runToolContract(osvQueryBatch, { packages: many });
+    expect(reply.isError).not.toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(reply))).toBeLessThanOrEqual(24000);
+    const unresolved = Array.from({ length: 334 }, (_, k) => 3 * k).join(',');
+    const unordered = Array.from({ length: 333 }, (_, k) => 3 * k + 1).join(',');
+    expect(osvQueryBatch.output.parse(reply.structuredContent).summary).toMatchObject({
+      cleanCount: 333,
+      sourceResolutionUnavailableRowRanges: unresolved,
+      versionOrderingUnavailableRowRanges: unordered,
+    });
+    expect(scanMarkdown(contentText(reply)).literalText).toContain(unordered);
+  });
+});
+
+describe('osvQueryBatch RUSTSEC informational findings (#70)', () => {
+  beforeEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    osvApiModule.initOsvApiService({ timeoutMs: 5000 });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  const ANSI_TERM = { name: 'ansi_term', ecosystem: 'crates.io', version: '0.12.1' };
+  const TYPEMAP = { name: 'typemap', ecosystem: 'crates.io', version: '0.3.3' };
+  const ADVISORIES: Record<string, string[]> = {
+    ansi_term: ['RUSTSEC-2021-0139'],
+    typemap: ['GHSA-vfv3-9w6v-23jp', 'RUSTSEC-2019-0039'],
+  };
+
+  /**
+   * Answer preflight with the saved advisories of each crate and their GETs with the saved
+   * records, or with `detail` when set; OSV rejects a NotAnEco query by its index.
+   */
+  function serveCrates(detail?: (id: string) => Response) {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const path = new URL(url).pathname;
+        if (path === '/v1/querybatch') {
+          const { queries } = JSON.parse(String(init?.body)) as {
+            queries: Array<{ package: { name: string; ecosystem: string } }>;
+          };
+          const rejected = queries.findIndex((query) => query.package.ecosystem === 'NotAnEco');
+          if (rejected !== -1)
+            return Response.json(
+              { code: 3, message: `error in query at index ${rejected}: invalid ecosystem` },
+              { status: 400 },
+            );
+          return Response.json({
+            results: queries.map((query) => ({
+              vulns: (ADVISORIES[query.package.name] ?? []).map((id) => ({ id })),
+            })),
+          });
+        }
+        expect(path).toMatch(/^\/v1\/vulns\//);
+        const id = decodeURIComponent(path.slice('/v1/vulns/'.length));
+        return detail ? detail(id) : Response.json(loadOsvRecord(id));
+      }),
+    );
+  }
+
+  it('labels the ansi_term 0.12.1 finding on both surfaces and lists its row', async () => {
+    serveCrates();
+    const reply = await runToolContract(osvQueryBatch, { packages: [ANSI_TERM] });
+    const out = osvQueryBatch.output.parse(reply.structuredContent);
+    expect(out.results?.[0]?.vulns).toEqual([
+      expect.objectContaining({ id: 'RUSTSEC-2021-0139', informational: 'unmaintained' }),
+    ]);
+    expect(out.summary).toMatchObject({ vulnerableRows: [0], informationalOnlyRows: [0] });
+    const text = contentText(reply);
+    expect(text).toContain('- `RUSTSEC-2021-0139` (informational: unmaintained)');
+    expect(text).toContain('informationalOnlyRows: [0]');
+  });
+
+  it('keeps a typemap row out of informationalOnlyRows because its GHSA twin carries none', async () => {
+    serveCrates();
+    const reply = await runToolContract(osvQueryBatch, { packages: [TYPEMAP] });
+    const out = osvQueryBatch.output.parse(reply.structuredContent);
+    const vulns = out.results![0]!.vulns;
+    expect(vulns.map((v) => [v.id, v.severityLabel, v.informational])).toEqual([
+      ['GHSA-vfv3-9w6v-23jp', 'CRITICAL', undefined],
+      ['RUSTSEC-2019-0039', null, 'unmaintained'],
+    ]);
+    expect(vulns[0]).not.toHaveProperty('informational');
+    expect(out.summary).toMatchObject({
+      vulnerableRows: [0],
+      informationalOnlyRows: [],
+      worstSeverity: 'CRITICAL',
+    });
+    const text = contentText(reply);
+    expect(text).toContain('- `GHSA-vfv3-9w6v-23jp` [CRITICAL] — **`RUSTSEC-2019-0039`**\n');
+    expect(text).toContain('- `RUSTSEC-2019-0039` (informational: unmaintained) — **`GHSA');
+    expect(text).toContain('informationalOnlyRows: []');
+  });
+
+  it('keeps the counts, row lists and worst severity of a mixed batch', async () => {
+    serveCrates();
+    const reply = await runToolContract(osvQueryBatch, {
+      packages: [
+        TYPEMAP,
+        ANSI_TERM,
+        { name: 'serde', ecosystem: 'crates.io', version: '1.0.200' },
+        { name: 'no-such-crate-osv-advisory', ecosystem: 'crates.io', version: '0.1.0' },
+        { name: 'x', ecosystem: 'NotAnEco', version: '1.0.0' },
+      ],
+    });
+    expect(osvQueryBatch.output.parse(reply.structuredContent).summary).toMatchObject({
+      vulnerableCount: 2,
+      vulnerableRows: [0, 1],
+      cleanCount: 2,
+      errorCount: 1,
+      errorRows: [4],
+      truncatedCount: 0,
+      truncatedRows: [],
+      totalVulns: 3,
+      worstSeverity: 'CRITICAL',
+      informationalOnlyRows: [1],
+    });
+  });
+
+  it('withholds the finding field under a row whose lookup failed', async () => {
+    const failure = 'OSV could not retrieve advisory RUSTSEC-2021-0139.';
+    serveCrates(() => Response.json({}));
+    const initial = await runToolContract(osvQueryBatch, { packages: [ANSI_TERM] });
+    expect(osvQueryBatch.output.parse(initial.structuredContent)).toMatchObject({
+      results: [{ error: failure, vulns: [] }],
+      summary: { errorRows: [0], informationalOnlyRows: [] },
+    });
+    for (const path of ['/results/0/vulns', '/results/0/vulns/0/informational']) {
+      const reply = await runToolContract(osvQueryBatch, { packages: [ANSI_TERM], page: { path } });
+      expect(reply).toMatchObject({
+        isError: true,
+        structuredContent: {
+          error: { code: JsonRpcErrorCode.ServiceUnavailable, message: failure },
+        },
+      });
+      expect(contentText(reply)).toContain(failure);
+    }
+  });
+
+  it('lists only vulnerable, complete, error-free rows whose every finding is informational', async () => {
+    const finding = (id: string, informational?: string) => ({
+      id,
+      summary: '',
+      aliases: [],
+      severityLabel: informational ? null : 'HIGH',
+      fixedVersions: [],
+      ...(informational ? { informational } : {}),
+    });
+    const row = (name: string, vulns: object[], extra: object = {}) => ({
+      name,
+      ecosystem: 'crates.io',
+      version: '1.0.0',
+      vulns,
+      error: null,
+      truncated: false,
+      ...extra,
+    });
+    const rows = [
+      row('informational', [finding('RUSTSEC-1', 'unmaintained')]),
+      row('mixed', [finding('RUSTSEC-2', 'unsound'), finding('GHSA-2')]),
+      row('truncated', [finding('RUSTSEC-3', 'unsound')], { truncated: true }),
+      row('clean', []),
+      row('errored', [], { error: 'Failed' }),
+      row('errored-truncated', [], { error: 'Failed', truncated: true }),
+      row('unresolved', [finding('RUSTSEC-4', 'notice')], {
+        sourceNames: ['unresolved'],
+        sourceResolutionUnavailable: true,
+      }),
+      row('unordered', [finding('RUSTSEC-5', 'notice')], { versionOrderingUnavailable: true }),
+      row('kinds', [finding('RUSTSEC-6', 'unsound'), finding('RUSTSEC-7', 'unmaintained')]),
+      row('plain', [finding('GHSA-8')]),
+    ];
+    vi.spyOn(osvApiModule, 'getOsvApiService').mockReturnValue({
+      queryBatch: async () => rows,
+    } as unknown as ReturnType<typeof osvApiModule.getOsvApiService>);
+    const reply = await runToolContract(osvQueryBatch, {
+      packages: rows.map(({ name }) => ({ name, ecosystem: 'crates.io', version: '1.0.0' })),
+    });
+    const { summary } = osvQueryBatch.output.parse(reply.structuredContent);
+    expect(summary).toMatchObject({
+      vulnerableRows: [0, 1, 2, 6, 7, 8, 9],
+      errorRows: [4, 5],
+      truncatedRows: [2, 5],
+      cleanCount: 1,
+      informationalOnlyRows: [0, 8],
+    });
+    expect(contentText(reply)).toContain('informationalOnlyRows: [0,8]');
+  });
+});
+
+describe('osvQueryBatch initial preview when no row fits (#70)', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  /**
+   * 1000 vulnerable, upstream-truncated rows whose two row-range fields fragment: Ubuntu source
+   * resolution unavailable on two of every three rows, version ordering on the third.
+   */
+  function fragmentedRows(submitted: Array<{ name: string; ecosystem: string; version: string }>) {
+    const vuln = {
+      id: 'GHSA-test',
+      summary: 's',
+      aliases: [],
+      severityLabel: 'HIGH',
+      fixedVersions: [],
+    };
+    return submitted.map((pkg, i) => ({
+      ...pkg,
+      vulns: [vuln],
+      error: null,
+      truncated: true,
+      ...(i % 3 < 2 ? { sourceResolutionUnavailable: true } : { versionOrderingUnavailable: true }),
+    }));
+  }
+
+  it('returns the complete summary and the overflow with an empty preview', async () => {
+    const packages = Array.from({ length: 1000 }, (_, i) => ({
+      name: `pkg${i}`,
+      ecosystem: 'npm',
+      version: '1.0.0',
+    }));
+    vi.spyOn(osvApiModule, 'getOsvApiService').mockReturnValue({
+      queryBatch: async (submitted: typeof packages) => fragmentedRows(submitted),
+    } as unknown as ReturnType<typeof osvApiModule.getOsvApiService>);
+    const reply = await runToolContract(osvQueryBatch, { packages });
+    expect(reply.isError).not.toBe(true);
+    const out = osvQueryBatch.output.parse(reply.structuredContent);
+    expect(out.results).toBeUndefined();
+    expect(out.preview).toEqual({
+      rows: [],
+      totalRows: 1000,
+      nextOffset: 0,
+      notice:
+        'Initial-scan preview; row keys are original input indices. Remaining rows and deferred values are omitted, never confirmed clean. Retrieve /results for fresh row pages.',
+    });
+    expect(out.overflow).toMatchObject({
+      complete: ['summary'],
+      omitted: [{ path: '/results', type: 'array', total: 1000 }],
+      page: { path: '/results', offset: 0 },
+    });
+    const every = Array.from({ length: 1000 }, (_, i) => i);
+    expect(out.summary).toMatchObject({
+      totalPackages: 1000,
+      vulnerableCount: 1000,
+      truncatedCount: 1000,
+      vulnerableRows: every,
+      truncatedRows: every,
+      informationalOnlyRows: [],
+      sourceResolutionUnavailableRowRanges: Array.from({ length: 334 }, (_, k) =>
+        k === 333 ? '999' : `${3 * k}-${3 * k + 1}`,
+      ).join(','),
+      versionOrderingUnavailableRowRanges: Array.from({ length: 333 }, (_, k) => 3 * k + 2).join(
+        ',',
+      ),
+    });
+    const text = contentText(reply);
+    expect(text).toContain('## OSV Batch Scan Summary\n{"totalPackages":1000,');
+    expect(text).toContain(`"truncatedRows":${JSON.stringify(every)}`);
+    expect(text).toContain('"informationalOnlyRows":[]');
+    expect(text).toContain('"rows":[],"totalRows":1000,"nextOffset":0');
+    const rows = await runToolContract(osvQueryBatch, { packages, page: out.overflow!.page });
+    expect(rows.isError).not.toBe(true);
+    const page = osvQueryBatch.output.parse(rows.structuredContent).page!;
+    expect(page).toMatchObject({ path: '/results', offset: 0, total: 1000 });
+    expect(page.entries?.[0]?.key).toBe('0');
   });
 });

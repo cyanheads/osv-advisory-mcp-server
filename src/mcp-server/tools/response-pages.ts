@@ -139,9 +139,16 @@ function descriptor(path: string, value: unknown): z.infer<typeof Deferred> {
   return { path, type, total };
 }
 
+/** OSV's free-form metadata fields: upstream sets their keys, so they are unbounded. */
+const FREE_FORM_FIELDS: ReadonlySet<string> = new Set(['database_specific', 'ecosystem_specific']);
+
+/** Keys an `invalid_page_path` offers for an array or a node inside free-form metadata. */
+const BOUNDED_AVAILABLE_KEYS = 12;
+
 /** Resolve own normalized properties only; prototype names never select inherited state. */
 export function resolvePointer(root: unknown, path: string): unknown {
   let node = root;
+  let freeForm = false;
   for (const token of path === '' ? [] : path.slice(1).split('/')) {
     const key = token.replaceAll('~1', '/').replaceAll('~0', '~');
     if (
@@ -151,17 +158,22 @@ export function resolvePointer(root: unknown, path: string): unknown {
       (node as Record<string, unknown>)[key] === undefined ||
       (Array.isArray(node) && !/^(0|[1-9]\d*)$/.test(key))
     ) {
-      const available =
+      // Only keys with a value can be selected, so only those are offered: every key of an object
+      // the output schema defines, the first few indices of an array or keys of free-form metadata.
+      const keys =
         node !== null && typeof node === 'object'
-          ? Object.keys(node)
-              .slice(0, 12)
-              .map((k) => k.slice(0, 60))
+          ? Object.entries(node)
+              .filter(([, value]) => value !== undefined)
+              .map(([k]) => k.slice(0, 60))
           : [];
+      const available =
+        freeForm || Array.isArray(node) ? keys.slice(0, BOUNDED_AVAILABLE_KEYS) : keys;
       throw validationError('Unknown page path. Select an available parent field.', {
         reason: 'invalid_page_path',
         available,
       });
     }
+    freeForm ||= FREE_FORM_FIELDS.has(key);
     node = (node as Record<string, unknown>)[key];
   }
   return node;
@@ -244,14 +256,20 @@ export function renderRetrieval(
       });
     } else if (key === 'preview' && result.preview && Array.isArray(result.preview.vulns)) {
       const { vulns, ...metadata } = result.preview;
-      const columns = ['id', 'aliases', 'severityLabel', 'fixedVersions'] as const;
-      const rows = vulns.map(({ id, aliases, severityLabel, fixedVersions, upstream }) => [
-        id,
-        aliases,
-        severityLabel,
-        fixedVersions,
-        ...(upstream === undefined ? [] : [upstream]),
-      ]);
+      // Rows stay positional: once one row carries informational, every row holds its slot.
+      const hasInformational = vulns.some((vuln) => vuln.informational !== undefined);
+      const columns = ['id', 'aliases', 'severityLabel', 'fixedVersions'];
+      if (hasInformational) columns.push('informational');
+      const rows = vulns.map(
+        ({ id, aliases, severityLabel, fixedVersions, informational, upstream }) => [
+          id,
+          aliases,
+          severityLabel,
+          fixedVersions,
+          ...(hasInformational ? [informational ?? null] : []),
+          ...(upstream === undefined ? [] : [upstream]),
+        ],
+      );
       const hasUpstream = vulns.some((vuln) => vuln.upstream !== undefined);
       const header = `${columns.join(' | ')}${hasUpstream ? ' | upstream (when present)' : ''}`;
       const data = hasUpstream

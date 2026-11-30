@@ -6,11 +6,12 @@
  */
 
 import { CVSS } from '@turingpointde/cvss.js';
-import type {
-  OsvSeveritySource,
-  RawOsvAffected,
-  RawOsvSeverity,
-  RawOsvVulnerability,
+import {
+  type OsvSeveritySource,
+  type RawOsvAffected,
+  RawOsvDatabaseFieldsSchema,
+  type RawOsvSeverity,
+  type RawOsvVulnerability,
 } from './types.js';
 
 /** A normalized severity label, highest last. */
@@ -87,7 +88,7 @@ export function deriveSeverity(
   raw: RawOsvVulnerability,
   scope: RawOsvAffected[] | undefined,
 ): DerivedSeverity {
-  const published = raw.database_specific?.severity;
+  const published = RawOsvDatabaseFieldsSchema.parse(raw.database_specific)?.severity;
   const providerLabel = published && PROVIDER_LABELS.get(published.toLowerCase());
   if (published && providerLabel) {
     return {

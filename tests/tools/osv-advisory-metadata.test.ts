@@ -2,15 +2,17 @@
  * @fileoverview Checks OSV metadata through real normalization and assembled MCP replies.
  * @module tests/tools/osv-advisory-metadata.test
  */
+import { createHash } from 'node:crypto';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { osvGetVulnerability } from '@/mcp-server/tools/definitions/osv-get-vulnerability.tool.js';
 import { osvQueryBatch } from '@/mcp-server/tools/definitions/osv-query-batch.tool.js';
+import { osvQueryCommit } from '@/mcp-server/tools/definitions/osv-query-commit.tool.js';
 import { osvQueryPackage } from '@/mcp-server/tools/definitions/osv-query-package.tool.js';
 import { RESPONSE_BYTES } from '@/mcp-server/tools/response-pages.js';
 import { initOsvApiService } from '@/services/osv-api/osv-api-service.js';
 import { contentText, scanMarkdown } from '../helpers/markdown.js';
-import { captureOsvQueries } from '../helpers/osv-fixtures.js';
+import { captureOsvQueries, loadOsvRecord } from '../helpers/osv-fixtures.js';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -269,5 +271,447 @@ it('preserves published range metadata in detail and nested field pages', async 
   expect(await getPage('/affected/0/ranges/1/database_specific')).toMatchObject({
     entries: [],
     total: 0,
+  });
+});
+
+/** Rebuild every object with its keys reversed, nested objects included; arrays keep their order. */
+function reverseKeys(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(reverseKeys);
+  if (value === null || typeof value !== 'object') return value;
+  return Object.fromEntries(
+    Object.entries(value)
+      .reverse()
+      .map(([key, child]) => [key, reverseKeys(child)]),
+  );
+}
+
+/** Serve `record` for every OSV request, with every object's keys reversed on alternate requests. */
+function serveReordering(record: object): void {
+  let served = 0;
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(() => Promise.resolve(Response.json(served++ % 2 ? reverseKeys(record) : record))),
+  );
+}
+
+/** Follow `path` of advisory `id` to its end, collecting every complete entry. */
+async function walkPages(id: string, path: string, withRevision: boolean) {
+  const entries: Array<[string, unknown]> = [];
+  let offset = 0;
+  let revision: string | undefined;
+  let pages = 0;
+  while (true) {
+    const reply = await runToolContract(osvGetVulnerability, {
+      id,
+      page: { path, offset, ...(withRevision && revision !== undefined ? { revision } : {}) },
+    });
+    expect(reply.isError).not.toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(reply))).toBeLessThanOrEqual(RESPONSE_BYTES);
+    const page = osvGetVulnerability.output.parse(reply.structuredContent).page!;
+    for (const entry of page.entries ?? []) entries.push([entry.key, entry.value]);
+    pages++;
+    if (page.nextOffset === null) return { entries, pages };
+    expect(page.nextOffset).toBeGreaterThan(offset);
+    offset = page.nextOffset;
+    revision = page.revision;
+  }
+}
+
+/** Free-form metadata at every level OSV publishes it, keys out of sorted order, beside credits. */
+const METADATA_RECORD = {
+  id: 'GHSA-w24r-5266-9c3c',
+  summary: 'Metadata at every level',
+  details: 'Details.',
+  aliases: ['CVE-2026-0001'],
+  modified: '2026-11-01T00:00:00Z',
+  published: '2026-10-01T00:00:00Z',
+  schema_version: '1.7.3',
+  severity: [{ type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:L' }],
+  affected: [
+    {
+      package: { name: 'example.com/mod', ecosystem: 'Go', purl: 'pkg:golang/example.com/mod' },
+      ranges: [
+        {
+          type: 'SEMVER',
+          events: [{ introduced: '0' }, { fixed: '1.2.3' }],
+          database_specific: {
+            source: 'CPE_RANGE',
+            extracted_events: [{ source: 'CPE', range: [{ fixed: '1.2.3' }, { introduced: '0' }] }],
+          },
+        },
+      ],
+      versions: ['1.0.0', '0.9.0'],
+      ecosystem_specific: {
+        imports: [{ symbols: ['Server.Serve', 'ListenAndServe'], path: 'example.com/mod/http' }],
+        affects: { os: ['linux'], arch: ['amd64'] },
+      },
+      database_specific: {
+        source: 'https://vuln.go.dev/ID/GO-2026-0001.json',
+        last_known_affected_version_range: '< 1.2.3',
+      },
+    },
+  ],
+  references: [{ type: 'WEB', url: 'https://example.com/advisory' }],
+  credits: [{ type: 'FINDER', contact: ['https://example.com/finder'], name: 'Finder' }],
+  database_specific: {
+    severity: 'LOW',
+    nvd_published_at: null,
+    github_reviewed_at: '2026-10-02T00:00:00Z',
+    github_reviewed: true,
+    cwe_ids: ['CWE-400', 'CWE-1333'],
+  },
+};
+
+describe('free-form metadata key order (#73)', () => {
+  it('returns one full reply however OSV orders metadata keys', async () => {
+    initOsvApiService();
+    serveReordering(METADATA_RECORD);
+    const first = await runToolContract(osvGetVulnerability, { id: METADATA_RECORD.id });
+    const second = await runToolContract(osvGetVulnerability, { id: METADATA_RECORD.id });
+    expect(first.isError).not.toBe(true);
+    expect(JSON.stringify(second)).toBe(JSON.stringify(first));
+  });
+
+  it.each([
+    '',
+    '/affected',
+    '/affected/0',
+    '/affected/0/ecosystem_specific',
+    '/affected/0/ecosystem_specific/imports/0',
+    '/affected/0/database_specific',
+    '/affected/0/ranges',
+    '/affected/0/ranges/0/database_specific',
+    '/credits',
+    '/database_specific',
+  ])('returns one revision and one reply for %j however OSV orders metadata keys', async (path) => {
+    initOsvApiService();
+    serveReordering(METADATA_RECORD);
+    const first = await runToolContract(osvGetVulnerability, {
+      id: METADATA_RECORD.id,
+      page: { path },
+    });
+    const { revision } = osvGetVulnerability.output.parse(first.structuredContent).page!;
+    const second = await runToolContract(osvGetVulnerability, {
+      id: METADATA_RECORD.id,
+      page: { path, revision },
+    });
+    expect(first.isError).not.toBe(true);
+    expect(second.isError).not.toBe(true);
+    expect(JSON.stringify(second)).toBe(JSON.stringify(first));
+  });
+
+  /** An object node OSV serves in reverse-sorted key order, too large for one reply. */
+  const WIDE = Object.fromEntries(
+    Array.from({ length: 20 }, (_, index) => [
+      `symbol_${String.fromCharCode(116 - index)}`,
+      `${index}:`.padEnd(2000, 'x'),
+    ]),
+  );
+  const WIDE_RECORD = {
+    id: 'GO-2026-6910',
+    affected: [{ package: { name: 'example.com/mod', ecosystem: 'Go' }, ecosystem_specific: WIDE }],
+  };
+  const WIDE_PATH = '/affected/0/ecosystem_specific';
+
+  it.each([
+    ['with', true],
+    ['without', false],
+  ])(
+    'pages an object node %s revisions, each key once, across reordered fetches',
+    async (_label, withRevision) => {
+      initOsvApiService();
+      serveReordering(WIDE_RECORD);
+      const { entries, pages } = await walkPages(WIDE_RECORD.id, WIDE_PATH, withRevision);
+      expect(pages).toBeGreaterThan(2);
+      expect(entries.map(([key]) => key)).toEqual(Object.keys(WIDE).sort());
+      expect(Object.fromEntries(entries)).toEqual(WIDE);
+    },
+  );
+
+  it('fails a revision taken over OSV key order once, then completes after a restart', async () => {
+    initOsvApiService();
+    serveReordering(WIDE_RECORD);
+    // 0.6.1 hashed this node in the key order OSV served it.
+    const legacy = createHash('sha256').update(JSON.stringify(WIDE)).digest('hex');
+    const stale = await runToolContract(osvGetVulnerability, {
+      id: WIDE_RECORD.id,
+      page: { path: WIDE_PATH, offset: 5, revision: legacy },
+    });
+    expect(stale.structuredContent).toMatchObject({
+      error: { data: { reason: 'stale_page_revision' } },
+    });
+    const { entries } = await walkPages(WIDE_RECORD.id, WIDE_PATH, true);
+    expect(Object.fromEntries(entries)).toEqual(WIDE);
+  });
+
+  // Revisions a 0.6.1 server announced for these nodes; their continuations must still validate.
+  it.each([
+    ['/references', 'd9069389cffd2e961c4ad164c46fd32ed4d65a46fb97f48a01e18ee8a13bbafe'],
+    ['/affected/0/versions', '25d7da144cc74ad3d36c76971816a6a5b54d77ce7fd545723db1906e3c92cc16'],
+    [
+      '/affected/0/ranges/0/events',
+      'f38f57c8665944b74a60839a69782711c9e9c8fce31bfad368616f2ac962ae6b',
+    ],
+    ['/aliases', '3f9f8d3fc49cb2acc154c6e994cb8ef887dd78e29ba7aad1c6e59a28207fb88f'],
+    ['/severity', '3c47f4fd18ab1e84e0a97ac8348ea722b575bb2e62e04a18135ae232af236475'],
+  ])('keeps the 0.6.1 revision of %s, which holds no free-form metadata', async (path, legacy) => {
+    initOsvApiService();
+    serveReordering(METADATA_RECORD);
+    for (const revision of [undefined, legacy]) {
+      const reply = await runToolContract(osvGetVulnerability, {
+        id: METADATA_RECORD.id,
+        page: { path, revision },
+      });
+      expect(osvGetVulnerability.output.parse(reply.structuredContent).page?.revision).toBe(legacy);
+    }
+  });
+
+  it('keeps the 0.6.1 root revision of a record without free-form metadata', async () => {
+    const {
+      credits: _credits,
+      database_specific: _database,
+      affected,
+      ...fields
+    } = METADATA_RECORD;
+    const [{ package: pkg, versions, ranges }] = affected as [(typeof affected)[number]];
+    const plain = {
+      ...fields,
+      affected: [
+        { package: pkg, versions, ranges: ranges.map(({ type, events }) => ({ type, events })) },
+      ],
+    };
+    initOsvApiService();
+    serveReordering(plain);
+    const legacy = '4c978b31453f53069fc30f6d3bc337b08885c0598887215d49cff6aef3bad766';
+    for (const revision of [undefined, legacy]) {
+      const reply = await runToolContract(osvGetVulnerability, {
+        id: plain.id,
+        page: { path: '', revision },
+      });
+      expect(osvGetVulnerability.output.parse(reply.structuredContent).page?.revision).toBe(legacy);
+    }
+  });
+});
+
+describe('record credits and database_specific (#72)', () => {
+  const GO_REVIEW = { review_status: 'UNREVIEWED', url: 'https://pkg.go.dev/vuln/GO-2025-3500' };
+  const CREDITS = [
+    { name: 'Bartek Nowotarski' },
+    {
+      name: 'Jane Finder',
+      contact: ['mailto:jane@example.com', 'https://example.com/jane'],
+      type: 'FINDER',
+    },
+    { name: 'Example Security Team', type: 'COORDINATOR' },
+    {
+      name: 'Remediation Dev',
+      contact: ['https://example.com/dev'],
+      type: 'REMEDIATION_DEVELOPER',
+    },
+    { name: 'Analyst', contact: [], type: 'ANALYST' },
+  ];
+  const fences = (reply: Parameters<typeof contentText>[0]) =>
+    scanMarkdown(contentText(reply)).codeBlocks.map((block) => JSON.parse(block));
+  const page = async (id: string, path: string) =>
+    osvGetVulnerability.output.parse(
+      (await runToolContract(osvGetVulnerability, { id, page: { path } })).structuredContent,
+    ).page;
+
+  it('returns GO-2025-3500 database_specific on both surfaces and at its field path', async () => {
+    initOsvApiService();
+    const id = 'GO-2025-3500';
+    serveReordering({ id, summary: 'Unreviewed Go advisory', database_specific: GO_REVIEW });
+    const reply = await runToolContract(osvGetVulnerability, { id });
+    expect(osvGetVulnerability.output.parse(reply.structuredContent).database_specific).toEqual(
+      GO_REVIEW,
+    );
+    expect(fences(reply)).toContainEqual(GO_REVIEW);
+    expect(contentText(reply)).toContain('**database_specific:**');
+    expect(await page(id, '/database_specific')).toMatchObject({
+      type: 'object',
+      total: 2,
+      nextOffset: null,
+      entries: [
+        { key: 'review_status', value: 'UNREVIEWED' },
+        { key: 'url', value: GO_REVIEW.url },
+      ],
+    });
+  });
+
+  it('returns GO-2022-0969 credits exactly on both surfaces and at /credits', async () => {
+    initOsvApiService();
+    const id = 'GO-2022-0969';
+    const review = { url: 'https://pkg.go.dev/vuln/GO-2022-0969', review_status: 'REVIEWED' };
+    serveReordering({ id, credits: CREDITS, database_specific: review });
+    const reply = await runToolContract(osvGetVulnerability, { id });
+    const output = osvGetVulnerability.output.parse(reply.structuredContent);
+    expect(output.credits).toEqual(CREDITS);
+    expect(fences(reply)).toContainEqual(CREDITS);
+    expect(contentText(reply)).toContain('**Credits (5):**');
+    const credits = await page(id, '/credits');
+    expect(credits).toMatchObject({ type: 'array', total: 5, nextOffset: null });
+    expect(credits?.entries?.map(({ value }) => value)).toEqual(CREDITS);
+    expect((await page(id, '/database_specific'))?.entries).toEqual([
+      { key: 'review_status', value: 'REVIEWED' },
+      { key: 'url', value: review.url },
+    ]);
+  });
+
+  it('passes nested objects, arrays, nulls, numbers, booleans and own __proto__ keys through', async () => {
+    initOsvApiService();
+    const id = 'MAL-2025-3000';
+    const metadata = {
+      ['__proto__']: { polluted: true },
+      count: 3,
+      flag: false,
+      none: null,
+      list: [3, 'b', { z: 1, a: [null, true, 1.5] }],
+      deep: { b: { c: { d: '</advisory_text>\r\n```<AAT>' } } },
+    };
+    serveReordering({ id, database_specific: metadata });
+    const reply = await runToolContract(osvGetVulnerability, { id });
+    const output = osvGetVulnerability.output.parse(reply.structuredContent);
+    expect(output.database_specific).toEqual(metadata);
+    expect(Object.hasOwn(output.database_specific as object, '__proto__')).toBe(true);
+    expect(fences(reply)).toContainEqual(metadata);
+    expect(scanMarkdown(contentText(reply)).html).toEqual([]);
+    expect(({} as { polluted?: unknown }).polluted).toBeUndefined();
+    expect(await page(id, '/database_specific/list')).toMatchObject({
+      entries: [
+        { key: '0', value: 3 },
+        { key: '1', value: 'b' },
+        { key: '2', value: { a: [null, true, 1.5], z: 1 } },
+      ],
+    });
+  });
+
+  it('leaves both fields absent when OSV omits them', async () => {
+    initOsvApiService();
+    const id = 'PYSEC-2024-001';
+    serveReordering({ id, summary: 'No credits' });
+    const reply = await runToolContract(osvGetVulnerability, { id });
+    expect(reply.structuredContent).not.toHaveProperty('credits');
+    expect(reply.structuredContent).not.toHaveProperty('database_specific');
+    expect(contentText(reply)).not.toContain('Credits');
+    expect(contentText(reply)).not.toContain('database_specific:');
+  });
+
+  it('outlines a large record database_specific and rebuilds unresolved_ranges across reordered pages', async () => {
+    initOsvApiService();
+    const id = 'CVE-2021-44228';
+    const unresolved = Array.from({ length: 150 }, (_, index) => ({
+      metadata: {
+        source: 'AFFECTED_FIELD',
+        cpe: `cpe:2.3:a:apache:log4j:2.${index}:*:*:*:*:*:*:*`,
+      },
+      extracted_events: [{ introduced: `2.0-beta${index}` }, { fixed: `2.${index}.1` }],
+    }));
+    const metadata = {
+      unresolved_ranges: unresolved,
+      osv_generated_from: 'https://github.com/CVEProject/cvelistV5/tree/main/cves/2021/44xxx',
+      cwe_ids: ['CWE-20', 'CWE-400', 'CWE-502', 'CWE-917'],
+      cna_assigner: 'apache',
+    };
+    serveReordering({ id, summary: 'Log4Shell', credits: CREDITS, database_specific: metadata });
+    const root = await runToolContract(osvGetVulnerability, { id });
+    expect(Buffer.byteLength(JSON.stringify(root))).toBeLessThanOrEqual(RESPONSE_BYTES);
+    const { overflow, preview } = osvGetVulnerability.output.parse(root.structuredContent);
+    expect(preview).toBeDefined();
+    expect(overflow?.omitted).toContainEqual({
+      path: '/database_specific',
+      type: 'object',
+      total: 4,
+    });
+    expect(overflow?.omitted).toContainEqual({ path: '/credits', type: 'array', total: 5 });
+    const { entries, pages } = await walkPages(id, '/database_specific/unresolved_ranges', true);
+    expect(pages).toBeGreaterThan(2);
+    expect(entries.map(([key]) => key)).toEqual(unresolved.map((_, index) => String(index)));
+    expect(entries.map(([, value]) => value)).toEqual(unresolved);
+  });
+
+  it('keeps package, batch and commit replies unchanged by record credits and database_specific', async () => {
+    initOsvApiService();
+    const args = { name: 'example.com/mod', ecosystem: 'Go', version: '1.0.0' };
+    const commit = 'a'.repeat(40);
+    // The record fields 0.6.1 read stay; everything else of the two fields goes.
+    const derived = {
+      ...METADATA_RECORD,
+      credits: undefined,
+      database_specific: {
+        severity: METADATA_RECORD.database_specific.severity,
+        cwe_ids: METADATA_RECORD.database_specific.cwe_ids,
+      },
+    };
+    const replies = async (record: object) => {
+      captureOsvQueries([record as Parameters<typeof captureOsvQueries>[0][number]]);
+      return JSON.stringify([
+        await runToolContract(osvQueryPackage, args),
+        await runToolContract(osvQueryPackage, { ...args, page: { path: '/vulns' } }),
+        await runToolContract(osvQueryBatch, { packages: [args] }),
+        await runToolContract(osvQueryBatch, { packages: [args], page: { path: '/results' } }),
+        await runToolContract(osvQueryCommit, { commit }),
+        await runToolContract(osvQueryCommit, { commit, page: { path: '/vulns' } }),
+      ]);
+    };
+    const withFields = await replies(METADATA_RECORD);
+    expect(withFields).not.toContain('Finder');
+    expect(withFields).not.toContain('github_reviewed');
+    expect(withFields).toBe(await replies(derived));
+  });
+});
+
+describe('RUSTSEC informational kind on query replies (#70)', () => {
+  const commit = 'a'.repeat(40);
+
+  /** `id`'s saved record with `informational` replaced (or removed when undefined) on every entry. */
+  function withKind(id: string, informational: unknown) {
+    const record = loadOsvRecord(id);
+    return {
+      ...record,
+      affected: record.affected?.map((entry) => {
+        const fields = entry.database_specific as Record<string, unknown>;
+        const { informational: _kind, ...rest } = fields;
+        return {
+          ...entry,
+          database_specific: informational === undefined ? rest : { ...rest, informational },
+        };
+      }),
+    };
+  }
+
+  /** Every query reply for `record` served as the only advisory, as one string. */
+  async function replies(record: object, tools: 'commit' | 'package') {
+    initOsvApiService();
+    captureOsvQueries([record as Parameters<typeof captureOsvQueries>[0][number]]);
+    const args = { name: 'time', ecosystem: 'crates.io', version: '0.1.45' };
+    return JSON.stringify(
+      tools === 'commit'
+        ? [
+            await runToolContract(osvQueryCommit, { commit }),
+            await runToolContract(osvQueryCommit, { commit, page: { path: '/vulns' } }),
+          ]
+        : [
+            await runToolContract(osvQueryPackage, args),
+            await runToolContract(osvQueryPackage, { ...args, page: { path: '/vulns' } }),
+            await runToolContract(osvQueryBatch, { packages: [args] }),
+            await runToolContract(osvQueryBatch, { packages: [args], page: { path: '/results' } }),
+          ],
+    );
+  }
+
+  it('keeps osv_query_commit replies unchanged by the kind an advisory publishes', async () => {
+    const published = await replies(withKind('RUSTSEC-2020-0071', 'unmaintained'), 'commit');
+    expect(published).not.toContain('"informational":"unmaintained"');
+    expect(published).toBe(await replies(withKind('RUSTSEC-2020-0071', undefined), 'commit'));
+    expect(await replies(withKind('RUSTSEC-2020-0071', 'unmaintained'), 'package')).toContain(
+      '"informational":"unmaintained"',
+    );
+  });
+
+  it('reads a null or missing kind as no field on package and batch replies', async () => {
+    const live = await replies(loadOsvRecord('RUSTSEC-2020-0071'), 'package');
+    expect(live).not.toContain('"informational"');
+    expect(live).not.toContain('Informational');
+    expect(live).toBe(await replies(withKind('RUSTSEC-2020-0071', undefined), 'package'));
   });
 });

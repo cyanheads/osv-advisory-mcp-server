@@ -5,7 +5,8 @@
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OsvApiService } from '@/services/osv-api/osv-api-service.js';
-import { stubOsvApi } from '../helpers/osv-fixtures.js';
+import type { RawOsvVulnerability } from '@/services/osv-api/types.js';
+import { loadOsvRecord, stubOsvApi } from '../helpers/osv-fixtures.js';
 
 const packages = ['a', 'b'].map((name) => ({ name, ecosystem: 'npm', version: '1.0.0' }));
 const record = {
@@ -441,4 +442,179 @@ describe('native batch', () => {
       expect(rows.every((row) => row.error !== null)).toBe(true);
     },
   );
+});
+
+describe('GitHub Actions rows matched locally (#69)', () => {
+  const GHA = 'GitHub Actions';
+  const TJ = 'tj-actions/changed-files';
+  const MCPH = 'GHSA-mcph-m25j-8j63';
+  const MRRH = 'GHSA-mrrh-fwg8-r2c3';
+  const CXWW = 'GHSA-cxww-7g56-2vh6';
+  const advisories = [MCPH, MRRH, CXWW].map(loadOsvRecord);
+  const known: RawOsvVulnerability[] = [...advisories, record];
+  const tjBody = `{"package":{"name":"${TJ}","ecosystem":"GitHub Actions"}}`;
+  const npmBody = '{"package":{"name":"a","ecosystem":"npm"},"version":"1.0.0"}';
+  const strip = (value: string) => (value.startsWith('v') ? value.slice(1) : value);
+  interface Query {
+    package: { name: string; ecosystem: string };
+    page_token?: string;
+    version?: string;
+  }
+
+  /**
+   * Answer as OSV does for an ecosystem it cannot order: a versioned GitHub Actions query matches
+   * explicit `versions` only, a version-less one every advisory for the package; npm `a` gets the
+   * shared npm record. `batchStatus` 400 sends the batch to the per-row fallback, `pageSize` splits
+   * a package's advisories into token pages, `detail` overrides advisory GETs. Returns each POST.
+   */
+  function stubOsv(
+    options: { batchStatus?: number; pageSize?: number; detail?: (id: string) => unknown } = {},
+  ) {
+    const sent: Array<{ path: string; body: string }> = [];
+    const answer = (query: Query) => {
+      const matched = known.filter((candidate) =>
+        candidate.affected?.some(
+          (entry) =>
+            entry.package?.name === query.package.name &&
+            entry.package?.ecosystem === query.package.ecosystem &&
+            (query.version === undefined ||
+              query.package.ecosystem !== GHA ||
+              (entry.versions ?? []).some((listed) => strip(listed) === strip(query.version!))),
+        ),
+      );
+      if (options.pageSize === undefined) return { vulns: matched };
+      const start = Number(query.page_token ?? 0);
+      const end = start + options.pageSize;
+      return {
+        vulns: matched.slice(start, end),
+        ...(end < matched.length ? { next_page_token: String(end) } : {}),
+      };
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string, init?: RequestInit) => {
+        const path = new URL(url).pathname;
+        if (path.startsWith('/v1/vulns/')) {
+          const id = decodeURIComponent(path.slice('/v1/vulns/'.length));
+          const body = options.detail?.(id) ?? known.find((candidate) => candidate.id === id);
+          return Promise.resolve(Response.json(body));
+        }
+        const body = String(init?.body);
+        sent.push({ path, body });
+        if (path === '/v1/querybatch') {
+          if (options.batchStatus === 400)
+            return Promise.resolve(
+              Response.json({ code: 3, message: 'invalid query' }, { status: 400 }),
+            );
+          const { queries } = JSON.parse(body) as { queries: Query[] };
+          return Promise.resolve(
+            Response.json({
+              results: queries.map((query) => {
+                const page = answer(query);
+                return { ...page, vulns: page.vulns.map(({ id }) => ({ id })) };
+              }),
+            }),
+          );
+        }
+        return Promise.resolve(Response.json(answer(JSON.parse(body) as Query)));
+      }),
+    );
+    return sent;
+  }
+  const ids = (rows: Array<{ vulns: Array<{ id: string }> }>) =>
+    rows.map((row) => row.vulns.map(({ id }) => id));
+
+  it.each([
+    ['native preflight', 200, '/v1/querybatch'],
+    ['fallback', 400, '/v1/query'],
+  ])('sends a package-only body beside a versioned npm body on the %s path', async (...args) => {
+    const [, status, endpoint] = args;
+    const sent = stubOsv({ batchStatus: status });
+    const rows = await new OsvApiService().queryBatch(
+      [
+        { name: 'a', ecosystem: 'npm', version: '1.0.0' },
+        { name: TJ, ecosystem: GHA, version: '45.0.7' },
+      ],
+      createMockContext(),
+    );
+    expect(sent.filter(({ path }) => path === endpoint).map(({ body }) => body)).toEqual(
+      endpoint === '/v1/querybatch' ? [`{"queries":[${npmBody},${tjBody}]}`] : [npmBody, tjBody],
+    );
+    expect(ids(rows)).toEqual([['shared'], [MRRH]]);
+    expect(rows[1]).toMatchObject({
+      error: null,
+      truncated: false,
+      vulns: [{ fixedVersions: ['46.0.1'], severityLabel: 'HIGH' }],
+    });
+    for (const row of rows) expect(row).not.toHaveProperty('versionOrderingUnavailable');
+  });
+
+  it('filters each row to the advisories covering its own pin from one shared hydration', async () => {
+    stubOsv();
+    const rows = await new OsvApiService().queryBatch(
+      [
+        { name: TJ, ecosystem: GHA, version: '45.0.7' },
+        { name: TJ, ecosystem: GHA, version: '40.2.3' },
+        { name: TJ, ecosystem: GHA, version: '46.0.1' },
+        { name: 'actions/download-artifact', ecosystem: GHA, version: 'v4' },
+        { name: 'actions/download-artifact', ecosystem: GHA, version: '4.1.0' },
+        { name: 'actions/checkout', ecosystem: GHA, version: 'v4' },
+      ],
+      createMockContext(),
+    );
+    expect(ids(rows)).toEqual([[MRRH], [MCPH, MRRH], [], [], [CXWW], []]);
+    expect(rows.map((row) => row.versionOrderingUnavailable)).toEqual([
+      undefined,
+      undefined,
+      undefined,
+      true,
+      undefined,
+      undefined,
+    ]);
+    expect(rows.every((row) => row.error === null && !row.truncated)).toBe(true);
+    const gets = vi
+      .mocked(fetch)
+      .mock.calls.filter(([url]) => new URL(String(url)).pathname.startsWith('/v1/vulns/'));
+    expect(gets).toHaveLength(3);
+  });
+
+  it('carries the flag on a failed row only for a version it cannot order', async () => {
+    stubOsv({ detail: (id) => (id === MRRH ? {} : undefined) });
+    const rows = await new OsvApiService().queryBatch(
+      [
+        { name: TJ, ecosystem: GHA, version: '45.0.7' },
+        { name: TJ, ecosystem: GHA, version: 'v45' },
+      ],
+      createMockContext(),
+    );
+    const error = `OSV could not retrieve advisory ${MRRH}.`;
+    expect(rows).toMatchObject([
+      { error, vulns: [] },
+      { error, vulns: [], versionOrderingUnavailable: true },
+    ]);
+    expect(rows[0]).not.toHaveProperty('versionOrderingUnavailable');
+  });
+
+  it('binds a row cursor to the versioned query and resumes the package-only matching', async () => {
+    const capped = new OsvApiService({ timeoutMs: 5000, maxQueryPages: 1 });
+    const sent = stubOsv({ pageSize: 1 });
+    const pkg = { name: TJ, ecosystem: GHA, version: '45.0.7' };
+    const [row] = await capped.queryBatch([pkg], createMockContext());
+    expect(row).toMatchObject({ vulns: [], truncated: true, error: null });
+    expect(row).not.toHaveProperty('versionOrderingUnavailable');
+    const cursor = row?.nextCursor;
+    expect(cursor).toEqual(expect.any(String));
+    const resume = (version: string) =>
+      capped.queryPackage(TJ, GHA, version, createMockContext(), { ...pkg, version }, cursor);
+    await expect(resume('45.0.7')).resolves.toMatchObject({
+      invalid: false,
+      truncated: false,
+      vulns: [{ id: MRRH }],
+    });
+    expect(sent.map(({ body }) => body)).toEqual([
+      `{"queries":[${tjBody}]}`,
+      tjBody.replace(/}$/, ',"page_token":"1"}'),
+    ]);
+    await expect(resume('40.2.3')).rejects.toMatchObject({ data: { reason: 'invalid_cursor' } });
+  });
 });

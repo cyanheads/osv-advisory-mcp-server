@@ -2,16 +2,137 @@
  * @fileoverview Completeness and size accounting for shared overflow responses.
  * @module tests/tools/response-pages.test
  */
+import { McpError } from '@cyanheads/mcp-ts-core/errors';
 import { describe, expect, it } from 'vitest';
 import {
   boundResponse,
+  pageValue,
   RESPONSE_BYTES,
   RetrievalOutput,
   renderRetrieval,
+  resolvePointer,
   wireMeasure,
 } from '@/mcp-server/tools/response-pages.js';
 
 const measure = wireMeasure(renderRetrieval);
+
+describe('resolvePointer', () => {
+  /** The `available` hint an unknown pointer fails with. */
+  function availableFor(root: unknown, path: string): unknown {
+    try {
+      resolvePointer(root, path);
+    } catch (error) {
+      if (!(error instanceof McpError)) throw error;
+      expect(error.data).toMatchObject({ reason: 'invalid_page_path' });
+      return error.data?.available;
+    }
+    throw new Error(`${path} resolved`);
+  }
+
+  it('lists only the keys whose value is defined', () => {
+    const root = { id: 'OSV-TEST', withdrawn: undefined, schemaVersion: '1.7.3' };
+    expect(availableFor(root, '/missing')).toEqual(['id', 'schemaVersion']);
+    expect(availableFor(root, '/withdrawn')).toEqual(['id', 'schemaVersion']);
+    expect(availableFor({ affected: [{ x: undefined, y: 1 }] }, '/affected/0/z')).toEqual(['y']);
+  });
+
+  it('keeps undefined-valued keys from taking any of the twelve listed slots', () => {
+    const defined = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`k${i}`, i]));
+    const metadata = { a: undefined, ...defined, b: undefined, last: 'x' };
+    for (const field of ['database_specific', 'ecosystem_specific'])
+      expect(availableFor({ [field]: metadata }, `/${field}/missing`)).toEqual(
+        Object.keys(defined),
+      );
+  });
+
+  it('lists every defined key of a schema-defined object, past the twelfth', () => {
+    const defined = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`k${i}`, i]));
+    const root = { a: undefined, ...defined, b: undefined, last: 'x' };
+    expect(availableFor(root, '/missing')).toEqual([...Object.keys(defined), 'last']);
+    expect(availableFor({ affected: [root] }, '/affected/0/missing')).toEqual([
+      ...Object.keys(defined),
+      'last',
+    ]);
+  });
+
+  it('bounds arrays and every node below free-form metadata to twelve', () => {
+    const wide = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`k${i}`, i]));
+    const first = Object.keys(wide).slice(0, 12);
+    expect(availableFor({ list: Object.values(wide) }, '/list/20')).toEqual(
+      first.map((_, i) => String(i)),
+    );
+    expect(
+      availableFor(
+        { database_specific: { nested: { deeper: wide } } },
+        '/database_specific/nested/deeper/x',
+      ),
+    ).toEqual(first);
+    expect(
+      availableFor(
+        { affected: [{ ecosystem_specific: [wide] }] },
+        '/affected/0/ecosystem_specific/0/x',
+      ),
+    ).toEqual(first);
+  });
+});
+
+describe('pageValue', () => {
+  it('fails a field page that cannot fit one deferred entry', () => {
+    expect(() =>
+      pageValue([{ id: 'OSV-TEST' }], { path: '/results', offset: 0 }, () => RESPONSE_BYTES + 1),
+    ).toThrow(
+      expect.objectContaining({
+        message: 'The child path is too long to retrieve. Select a shorter parent path.',
+        data: expect.objectContaining({ reason: 'invalid_page_path' }),
+      }),
+    );
+  });
+});
+
+describe('compact advisory preview rows (#70)', () => {
+  const meta = { advisoryListComplete: true, truncated: false };
+  const ansiTerm = { id: 'RUSTSEC-2021-0139', aliases: [], severityLabel: null, fixedVersions: [] };
+  const typemapGhsa = {
+    id: 'GHSA-vfv3-9w6v-23jp',
+    aliases: ['RUSTSEC-2019-0039'],
+    severityLabel: 'CRITICAL',
+    fixedVersions: ['1.0.1'],
+  };
+  const previewText = (vulns: unknown[]) =>
+    renderRetrieval({ preview: { vulns, ...meta } })[0]?.text;
+
+  it('keeps rows without informational byte-identical, with and without upstream', () => {
+    expect(previewText([ansiTerm, typemapGhsa])).toBe(
+      '### preview\n<advisory_text>\n{"advisoryListComplete":true,"truncated":false}\nAdvisories: id | aliases | severityLabel | fixedVersions\n["RUSTSEC-2021-0139",[],null,[]]\n["GHSA-vfv3-9w6v-23jp",["RUSTSEC-2019-0039"],"CRITICAL",["1.0.1"]]\n</advisory_text>',
+    );
+    expect(previewText([ansiTerm, { ...typemapGhsa, upstream: ['CVE-2026-0001'] }])).toBe(
+      '### preview\n<advisory_text>\n{"advisoryListComplete":true,"truncated":false}\nAdvisories: id | aliases | severityLabel | fixedVersions | upstream (when present)\n\n```json\n[["RUSTSEC-2021-0139",[],null,[]],["GHSA-vfv3-9w6v-23jp",["RUSTSEC-2019-0039"],"CRITICAL",["1.0.1"],["CVE-2026-0001"]]]\n```\n</advisory_text>',
+    );
+  });
+
+  it('gives every row an informational slot, null when absent, once any row carries one', () => {
+    const informational = { ...ansiTerm, informational: 'unmaintained' };
+    expect(previewText([informational, typemapGhsa])).toBe(
+      '### preview\n<advisory_text>\n{"advisoryListComplete":true,"truncated":false}\nAdvisories: id | aliases | severityLabel | fixedVersions | informational\n["RUSTSEC-2021-0139",[],null,[],"unmaintained"]\n["GHSA-vfv3-9w6v-23jp",["RUSTSEC-2019-0039"],"CRITICAL",["1.0.1"],null]\n</advisory_text>',
+    );
+  });
+
+  it('keeps the informational slot ahead of the trailing upstream slot', () => {
+    const rows = [
+      { ...ansiTerm, informational: 'unmaintained' },
+      { ...typemapGhsa, upstream: ['CVE-2026-0001'] },
+      {
+        ...ansiTerm,
+        id: 'RUSTSEC-2020-0145',
+        informational: 'unsound',
+        upstream: ['CVE-2026-0002'],
+      },
+    ];
+    expect(previewText(rows)).toBe(
+      '### preview\n<advisory_text>\n{"advisoryListComplete":true,"truncated":false}\nAdvisories: id | aliases | severityLabel | fixedVersions | informational | upstream (when present)\n\n```json\n[["RUSTSEC-2021-0139",[],null,[],"unmaintained"],["GHSA-vfv3-9w6v-23jp",["RUSTSEC-2019-0039"],"CRITICAL",["1.0.1"],null,["CVE-2026-0001"]],["RUSTSEC-2020-0145",[],null,[],"unsound",["CVE-2026-0002"]]]\n```\n</advisory_text>',
+    );
+  });
+});
 
 describe('boundResponse', () => {
   it('returns a fitting response unchanged', () => {

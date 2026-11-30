@@ -17,6 +17,7 @@ async function fullHandler(...args: Parameters<typeof osvQueryPackage.handler>) 
     .parse(await osvQueryPackage.handler(...args));
 }
 
+import { VERSION_ORDERING_UNAVAILABLE } from '@/mcp-server/tools/inconclusive-result.js';
 import type { OsvPackageVulnerability } from '@/services/osv-api/osv-api-service.js';
 import * as osvApiModule from '@/services/osv-api/osv-api-service.js';
 import type { RawOsvVulnerability } from '@/services/osv-api/types.js';
@@ -323,7 +324,13 @@ describe('osvQueryPackage', () => {
           modified: '2025-09-29T21:12:31Z',
         },
       ],
-      queryMeta: { package: 'lodash', ecosystem: 'npm', version: '4.17.1', vulnCount: 1 },
+      queryMeta: {
+        package: 'lodash',
+        ecosystem: 'npm',
+        version: '4.17.1',
+        vulnCount: 1,
+        distinctVulnCount: 1,
+      },
       truncated: false,
     };
     const blocks = osvQueryPackage.format!(output);
@@ -340,7 +347,13 @@ describe('osvQueryPackage', () => {
   it('formats clean package output with no vulnerabilities message', () => {
     const output = {
       vulns: [],
-      queryMeta: { package: 'lodash', ecosystem: 'npm', version: '4.17.21', vulnCount: 0 },
+      queryMeta: {
+        package: 'lodash',
+        ecosystem: 'npm',
+        version: '4.17.21',
+        vulnCount: 0,
+        distinctVulnCount: 0,
+      },
       truncated: false,
     };
     const blocks = osvQueryPackage.format!(output);
@@ -435,7 +448,13 @@ describe('osvQueryPackage', () => {
           modified: '2024-01-10T00:00:00Z',
         },
       ],
-      queryMeta: { package: 'unsafe-lib', ecosystem: 'crates.io', version: '1.2.0', vulnCount: 1 },
+      queryMeta: {
+        package: 'unsafe-lib',
+        ecosystem: 'crates.io',
+        version: '1.2.0',
+        vulnCount: 1,
+        distinctVulnCount: 1,
+      },
       truncated: false,
     };
     const blocks = osvQueryPackage.format!(output);
@@ -463,7 +482,13 @@ describe('osvQueryPackage', () => {
           modified: '2024-01-02T00:00:00Z',
         },
       ],
-      queryMeta: { package: 'pkg', ecosystem: 'npm', version: '1.0.0', vulnCount: 1 },
+      queryMeta: {
+        package: 'pkg',
+        ecosystem: 'npm',
+        version: '1.0.0',
+        vulnCount: 1,
+        distinctVulnCount: 1,
+      },
       truncated: false,
     };
     const blocks = osvQueryPackage.format!(output);
@@ -593,7 +618,13 @@ describe('osvQueryPackage', () => {
         },
       ],
       truncated: true,
-      queryMeta: { package: 'Kernel', ecosystem: 'Linux', version: '5.10.0', vulnCount: 1 },
+      queryMeta: {
+        package: 'Kernel',
+        ecosystem: 'Linux',
+        version: '5.10.0',
+        vulnCount: 1,
+        distinctVulnCount: 1,
+      },
     };
     const blocks = osvQueryPackage.format!(output);
     const text = (blocks[0] as { text: string }).text;
@@ -822,7 +853,13 @@ describe('osvQueryPackage over a real service and stubbed OSV HTTP', () => {
             },
           ],
           truncated: false,
-          queryMeta: { package: 'pkg', ecosystem: 'npm', version: '1.0.0', vulnCount: 1 },
+          queryMeta: {
+            package: 'pkg',
+            ecosystem: 'npm',
+            version: '1.0.0',
+            vulnCount: 1,
+            distinctVulnCount: 1,
+          },
         }),
       });
       expect(text).not.toMatch(/<\/?i>/);
@@ -860,7 +897,13 @@ describe('osvQueryPackage over a real service and stubbed OSV HTTP', () => {
             },
           ],
           truncated: false,
-          queryMeta: { package: 'pkg', ecosystem: 'npm', version: '1.0.0', vulnCount: 3 },
+          queryMeta: {
+            package: 'pkg',
+            ecosystem: 'npm',
+            version: '1.0.0',
+            vulnCount: 3,
+            distinctVulnCount: 3,
+          },
         }),
       });
       expect(scanMarkdown(text).links).toEqual([]);
@@ -1203,6 +1246,85 @@ describe('osvQueryPackage over a real service and stubbed OSV HTTP', () => {
     );
   });
 
+  describe('tuple ecosystem suffixes (#66)', () => {
+    it('fails a suffix on a base that takes none on both surfaces before any request', async () => {
+      const fetchSpy = vi.fn();
+      vi.stubGlobal('fetch', fetchSpy);
+      const reply = await runToolContract(osvQueryPackage, {
+        name: 'jinja2',
+        ecosystem: 'PyPI:foo',
+        version: '2.4.1',
+      });
+      const message = 'Ecosystem "PyPI:foo" is not valid: PyPI takes no suffix. Use "PyPI".';
+      const hint = osvQueryPackage.errors!.find(
+        (error) => error.reason === 'invalid_ecosystem',
+      )!.recovery;
+      expect(reply).toMatchObject({
+        isError: true,
+        structuredContent: {
+          error: {
+            code: JsonRpcErrorCode.ValidationError,
+            message,
+            data: { reason: 'invalid_ecosystem', recovery: { hint } },
+          },
+        },
+      });
+      expect(contentText(reply)).toContain(message);
+      expect(contentText(reply)).toContain(hint);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['Debian:bookworm', 'Debian:12', '3.0.8-1'],
+      ['Alpine:3.17', 'Alpine:v3.17', '3.0.8-r0'],
+    ])(
+      'sends %s as %s and echoes the resolved ecosystem on both surfaces',
+      async (ecosystem, resolved, version) => {
+        const bodies = captureOsvQueries([
+          {
+            id: 'OSV-openssl',
+            affected: [
+              {
+                package: { name: 'openssl', ecosystem: resolved },
+                ranges: [{ type: 'ECOSYSTEM', events: [{ introduced: '0' }] }],
+              },
+            ],
+          },
+        ]);
+        const reply = await runToolContract(osvQueryPackage, {
+          name: 'openssl',
+          ecosystem,
+          version,
+        });
+        expect(bodies).toEqual([{ package: { name: 'openssl', ecosystem: resolved }, version }]);
+        expect(reply.structuredContent).toMatchObject({
+          vulns: [{ id: 'OSV-openssl' }],
+          queryMeta: { package: 'openssl', ecosystem: resolved, version, vulnCount: 1 },
+        });
+        expect(contentText(reply)).toContain(
+          `**Package:** \`openssl\` @ \`${version}\` (${resolved})`,
+        );
+      },
+    );
+
+    it('fails a Debian suffix naming no release on both surfaces before any request', async () => {
+      const fetchSpy = vi.fn();
+      vi.stubGlobal('fetch', fetchSpy);
+      const reply = await runToolContract(osvQueryPackage, {
+        name: 'openssl',
+        ecosystem: 'Debian:sid',
+        version: '3.0.8-1',
+      });
+      const message =
+        'Provide a Debian release, point release, or codename as the suffix, such as Debian:12, Debian:12.4, or Debian:bookworm.';
+      expect(reply.structuredContent).toMatchObject({
+        error: { message, data: { reason: 'invalid_debian_distro' } },
+      });
+      expect(contentText(reply)).toContain(message);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+  });
+
   describe('selected advisory page (page.advisoryId)', () => {
     const tuple = { name: 'lodash', ecosystem: 'npm', version: '4.17.20' };
 
@@ -1263,5 +1385,457 @@ describe('osvQueryPackage over a real service and stubbed OSV HTTP', () => {
         `/v1/vulns/${id}`,
       ]);
     });
+  });
+});
+
+describe('osvQueryPackage alias-equivalent advisories (#71)', () => {
+  beforeEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    osvApiModule.initOsvApiService({ timeoutMs: 5000 });
+  });
+
+  const tuple = { name: 'jinja2', ecosystem: 'PyPI', version: '2.4.1' };
+
+  /** One jinja2 advisory; `extra` overrides any raw field. */
+  function aliasRecord(
+    id: string,
+    aliases: string[],
+    extra: Partial<RawOsvVulnerability> = {},
+  ): RawOsvVulnerability {
+    return {
+      id,
+      summary: `Advisory ${id}`,
+      aliases,
+      published: '2014-01-01T00:00:00Z',
+      modified: '2024-01-01T00:00:00Z',
+      affected: [
+        {
+          package: { name: 'jinja2', ecosystem: 'PyPI' },
+          ranges: [{ type: 'ECOSYSTEM', events: [{ introduced: '0' }, { fixed: '2.7.2' }] }],
+        },
+      ],
+      ...extra,
+    };
+  }
+
+  /**
+   * Two GHSA/PYSEC twin pairs in OSV's ID order, and a record whose upstream and related lists
+   * name the first pair's CVE and PYSEC ID without aliasing either.
+   */
+  function twins(summary?: string): RawOsvVulnerability[] {
+    const s = (id: string) => ({ summary: summary ?? `Advisory ${id}` });
+    return [
+      aliasRecord('GHSA-8r7q-cvjq-x353', ['CVE-2014-1402', 'PYSEC-2014-8'], {
+        ...s('GHSA-8r7q-cvjq-x353'),
+        database_specific: { severity: 'HIGH' },
+      }),
+      aliasRecord('GHSA-fqh9-2qgg-h84h', ['CVE-2014-0012', 'PYSEC-2014-82'], s('GHSA-fqh9')),
+      aliasRecord('OSV-2014-1', [], {
+        ...s('OSV-2014-1'),
+        upstream: ['CVE-2014-1402'],
+        related: ['PYSEC-2014-8'],
+      }),
+      aliasRecord('PYSEC-2014-8', ['CVE-2014-1402', 'GHSA-8r7q-cvjq-x353'], s('PYSEC-2014-8')),
+      aliasRecord('PYSEC-2014-82', ['CVE-2014-0012', 'GHSA-fqh9-2qgg-h84h'], {
+        ...s('PYSEC-2014-82'),
+        affected: [
+          {
+            package: { name: 'jinja2', ecosystem: 'PyPI' },
+            ranges: [{ type: 'ECOSYSTEM', events: [{ introduced: '0' }, { fixed: '2.7.3' }] }],
+          },
+        ],
+      }),
+    ];
+  }
+  const ORDER = [
+    'GHSA-8r7q-cvjq-x353',
+    'GHSA-fqh9-2qgg-h84h',
+    'OSV-2014-1',
+    'PYSEC-2014-8',
+    'PYSEC-2014-82',
+  ];
+
+  it('characterizes the advisory count, order and per-advisory fields of alias twins', async () => {
+    stubOsvApi({ query: () => twins() });
+    const reply = await runToolContract(osvQueryPackage, tuple);
+    const out = osvQueryPackage.output.parse(reply.structuredContent);
+    expect(out.queryMeta?.vulnCount).toBe(5);
+    expect(
+      out.vulns?.map(({ id, aliases, upstream, severityLabel, fixedVersions }) => ({
+        id,
+        aliases,
+        upstream,
+        severityLabel,
+        fixedVersions,
+      })),
+    ).toEqual([
+      {
+        id: ORDER[0],
+        aliases: ['CVE-2014-1402', 'PYSEC-2014-8'],
+        severityLabel: 'HIGH',
+        fixedVersions: ['2.7.2'],
+      },
+      {
+        id: ORDER[1],
+        aliases: ['CVE-2014-0012', 'PYSEC-2014-82'],
+        severityLabel: null,
+        fixedVersions: ['2.7.2'],
+      },
+      {
+        id: ORDER[2],
+        aliases: [],
+        upstream: ['CVE-2014-1402'],
+        severityLabel: null,
+        fixedVersions: ['2.7.2'],
+      },
+      {
+        id: ORDER[3],
+        aliases: ['CVE-2014-1402', 'GHSA-8r7q-cvjq-x353'],
+        severityLabel: null,
+        fixedVersions: ['2.7.2'],
+      },
+      {
+        id: ORDER[4],
+        aliases: ['CVE-2014-0012', 'GHSA-fqh9-2qgg-h84h'],
+        severityLabel: null,
+        fixedVersions: ['2.7.3'],
+      },
+    ]);
+    expect(contentText(reply)).toContain('— 5 vuln(s)\n');
+  });
+
+  it('characterizes the compact preview row columns of alias twins', async () => {
+    stubOsvApi({ query: () => twins('x'.repeat(6000)) });
+    const reply = await runToolContract(osvQueryPackage, tuple);
+    const out = osvQueryPackage.output.parse(reply.structuredContent);
+    expect(out.overflow).toBeDefined();
+    const vulns = out.preview?.vulns as Array<Record<string, unknown>>;
+    expect(vulns.map((v) => v.id)).toEqual(ORDER);
+    for (const v of vulns) {
+      expect(Object.keys(v)).toEqual(
+        expect.arrayContaining(['id', 'aliases', 'severityLabel', 'fixedVersions']),
+      );
+      expect(v).not.toHaveProperty('sameAs');
+    }
+    const preview = contentText(reply).slice(contentText(reply).indexOf('### preview'));
+    expect(preview).toContain('Advisories: id | aliases | severityLabel | fixedVersions');
+    expect(preview).not.toContain('sameAs');
+  });
+
+  it('names each advisory’s equivalents in sameAs and counts distinct vulnerabilities on both surfaces', async () => {
+    stubOsvApi({ query: () => twins() });
+    const reply = await runToolContract(osvQueryPackage, tuple);
+    const out = osvQueryPackage.output.parse(reply.structuredContent);
+    expect(out.queryMeta).toMatchObject({ vulnCount: 5, distinctVulnCount: 3 });
+    expect(out.vulns?.map((v) => [v.id, v.sameAs])).toEqual([
+      [ORDER[0], ['PYSEC-2014-8']],
+      [ORDER[1], ['PYSEC-2014-82']],
+      [ORDER[2], undefined],
+      [ORDER[3], ['GHSA-8r7q-cvjq-x353']],
+      [ORDER[4], ['GHSA-fqh9-2qgg-h84h']],
+    ]);
+    expect(out.vulns?.[2]).not.toHaveProperty('sameAs');
+    const text = contentText(reply);
+    expect(text).toContain('**Distinct vulnerabilities:** 3');
+    const section = (id: string) => text.slice(text.indexOf(`## ${id}\n`)).split('\n## ')[0];
+    expect(section('GHSA-8r7q-cvjq-x353')).toContain('Same as: `PYSEC-2014-8`');
+    expect(section('PYSEC-2014-82')).toContain('Same as: `GHSA-fqh9-2qgg-h84h`');
+    expect(section('OSV-2014-1')).not.toContain('Same as');
+  });
+
+  it('counts zero distinct vulnerabilities on a clean result', async () => {
+    stubOsvApi({ query: () => [] });
+    const reply = await runToolContract(osvQueryPackage, tuple);
+    expect(reply.structuredContent).toMatchObject({
+      queryMeta: { vulnCount: 0, distinctVulnCount: 0 },
+    });
+    expect(contentText(reply)).toContain('**Distinct vulnerabilities:** 0');
+  });
+
+  it('keeps the count in the compact preview and sameAs on /vulns pages over the whole result', async () => {
+    stubOsvApi({ query: () => twins('x'.repeat(6000)) });
+    const initial = await runToolContract(osvQueryPackage, tuple);
+    const out = osvQueryPackage.output.parse(initial.structuredContent);
+    expect(out.preview?.queryMeta).toMatchObject({ vulnCount: 5, distinctVulnCount: 3 });
+    expect(out.overflow?.complete).toContain('queryMeta');
+    expect(contentText(initial)).toContain('"distinctVulnCount":3');
+    const page = await runToolContract(osvQueryPackage, {
+      ...tuple,
+      page: { path: '/vulns', offset: 3 },
+    });
+    const entries = osvQueryPackage.output.parse(page.structuredContent).page?.entries;
+    expect(entries?.[0]).toMatchObject({
+      key: '3',
+      value: { id: 'PYSEC-2014-8', sameAs: ['GHSA-8r7q-cvjq-x353'] },
+    });
+    expect(entries).not.toContainEqual(expect.objectContaining({ key: '0' }));
+    expect(contentText(page)).toContain('"sameAs":["GHSA-8r7q-cvjq-x353"]');
+    const field = await runToolContract(osvQueryPackage, {
+      ...tuple,
+      page: { path: '/vulns/0/sameAs' },
+    });
+    expect(osvQueryPackage.output.parse(field.structuredContent).page).toMatchObject({
+      type: 'array',
+      total: 1,
+      entries: [{ key: '0', value: 'PYSEC-2014-8' }],
+    });
+    const alone = await runToolContract(osvQueryPackage, {
+      ...tuple,
+      page: { path: '/vulns/2/sameAs' },
+    });
+    expect(alone.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_page_path' } },
+    });
+  });
+
+  it('never sets sameAs under page.advisoryId, and says so in the field description', async () => {
+    stubOsvApi({ vuln: twins()[3]! });
+    const reply = await runToolContract(osvQueryPackage, {
+      ...tuple,
+      page: { advisoryId: 'PYSEC-2014-8', path: '' },
+    });
+    const keys = (osvQueryPackage.output.parse(reply.structuredContent).page?.entries ?? []).map(
+      (entry) => entry.key,
+    );
+    expect(keys).toContain('aliases');
+    expect(keys).not.toContain('sameAs');
+    expect(contentText(reply)).not.toContain('sameAs');
+    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+    expect(z.toJSONSchema(osvQueryPackage.output)).toHaveProperty(
+      'properties.vulns.items.properties.sameAs.description',
+      expect.stringContaining('page.advisoryId'),
+    );
+  });
+});
+
+describe('osvQueryPackage GitHub Actions version ordering (#69)', () => {
+  const GHA = 'GitHub Actions';
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    osvApiModule.initOsvApiService({ timeoutMs: 5000 });
+  });
+
+  /** Serve the saved advisories as OSV answers a version-less query for each action. */
+  function serve(ids: string[]) {
+    const records = ids.map(loadOsvRecord);
+    stubOsvApi({
+      query: (pkg) =>
+        records.filter((record) =>
+          record.affected?.some((entry) => entry.package?.name === pkg.name),
+        ),
+    });
+  }
+
+  it('flags a version it cannot order on both surfaces and emits no clean notice', async () => {
+    serve(['GHSA-cxww-7g56-2vh6']);
+    const reply = await runToolContract(osvQueryPackage, {
+      name: 'actions/download-artifact',
+      ecosystem: GHA,
+      version: 'v4',
+    });
+    expect(reply.structuredContent).toMatchObject({
+      vulns: [],
+      truncated: false,
+      queryMeta: { versionOrderingUnavailable: true, vulnCount: 0 },
+    });
+    expect(reply.structuredContent).not.toHaveProperty('notice');
+    const text = contentText(reply);
+    expect(text).toContain(VERSION_ORDERING_UNAVAILABLE);
+    expect(text).not.toContain('No known vulnerabilities');
+  });
+
+  it('keeps explicitly listed findings beside the flag', async () => {
+    serve(['GHSA-5xjx-3w67-w9x9', 'GHSA-vxmw-7h4f-hqxh']);
+    const reply = await runToolContract(osvQueryPackage, {
+      name: 'pypa/gh-action-pypi-publish',
+      ecosystem: GHA,
+      version: 'v1.0.0a0',
+    });
+    expect(reply.structuredContent).toMatchObject({
+      vulns: [{ id: 'GHSA-5xjx-3w67-w9x9', fixedVersions: ['1.14.3'] }],
+      queryMeta: { versionOrderingUnavailable: true, vulnCount: 1 },
+    });
+    const text = contentText(reply);
+    expect(text).toContain(VERSION_ORDERING_UNAVAILABLE);
+    expect(text).toContain('GHSA-5xjx-3w67-w9x9');
+    expect(text).not.toContain('GHSA-vxmw-7h4f-hqxh');
+  });
+
+  it('returns the advisory whose range covers a full version, unflagged', async () => {
+    serve(['GHSA-mcph-m25j-8j63', 'GHSA-mrrh-fwg8-r2c3']);
+    const reply = await runToolContract(osvQueryPackage, {
+      name: 'tj-actions/changed-files',
+      ecosystem: GHA,
+      version: '45.0.7',
+    });
+    expect(reply.structuredContent).toMatchObject({
+      vulns: [{ id: 'GHSA-mrrh-fwg8-r2c3', fixedVersions: ['46.0.1'] }],
+      queryMeta: { vulnCount: 1 },
+    });
+    const output = osvQueryPackage.output.parse(reply.structuredContent);
+    expect(output.queryMeta).not.toHaveProperty('versionOrderingUnavailable');
+    expect(contentText(reply)).not.toContain(VERSION_ORDERING_UNAVAILABLE);
+  });
+
+  it('matches a listed version under any spelling OSV.dev’s versions match accepts', async () => {
+    serve(['GHSA-qmg3-hpqr-gqvc']);
+    const reply = await runToolContract(osvQueryPackage, {
+      name: 'reviewdog/action-setup',
+      ecosystem: GHA,
+      version: 'V1',
+    });
+    expect(reply.structuredContent).toMatchObject({
+      vulns: [{ id: 'GHSA-qmg3-hpqr-gqvc' }],
+      queryMeta: { vulnCount: 1 },
+    });
+    expect(reply.structuredContent).not.toHaveProperty('notice');
+    const text = contentText(reply);
+    expect(text).toContain('GHSA-qmg3-hpqr-gqvc');
+    expect(text).not.toContain('No known vulnerabilities');
+  });
+
+  it('keeps the clean notice for a version it cannot order on an action without advisories', async () => {
+    serve([]);
+    const reply = await runToolContract(osvQueryPackage, {
+      name: 'actions/checkout',
+      ecosystem: GHA,
+      version: 'v4',
+    });
+    expect(reply.structuredContent).toMatchObject({
+      vulns: [],
+      notice: 'No known vulnerabilities for actions/checkout@v4 (GitHub Actions).',
+    });
+    const output = osvQueryPackage.output.parse(reply.structuredContent);
+    expect(output.queryMeta).not.toHaveProperty('versionOrderingUnavailable');
+    expect(contentText(reply)).toContain('✅ No known vulnerabilities found.');
+  });
+});
+
+describe('osvQueryPackage RUSTSEC informational advisories (#70)', () => {
+  beforeEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    osvApiModule.initOsvApiService({ timeoutMs: 5000 });
+  });
+
+  const ANSI_TERM = { name: 'ansi_term', ecosystem: 'crates.io', version: '0.12.1' };
+  const TYPEMAP = { name: 'typemap', ecosystem: 'crates.io', version: '0.3.3' };
+  const TYPEMAP_IDS = ['GHSA-vfv3-9w6v-23jp', 'RUSTSEC-2019-0039'];
+
+  /** Serve the saved advisories, with `override` applied, for queries of the crate they name. */
+  function serve(ids: string[], override: Partial<RawOsvVulnerability> = {}) {
+    const records = ids.map((id) => ({ ...loadOsvRecord(id), ...override }));
+    stubOsvApi({
+      query: (pkg) =>
+        records.filter((record) =>
+          record.affected?.some((entry) => entry.package?.name === pkg.name),
+        ),
+    });
+  }
+
+  /** The content section rendered for advisory `id`. */
+  const section = (text: string, id: string) =>
+    text.slice(text.indexOf(`## ${id}\n`)).split('\n## ')[0]!;
+
+  it('labels ansi_term 0.12.1 unmaintained on both surfaces', async () => {
+    serve(['RUSTSEC-2021-0139']);
+    const reply = await runToolContract(osvQueryPackage, ANSI_TERM);
+    expect(osvQueryPackage.output.parse(reply.structuredContent).vulns).toEqual([
+      expect.objectContaining({
+        id: 'RUSTSEC-2021-0139',
+        informational: 'unmaintained',
+        severityLabel: null,
+        fixedVersions: [],
+      }),
+    ]);
+    expect(section(contentText(reply), 'RUSTSEC-2021-0139')).toContain(
+      '**Informational:** unmaintained',
+    );
+  });
+
+  it('labels the RUSTSEC typemap advisory and leaves its GHSA twin unlabeled', async () => {
+    serve(TYPEMAP_IDS);
+    const reply = await runToolContract(osvQueryPackage, TYPEMAP);
+    const vulns = osvQueryPackage.output.parse(reply.structuredContent).vulns!;
+    expect(vulns.map((v) => [v.id, v.severityLabel, v.informational])).toEqual([
+      ['GHSA-vfv3-9w6v-23jp', 'CRITICAL', undefined],
+      ['RUSTSEC-2019-0039', null, 'unmaintained'],
+    ]);
+    expect(vulns[0]).not.toHaveProperty('informational');
+    const text = contentText(reply);
+    expect(section(text, 'RUSTSEC-2019-0039')).toContain('**Informational:** unmaintained');
+    expect(section(text, 'GHSA-vfv3-9w6v-23jp')).not.toContain('Informational');
+  });
+
+  it('carries no field for a RUSTSEC vulnerability published with a null value', async () => {
+    serve(['RUSTSEC-2020-0071']);
+    const reply = await runToolContract(osvQueryPackage, {
+      name: 'time',
+      ecosystem: 'crates.io',
+      version: '0.1.45',
+    });
+    const vulns = osvQueryPackage.output.parse(reply.structuredContent).vulns!;
+    expect(vulns.map((v) => v.id)).toEqual(['RUSTSEC-2020-0071']);
+    expect(vulns[0]).not.toHaveProperty('informational');
+    expect(contentText(reply)).not.toContain('Informational');
+  });
+
+  it('returns the value on a /vulns field page and on a page.advisoryId retrieval', async () => {
+    serve(TYPEMAP_IDS);
+    const field = await runToolContract(osvQueryPackage, {
+      ...TYPEMAP,
+      page: { path: '/vulns/1/informational' },
+    });
+    expect(osvQueryPackage.output.parse(field.structuredContent).page).toMatchObject({
+      type: 'string',
+      text: 'unmaintained',
+    });
+    expect(contentText(field)).toContain('"text":"unmaintained"');
+    const twin = await runToolContract(osvQueryPackage, {
+      ...TYPEMAP,
+      page: { path: '/vulns/0/informational' },
+    });
+    expect(twin).toMatchObject({
+      isError: true,
+      structuredContent: { error: { data: { reason: 'invalid_page_path' } } },
+    });
+    stubOsvApi({ vuln: loadOsvRecord('RUSTSEC-2019-0039') });
+    const selected = await runToolContract(osvQueryPackage, {
+      ...TYPEMAP,
+      page: { advisoryId: 'RUSTSEC-2019-0039', path: '' },
+    });
+    const entries = osvQueryPackage.output.parse(selected.structuredContent).page!.entries!;
+    expect(entries.find((entry) => entry.key === 'informational')?.value).toBe('unmaintained');
+    expect(contentText(selected)).toContain('"key":"informational","value":"unmaintained"');
+  });
+
+  it('names informational in the compact preview, with a null slot for the GHSA twin', async () => {
+    serve(TYPEMAP_IDS, { summary: 'x'.repeat(12000) });
+    const reply = await runToolContract(osvQueryPackage, TYPEMAP);
+    expect(Buffer.byteLength(JSON.stringify(reply))).toBeLessThanOrEqual(24000);
+    const out = osvQueryPackage.output.parse(reply.structuredContent);
+    expect(out.overflow).toBeDefined();
+    expect(out.preview?.vulns).toEqual([
+      {
+        id: 'GHSA-vfv3-9w6v-23jp',
+        aliases: ['RUSTSEC-2019-0039'],
+        severityLabel: 'CRITICAL',
+        fixedVersions: [],
+      },
+      {
+        id: 'RUSTSEC-2019-0039',
+        aliases: ['GHSA-vfv3-9w6v-23jp'],
+        severityLabel: null,
+        fixedVersions: [],
+        informational: 'unmaintained',
+      },
+    ]);
+    const text = contentText(reply);
+    expect(text).toContain(
+      'Advisories: id | aliases | severityLabel | fixedVersions | informational\n',
+    );
+    expect(text).toContain('["GHSA-vfv3-9w6v-23jp",["RUSTSEC-2019-0039"],"CRITICAL",[],null]');
+    expect(text).toContain('["RUSTSEC-2019-0039",["GHSA-vfv3-9w6v-23jp"],null,[],"unmaintained"]');
   });
 });

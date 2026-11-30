@@ -3,7 +3,7 @@
  * @module tests/tools/osv-continuation.test
  */
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createOsvQueryBatch,
   osvQueryBatch,
@@ -352,4 +352,101 @@ it.each([1000, 5000])('advertises and enforces the active maximum %i', async (ma
   });
   expect(contentText(result)).toContain(String(maximum));
   expect(fetch).not.toHaveBeenCalled();
+});
+
+describe('unpadded PURL cursors (#67)', () => {
+  it('resumes a cursor 0.6.1 issued, since an unpadded PURL keeps its request bytes', async () => {
+    initOsvApiService();
+    const purl = 'pkg:npm/@babel/traverse@7.23.1';
+    const requests: unknown[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((_url: unknown, init: RequestInit) => {
+        requests.push(JSON.parse(String(init.body)));
+        return Promise.resolve(Response.json({ vulns: [{ id: 'GHSA-67hx-6x53-jw92' }] }));
+      }),
+    );
+    // Issued by 0.6.1 for this PURL over upstream page token `next`.
+    const cursor =
+      'eyJ2ZXJzaW9uIjoxLCJxdWVyeSI6IlhPenhKVTZlMjl3V0ZJVVJVSEwzaUV0ZWJnZjNSdWlERE1pTHc3TzJNNkEiLCJ0b2tlbiI6Im5leHQifQ';
+    const result = await runToolContract(osvQueryPackage, { purl, cursor });
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      vulns: [{ id: 'GHSA-67hx-6x53-jw92' }],
+      queryMeta: { purl },
+    });
+    expect(contentText(result)).toContain('GHSA-67hx-6x53-jw92');
+    expect(requests).toEqual([{ package: { purl }, page_token: 'next' }]);
+  });
+});
+
+describe('alias groups across continuation segments (#71)', () => {
+  const ghsa = { id: 'GHSA-x', aliases: ['CVE-2024-1', 'PYSEC-x'] };
+  const pysec = { id: 'PYSEC-x', aliases: ['CVE-2024-1', 'GHSA-x'] };
+
+  it('groups each package segment over its own advisories only', async () => {
+    initOsvApiService({ maxQueryPages: 1 });
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ vulns: [ghsa], next_page_token: 'next' }))
+      .mockResolvedValueOnce(Response.json({ vulns: [pysec] }));
+    vi.stubGlobal('fetch', fetch);
+    const first = await runToolContract(osvQueryPackage, pkg);
+    const head = osvQueryPackage.output.parse(first.structuredContent);
+    expect(head).toMatchObject({
+      truncated: true,
+      queryMeta: { vulnCount: 1, distinctVulnCount: 1 },
+      vulns: [{ id: 'GHSA-x' }],
+    });
+    expect(head.vulns?.[0]).not.toHaveProperty('sameAs');
+    const resumed = await runToolContract(osvQueryPackage, { ...pkg, cursor: head.nextCursor });
+    const tail = osvQueryPackage.output.parse(resumed.structuredContent);
+    expect(tail).toMatchObject({
+      truncated: false,
+      queryMeta: { vulnCount: 1, distinctVulnCount: 1 },
+      vulns: [{ id: 'PYSEC-x' }],
+    });
+    expect(tail.vulns?.[0]).not.toHaveProperty('sameAs');
+    for (const reply of [first, resumed]) {
+      expect(contentText(reply)).toContain('**Distinct vulnerabilities:** 1');
+      expect(contentText(reply)).not.toContain('Same as');
+    }
+  });
+
+  it('groups a batch row and its package resume separately', async () => {
+    initOsvApiService({ maxQueryPages: 1 });
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json({ results: [{ vulns: [{ id: 'GHSA-x' }], next_page_token: 'native' }] }),
+      )
+      .mockResolvedValueOnce(Response.json(ghsa))
+      .mockResolvedValueOnce(Response.json({ vulns: [pysec] }));
+    vi.stubGlobal('fetch', fetch);
+    const batch = await runToolContract(osvQueryBatch, { packages: [pkg] });
+    const output = osvQueryBatch.output.parse(batch.structuredContent);
+    expect(output.results?.[0]).toMatchObject({ vulnCount: 1, distinctVulnCount: 1 });
+    expect(output.results?.[0]?.vulns[0]).not.toHaveProperty('sameAs');
+    expect(output.summary).toMatchObject({ totalVulns: 1, totalDistinctVulns: 1 });
+    const resumed = await runToolContract(osvQueryPackage, {
+      ...pkg,
+      cursor: output.results?.[0]?.nextCursor,
+    });
+    expect(resumed.structuredContent).toMatchObject({
+      queryMeta: { vulnCount: 1, distinctVulnCount: 1 },
+      vulns: [{ id: 'PYSEC-x' }],
+    });
+    expect(contentText(batch)).toContain('| Total distinct vulns | 1 |');
+  });
+
+  it('states on both count fields that segment values do not add up', () => {
+    const descriptions = [
+      osvQueryPackage.output.shape.queryMeta.unwrap().shape.distinctVulnCount.description,
+      osvQueryBatch.output.shape.results.unwrap().element.shape.distinctVulnCount.description,
+    ];
+    for (const description of descriptions) {
+      expect(description).toContain('nextCursor');
+      expect(description).toContain('do not add up');
+    }
+  });
 });

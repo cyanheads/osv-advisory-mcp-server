@@ -19,6 +19,7 @@ import {
   invalidEcosystemMessage,
 } from '@/services/osv-api/osv-api-service.js';
 import { resolvePackage } from '@/services/osv-api/package-identifier.js';
+import { aliasGroups } from '../alias-groups.js';
 import {
   CONTINUATION_EXHAUSTED_NOTICE,
   ContinuationExhausted,
@@ -26,6 +27,11 @@ import {
   cursorBlock,
   NextCursor,
 } from '../continuation-fields.js';
+import {
+  isInconclusive,
+  VERSION_ORDERING_UNAVAILABLE,
+  VersionOrderingUnavailableField,
+} from '../inconclusive-result.js';
 import { PackagePurlInput, PackageTupleInput } from '../package-input.js';
 import {
   boundResponse,
@@ -38,16 +44,21 @@ import {
 } from '../response-pages.js';
 import { UpstreamIds } from '../upstream-ids.js';
 
-/** Project the same package-scoped normalization on query and advisory retrieval paths. */
-function projectAdvisory(v: OsvPackageVulnerability) {
+/**
+ * Project the same package-scoped normalization on query and advisory retrieval paths. Only a
+ * query result has the advisory set `sameAs` is computed over.
+ */
+function projectAdvisory(v: OsvPackageVulnerability, sameAs?: string[]) {
   return {
     id: v.id,
     summary: v.summary,
     aliases: v.aliases,
     ...(v.upstream === undefined ? {} : { upstream: v.upstream }),
+    ...(sameAs === undefined ? {} : { sameAs }),
     severity: v.severity,
     severityLabel: v.severityLabel,
     severitySource: v.severitySource,
+    ...(v.informational === undefined ? {} : { informational: v.informational }),
     fixedVersions: v.fixedVersions,
     affectedRanges: v.affectedRanges,
     cweIds: v.cweIds,
@@ -149,8 +160,7 @@ export const VulnOutputSchema = z.object({
   aliases: z
     .array(z.string().describe('A CVE ID or other alias.'))
     .describe(
-      'Alternative IDs — typically CVE IDs (e.g. ["CVE-2020-28500"]). ' +
-        'Accepted by nist-nvd-mcp-server for CVSS scores and CISA KEV status.',
+      'Alternative IDs — typically CVE IDs (e.g. ["CVE-2020-28500"]). Accepted by nist-nvd-mcp-server for CVSS scores and CISA KEV status.',
     ),
   upstream: UpstreamIds,
   severity: z
@@ -182,11 +192,26 @@ export const VulnOutputSchema = z.object({
   modified: z.string().describe('ISO 8601 timestamp of last modification.'),
 });
 
+const PackageAdvisorySchema = VulnOutputSchema.extend({
+  informational: z
+    .string()
+    .optional()
+    .describe(
+      'RustSec informational kind ("unmaintained", "unsound" or "notice") when every affected entry for the queried package publishes the same database_specific.informational value. Marks a warning rather than an ordinary vulnerability; an unmaintained crate is replaced rather than upgraded. Absent on ordinary vulnerabilities and on advisories from other databases, including a GHSA advisory for the same notice.',
+    ),
+  sameAs: z
+    .array(z.string().describe('ID of an advisory for the same vulnerability.'))
+    .optional()
+    .describe(
+      'IDs of the other advisories in this result for the same vulnerability, in result order: they share an ID or alias with this advisory, directly or through other advisories in the result. upstream and related IDs never join. Absent when no other advisory in the result shares one. A result continued with nextCursor groups only its own advisories. Never set on a page.advisoryId retrieval, which has no result to group.',
+    ),
+});
+
 const PackageFullOutput = z.object({
   nextCursor: NextCursor,
   continuationExhausted: ContinuationExhausted,
   vulns: z
-    .array(VulnOutputSchema.describe('One vulnerability record.'))
+    .array(PackageAdvisorySchema.describe('One vulnerability record.'))
     .describe(
       'Vulnerabilities matching this package version. An empty initial result confirms no known vulnerabilities only when truncated is false. An empty terminal resume confirms exhaustion of the continuation.',
     ),
@@ -209,7 +234,17 @@ const PackageFullOutput = z.object({
         .literal(true)
         .optional()
         .describe('The Ubuntu mapping was unavailable and only the supplied name was queried.'),
-      vulnCount: z.number().describe('Number of vulnerabilities found.'),
+      versionOrderingUnavailable: VersionOrderingUnavailableField,
+      vulnCount: z
+        .number()
+        .describe(
+          'Number of advisories found, counting advisories for one vulnerability separately.',
+        ),
+      distinctVulnCount: z
+        .number()
+        .describe(
+          'Number of distinct vulnerabilities among vulns: advisories joined through sameAs count once. Covers only the advisories in this reply, so advisories for one vulnerability split across nextCursor segments count once in each, and segment values do not add up.',
+        ),
     })
     .describe(
       'Effective package coordinates after normalization, with the original PURL when supplied.',
@@ -236,6 +271,7 @@ function renderPackage(
   lines.push(
     `**Package:** ${callerCode(queryMeta.package)} @ ${callerCode(queryMeta.version)} (${escapeMarkdownInline(queryMeta.ecosystem)}) — ${queryMeta.vulnCount} vuln(s)\n`,
   );
+  lines.push(`**Distinct vulnerabilities:** ${queryMeta.distinctVulnCount}`);
   if (queryMeta.purl !== undefined) lines.push(`**PURL:** ${escapeMarkdownInline(queryMeta.purl)}`);
   if (queryMeta.sourceNames !== undefined) {
     lines.push(
@@ -243,12 +279,10 @@ function renderPackage(
     );
   }
   if (queryMeta.sourceResolutionUnavailable) lines.push(SOURCE_RESOLUTION_UNAVAILABLE);
+  if (queryMeta.versionOrderingUnavailable) lines.push(VERSION_ORDERING_UNAVAILABLE);
 
   if (result.vulns.length === 0) {
-    if (
-      !result.continuationExhausted &&
-      (result.truncated || !queryMeta.sourceResolutionUnavailable)
-    )
+    if (!result.continuationExhausted && (result.truncated || !isInconclusive(queryMeta)))
       lines.push(
         result.truncated
           ? '⚠️ **Results truncated** — additional OSV pages remain. Continue with nextCursor.'
@@ -273,6 +307,9 @@ function renderPackage(
     if (vuln.upstream !== undefined) {
       lines.push(renderAdvisoryIds('Upstream', vuln.upstream));
     }
+    if (vuln.sameAs !== undefined) lines.push(renderAdvisoryIds('Same as', vuln.sameAs));
+    if (vuln.informational !== undefined)
+      lines.push(`**Informational:** ${esc(vuln.informational)}`);
     const source = vuln.severitySource;
     const basis = source
       ? ` (from ${esc(source.type)} \`${esc(source.score)}\`${source.computedScore !== undefined ? `, computed score ${source.computedScore}` : ''})`
@@ -339,10 +376,7 @@ const PackagePageInput = PageInput.extend({
 
 export const osvQueryPackage = tool('osv_query_package', {
   description:
-    'Query known vulnerabilities for a single package version using {name, ecosystem, version} or {purl, version?}; supply exactly one embedded or separate version. Release-qualified Ubuntu names are resolved to the source packages OSV indexes. ' +
-    'Returns all matching OSV advisories with severity (CVSS vectors), CVE aliases, affected version ranges, ' +
-    'and the fixed versions listed for the queried package. ' +
-    'Find canonical ecosystem names and the Alpine release format in osv_list_ecosystems. Known base names are case-insensitive. Preserve suffix spelling. For overflow, repeat the original input with page: overflow.page. Continue the same path with offset: page.nextOffset and revision: page.revision until nextOffset is null. Retrieve each entries[].deferred.path separately at offset zero without a revision. Do not pass the output page object as input. Set page.advisoryId to an announced ID to fetch its fields with fixes and severity for the queried package; retain advisoryId on subsequent pages. Pages are fresh lookups; restart a changed node without a revision. Transmission overflow and upstream truncated are separate; neither confirms clean.',
+    'Query known vulnerabilities for a single package version using {name, ecosystem, version} or {purl, version?}; supply exactly one embedded or separate version. Release-qualified Ubuntu names are resolved to the source packages OSV indexes. Returns all matching OSV advisories with severity (CVSS vectors), CVE aliases, affected version ranges, and the fixed versions listed for the queried package. Find canonical ecosystem names and the Alpine release format in osv_list_ecosystems. Known base names are case-insensitive. A Debian or Alpine suffix resolves to its release, such as Debian:bookworm to Debian:12; bases with no release form, such as npm, PyPI, and crates.io, take no suffix; other suffixes keep their spelling. For overflow, repeat the original input with page: overflow.page. Continue the same path with offset: page.nextOffset and revision: page.revision until nextOffset is null. Retrieve each entries[].deferred.path separately at offset zero without a revision. Do not pass the output page object as input. Set page.advisoryId to an announced ID to fetch its fields with fixes and severity for the queried package; retain advisoryId on subsequent pages. Pages are fresh lookups; restart a changed node without a revision. Transmission overflow and upstream truncated are separate; neither confirms clean.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z
@@ -462,20 +496,20 @@ export const osvQueryPackage = tool('osv_query_package', {
     {
       reason: 'invalid_ecosystem',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The ecosystem identifier is not recognized by OSV.',
+      when: 'The ecosystem identifier is not recognized by OSV, or carries a suffix its base does not take.',
       recovery: INVALID_ECOSYSTEM_RECOVERY,
     },
     {
       reason: 'alpine_release_required',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'An Alpine tuple omits its release branch or an Alpine PURL does not identify a release branch.',
+      when: 'An Alpine tuple or PURL names no release branch: the tuple ecosystem is bare Alpine, or its suffix or the PURL distro qualifier names no major.minor release.',
       recovery: 'Retry with a release-qualified ecosystem such as Alpine:v3.17.',
       thrownBy: 'service',
     },
     {
       reason: 'invalid_debian_distro',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A Debian PURL distro qualifier names no Debian release, point release, or codename.',
+      when: 'A Debian PURL distro qualifier or tuple suffix names no single Debian release, point release, or codename.',
       recovery:
         'Use a Debian release, point release, or codename such as 12, 12.4, or bookworm, or a tuple with an ecosystem such as Debian:12.',
       thrownBy: 'service',
@@ -544,7 +578,7 @@ export const osvQueryPackage = tool('osv_query_package', {
     const enrichment: { notice?: string; effectiveQuery?: string } = {};
     const exhausted =
       request.cursor !== undefined && !result.truncated && result.vulns.length === 0;
-    if (result.vulns.length === 0 && !exhausted && !result.sourceResolutionUnavailable) {
+    if (result.vulns.length === 0 && !exhausted && !isInconclusive(result)) {
       // A truncated empty page is NOT a clean result — never emit the false-clean notice.
       enrichment.notice = result.truncated
         ? `Results for ${input.name}@${input.version} (${input.ecosystem}) are INCOMPLETE. More OSV pages remain. Continue with nextCursor.`
@@ -552,8 +586,10 @@ export const osvQueryPackage = tool('osv_query_package', {
       enrichment.effectiveQuery = `${input.name}@${input.version} (${input.ecosystem})`;
     }
 
+    // Grouped over the whole result, so a /vulns field page carries the same sameAs values.
+    const groups = aliasGroups(result.vulns);
     const full = {
-      vulns: result.vulns.map(projectAdvisory),
+      vulns: result.vulns.map((v, index) => projectAdvisory(v, groups.sameAs[index])),
       truncated: result.truncated,
       ...(result.nextCursor === undefined ? {} : { nextCursor: result.nextCursor }),
       ...(exhausted ? { continuationExhausted: true as const } : {}),
@@ -566,7 +602,9 @@ export const osvQueryPackage = tool('osv_query_package', {
         ...(result.sourceResolutionUnavailable
           ? { sourceResolutionUnavailable: true as const }
           : {}),
+        ...(result.versionOrderingUnavailable ? { versionOrderingUnavailable: true as const } : {}),
         vulnCount: result.vulns.length,
+        distinctVulnCount: groups.distinctCount,
       },
     };
     const retained =
@@ -586,6 +624,7 @@ export const osvQueryPackage = tool('osv_query_package', {
           aliases: v.aliases,
           severityLabel: v.severityLabel,
           fixedVersions: v.fixedVersions,
+          ...(v.informational === undefined ? {} : { informational: v.informational }),
           ...(v.upstream === undefined ? {} : { upstream: v.upstream }),
         })),
         advisoryListComplete: true,

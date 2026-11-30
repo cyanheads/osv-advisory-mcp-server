@@ -11,6 +11,11 @@ import { fetchWithTimeout, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { DEFAULT_REQUEST_TIMEOUT_MS } from '@/config/server-config.js';
 import { matchesQueriedPackage, type PackageQuery } from './affected-match.js';
 import {
+  type LocalVersionMatch,
+  matchVersionLocally,
+  needsLocalVersionMatch,
+} from './local-version-match.js';
+import {
   type PackageIdentifier,
   packageBody,
   type ResolvedPackage,
@@ -35,6 +40,8 @@ import {
   type OsvSeverityEntry,
   type OsvVulnerability,
   type RawOsvAffected,
+  RawOsvAffectedDatabaseFieldsSchema,
+  RawOsvDatabaseFieldsSchema,
   type RawOsvEvent,
   RawOsvQueryPageSchema,
   type RawOsvSeverity,
@@ -55,6 +62,29 @@ function decodePackageContinuation(pkg: ResolvedPackage, cursor: string): Packag
       ? packageBody({ ...pkg, wirePurl: pkg.purl })
       : undefined;
   return decodePackageCursor(packageBody(pkg), cursor, legacyUbuntuBody);
+}
+
+/** The package query OSV receives: without a version where versions are matched locally. */
+function wireQueryBody(pkg: ResolvedPackage) {
+  return needsLocalVersionMatch(pkg.ecosystem)
+    ? { package: { name: pkg.name, ecosystem: pkg.ecosystem } }
+    : packageBody(pkg);
+}
+
+/**
+ * The records a version-less query returned that cover the queried version, for an ecosystem
+ * whose versions are matched locally; undefined where OSV matched the version itself. `complete`
+ * is false when the lookup stopped before the last page or failed.
+ */
+function matchLocally(pkg: ResolvedPackage, records: RawOsvVulnerability[], complete: boolean) {
+  return needsLocalVersionMatch(pkg.ecosystem)
+    ? matchVersionLocally(records, pkg, pkg.version, complete)
+    : undefined;
+}
+
+/** The result flag for a local match that left an advisory undecided. */
+function orderingUnavailable(match: LocalVersionMatch | undefined) {
+  return match?.versionOrderingUnavailable ? { versionOrderingUnavailable: true as const } : {};
 }
 
 /** Recovery for a package query whose ecosystem OSV does not recognize. */
@@ -226,9 +256,43 @@ function extractFixedVersions(matching: RawOsvAffected[]): string[] {
   return [...seen];
 }
 
+/**
+ * The RustSec informational kind shared by every entry matching the queried package. A matching
+ * entry without one, or with another kind, leaves it absent: that entry presents the advisory as
+ * an ordinary vulnerability. No matching entry, no kind.
+ */
+function extractInformational(matching: RawOsvAffected[]): string | undefined {
+  let kind: string | undefined;
+  for (const entry of matching) {
+    const value =
+      RawOsvAffectedDatabaseFieldsSchema.parse(entry.database_specific)?.informational ?? undefined;
+    if (value === undefined || (kind !== undefined && value !== kind)) return undefined;
+    kind = value;
+  }
+  return kind;
+}
+
 /** Copy raw severity entries to their normalized shape. */
 function toSeverityEntries(entries: RawOsvSeverity[]): OsvSeverityEntry[] {
   return entries.map((s) => ({ type: s.type, score: s.score }));
+}
+
+/**
+ * Rebuild free-form metadata with every object's keys sorted, nested objects included; arrays keep
+ * their order and every key and value survives. OSV serves these protobuf `Struct` values with
+ * their keys in a different order per request, so sorting keeps an identical record byte-identical
+ * and a field-page offset on the same key. `Object.fromEntries` defines own properties, so keys
+ * such as `"__proto__"` stay own data.
+ */
+function canonicalMetadata(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalMetadata);
+  if (value === null || typeof value !== 'object') return value;
+  const object = value as Record<string, unknown>;
+  return Object.fromEntries(
+    Object.keys(object)
+      .sort()
+      .map((key) => [key, canonicalMetadata(object[key])]),
+  );
 }
 
 /**
@@ -252,15 +316,21 @@ function normalizeVuln(
     ecosystem: a.package?.ecosystem ?? '',
     ...(a.package?.purl ? { purl: a.package.purl } : {}),
     ...(a.severity?.length ? { severity: toSeverityEntries(a.severity) } : {}),
-    ...(a.ecosystem_specific === undefined ? {} : { ecosystem_specific: a.ecosystem_specific }),
-    ...(a.database_specific === undefined ? {} : { database_specific: a.database_specific }),
+    ...(a.ecosystem_specific === undefined
+      ? {}
+      : { ecosystem_specific: canonicalMetadata(a.ecosystem_specific) }),
+    ...(a.database_specific === undefined
+      ? {}
+      : { database_specific: canonicalMetadata(a.database_specific) }),
     versions: a.versions ?? [],
     ranges: (a.ranges ?? []).map((r) => {
       const events = r.events ?? [];
       const out: OsvVulnerability['affected'][number]['ranges'][number] = {
         rangeType: r.type ?? '',
         events: extractEvents(events),
-        ...(r.database_specific === undefined ? {} : { database_specific: r.database_specific }),
+        ...(r.database_specific === undefined
+          ? {}
+          : { database_specific: canonicalMetadata(r.database_specific) }),
       };
       for (const evt of events) {
         if (evt.introduced !== undefined) out.introduced = evt.introduced;
@@ -276,6 +346,12 @@ function normalizeVuln(
     type: ref.type ?? '',
     url: ref.url ?? '',
   }));
+  // Credit is a schema-typed message, so code order alone fixes its key order.
+  const credits = (raw.credits ?? []).map(({ name, contact, type }) => ({
+    name,
+    ...(contact === undefined ? {} : { contact }),
+    ...(type === undefined ? {} : { type }),
+  }));
 
   return {
     id: raw.id,
@@ -289,8 +365,12 @@ function normalizeVuln(
     severity,
     ...deriveSeverity(raw, severityScope),
     affected,
-    cweIds: raw.database_specific?.cwe_ids ?? [],
+    cweIds: RawOsvDatabaseFieldsSchema.parse(raw.database_specific)?.cwe_ids ?? [],
     references,
+    ...(credits.length ? { credits } : {}),
+    ...(raw.database_specific === undefined
+      ? {}
+      : { database_specific: canonicalMetadata(raw.database_specific) }),
     schemaVersion: raw.schema_version ?? '',
     affectedRanges,
     ...(raw.withdrawn ? { withdrawn: raw.withdrawn } : {}),
@@ -299,7 +379,8 @@ function normalizeVuln(
 
 /**
  * Normalize a vuln returned for a package query, scoping the package-level fields to the
- * queried package: `fixedVersions`, and the affected entries a severity label may come from.
+ * queried package: `fixedVersions`, `informational`, and the affected entries a severity label
+ * may come from.
  */
 function normalizePackageVuln(
   raw: RawOsvVulnerability,
@@ -311,9 +392,11 @@ function normalizePackageVuln(
       ? matchesQueriedPackage(a.package, query)
       : sourceNames.some((name) => matchesQueriedPackage(a.package, { ...query, name })),
   );
+  const informational = extractInformational(matching);
   return {
     ...normalizeVuln(raw, matching),
     fixedVersions: extractFixedVersions(matching),
+    ...(informational === undefined ? {} : { informational }),
   };
 }
 
@@ -325,6 +408,7 @@ function toBrief(vuln: OsvPackageVulnerability): BatchVulnBrief {
     aliases: vuln.aliases,
     ...(vuln.upstream === undefined ? {} : { upstream: vuln.upstream }),
     severityLabel: vuln.severityLabel,
+    ...(vuln.informational === undefined ? {} : { informational: vuln.informational }),
     fixedVersions: vuln.fixedVersions,
   };
 }
@@ -525,7 +609,10 @@ export class OsvApiService {
     cursor?: string,
   ): Promise<
     | (QueryFindings<OsvPackageVulnerability> &
-        Partial<UbuntuSourceResolution> & { invalid: false })
+        Partial<UbuntuSourceResolution> & {
+          invalid: false;
+          versionOrderingUnavailable?: true;
+        })
     | { invalid: true; message: string }
   > {
     const pkg = identifier ?? { name, ecosystem, version };
@@ -536,13 +623,22 @@ export class OsvApiService {
     }
     if (continuation?.version === 2) throw invalidCursor();
     const query: PackageQuery = { name, ecosystem };
+    // The cursor stays bound to the versioned query while the wire query may omit the version.
     const result = await this.queryPages(
-      body,
-      (record) => normalizePackageVuln(record, query),
+      wireQueryBody(pkg),
+      (record) => record,
       ctx,
       continuation?.token,
+      body,
     );
-    return 'invalid' in result ? result : { ...result, invalid: false };
+    if ('invalid' in result) return result;
+    const local = matchLocally(pkg, result.vulns, !result.truncated);
+    return {
+      ...result,
+      vulns: (local?.records ?? result.vulns).map((record) => normalizePackageVuln(record, query)),
+      invalid: false,
+      ...orderingUnavailable(local),
+    };
   }
 
   private resolveUbuntu(packages: ResolvedPackage[], ctx: Context) {
@@ -784,6 +880,7 @@ export class OsvApiService {
         purl?: string;
         error: string | null;
         lookupFailure?: McpError;
+        versionOrderingUnavailable?: true;
       } & QueryFindings<BatchVulnBrief> &
         Partial<UbuntuSourceResolution>
     >
@@ -814,6 +911,8 @@ export class OsvApiService {
     const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
     const lookupError = (error: unknown) => (error instanceof McpError ? error : message(error));
     const detailErrors = new Map<string, McpError | string>();
+    /** Listed IDs whose `GET /v1/vulns/{id}` answered 404: OSV no longer serves the record. */
+    const absentRecords = new Set<string>();
     const checkCancelled = () => ctx.signal.throwIfAborted();
     const latestToken = (target: BatchTarget) => target.pages.at(-1)?.nextToken;
     const failedRow = (pkg: ResolvedPackage, error: McpError | string, truncated: boolean) => ({
@@ -822,10 +921,11 @@ export class OsvApiService {
       error: typeof error === 'string' ? error : error.message,
       ...(typeof error === 'string' ? {} : { lookupFailure: error }),
       truncated,
+      ...orderingUnavailable(matchLocally(pkg, [], false)),
     });
     const bodyFor = (row: BatchTarget) => {
       const token = latestToken(row);
-      return { ...packageBody(row.pkg), ...(token ? { page_token: token } : {}) };
+      return { ...wireQueryBody(row.pkg), ...(token ? { page_token: token } : {}) };
     };
     const pool = async <T>(items: T[], run: (item: T) => Promise<void>) => {
       let cursor = 0;
@@ -882,6 +982,7 @@ export class OsvApiService {
               this.timeoutMs,
               batchCtx,
             );
+            if (status === 404) absentRecords.add(id);
             rawRecords.set(id, requestedAdvisory(id, status, data));
           } catch (error) {
             checkCancelled();
@@ -981,6 +1082,21 @@ export class OsvApiService {
       for (let offset = 0; offset < targets.length; offset += MAX_OSV_BATCH_QUERIES) {
         await queryTargets(targets.slice(offset, offset + MAX_OSV_BATCH_QUERIES));
       }
+      // A locally matched row cannot evaluate a listed advisory OSV no longer serves. /v1/query
+      // returns records inline, so the row re-reads its package there, as osv_query_package does.
+      const reread = deadline.expired()
+        ? []
+        : targets.filter(
+            (target) =>
+              needsLocalVersionMatch(target.pkg.ecosystem) &&
+              target.pages.some((page) => page.ids.some((id) => absentRecords.has(id))),
+          );
+      for (const target of reread) {
+        target.pages = [];
+        target.error = null;
+        target.pageBudget.remaining = this.maxQueryPages;
+      }
+      await fallback(reread);
       checkCancelled();
       return rows.map(({ pkg, targets: rowTargets, mapping, failure }) => {
         if (failure) return failedRow(pkg, failure, false);
@@ -1009,12 +1125,10 @@ export class OsvApiService {
         }
         if (!hasCheckpoint && deadline.expired()) error ??= timeout(deadline.reason.message);
         if (error) return { ...failedRow(pkg, error, truncated), ...mapping };
-        // Hydration validated every record, so normalization cannot fail on upstream data here.
-        const vulns = [...ids].map((id) => {
-          // biome-ignore lint/style/noNonNullAssertion: all IDs have records or a detail error above
-          return toBrief(normalizePackageVuln(rawRecords.get(id)!, pkg, mapping?.sourceNames));
-        });
+        // biome-ignore lint/style/noNonNullAssertion: all IDs have records or a detail error above
+        const records = [...ids].map((id) => rawRecords.get(id)!);
         const token = sources[0]?.token;
+        // The cursor stays bound to the versioned query while the wire query may omit the version.
         const nextCursor = mapping
           ? sources.some((source) => source.token !== null)
             ? encodeSourceCursor(packageBody(pkg), sources, mapping.sourceResolutionUnavailable)
@@ -1022,6 +1136,11 @@ export class OsvApiService {
           : token
             ? encodeQueryCursor(packageBody(pkg), token)
             : undefined;
+        const local = matchLocally(pkg, records, nextCursor === undefined);
+        // Hydration validated every record, so normalization cannot fail on upstream data here.
+        const vulns = (local?.records ?? records).map((record) =>
+          toBrief(normalizePackageVuln(record, pkg, mapping?.sourceNames)),
+        );
         return {
           ...pkg,
           ...mapping,
@@ -1029,6 +1148,7 @@ export class OsvApiService {
           error: null,
           truncated: nextCursor !== undefined,
           ...(nextCursor === undefined ? {} : { nextCursor }),
+          ...orderingUnavailable(local),
         };
       });
     } finally {

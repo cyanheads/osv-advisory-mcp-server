@@ -3,6 +3,7 @@
 exports[`osvQueryPackage over a real service and stubbed OSV HTTP > render-boundary escape (#18) > keeps structuredContent for GHSA-rp9w-3fw7-7cwq unchanged apart from fixedVersions 1`] = `
 {
   "queryMeta": {
+    "distinctVulnCount": 1,
     "ecosystem": "npm",
     "package": "dompurify",
     "version": "1.0.0",
@@ -60,6 +61,7 @@ exports[`osvQueryPackage over a real service and stubbed OSV HTTP > render-bound
 exports[`osvQueryPackage over a real service and stubbed OSV HTTP > render-boundary escape (#18) > keeps structuredContent for PYSEC-2022-304 unchanged apart from fixedVersions 1`] = `
 {
   "queryMeta": {
+    "distinctVulnCount": 1,
     "ecosystem": "PyPI",
     "package": "Django",
     "version": "1.0.0",
@@ -218,6 +220,7 @@ exports[`osvQueryPackage over a real service and stubbed OSV HTTP > render-bound
 exports[`osvQueryPackage over a real service and stubbed OSV HTTP > render-boundary escape (#18) > keeps structuredContent for UBUNTU-CVE-2022-1271 unchanged apart from fixedVersions 1`] = `
 {
   "queryMeta": {
+    "distinctVulnCount": 1,
     "ecosystem": "Ubuntu:22.04:LTS",
     "package": "xz-utils",
     "sourceNames": [

@@ -4,6 +4,7 @@ exports[`osvQueryBatch over a real service and stubbed OSV HTTP > keeps structur
 {
   "results": [
     {
+      "distinctVulnCount": 1,
       "ecosystem": "npm",
       "error": null,
       "name": "dompurify",
@@ -30,8 +31,10 @@ exports[`osvQueryBatch over a real service and stubbed OSV HTTP > keeps structur
     "cleanCount": 0,
     "errorCount": 0,
     "errorRows": [],
+    "informationalOnlyRows": [],
     "nextInputOffset": null,
     "submittedPackages": 1,
+    "totalDistinctVulns": 1,
     "totalPackages": 1,
     "totalVulns": 1,
     "truncatedCount": 0,
