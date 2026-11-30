@@ -4,7 +4,7 @@ description: Use osv_* tools to audit resolved dependencies or Git commits, retr
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.4"
+  version: "1.5"
 ---
 
 ## Scope
@@ -13,11 +13,11 @@ Use OSV for known vulnerabilities in exact resolved package versions or full Git
 
 ## Identifiers
 
-Take advisory IDs from `osv_query_package`, `osv_query_batch`, or `osv_query_commit` results and pass them to `osv_get_vulnerability`. CVE aliases identify the same reported vulnerability in another database. Distribution advisories may instead list several vulnerabilities in `upstream`; use CVE-shaped values from either list for NVD lookup, while retaining the original advisory count. `related` IDs describe relationships, not aliases. Retrieve affected-entry source metadata when remediation depends on imported Go packages or symbols.
+Take advisory IDs from `osv_query_package`, `osv_query_batch`, or `osv_query_commit` results and pass them to `osv_get_vulnerability`. CVE aliases identify the same reported vulnerability in another database. Distribution advisories may instead list several vulnerabilities in `upstream`; use CVE-shaped values from either list for NVD lookup, while retaining the original advisory count. `related` IDs describe relationships, not aliases. Within one result, `sameAs` and `distinctVulnCount` group the advisories that share an ID or alias, directly or through each other; `vulnCount` still counts every advisory. `upstream` and `related` never group, and the grouping covers only the advisories in that reply, so counts do not add across `nextCursor` segments. Retrieve affected-entry source metadata when remediation depends on imported Go packages or symbols.
 
 Page paths and revisions come from the response being retrieved. Batch row indexes refer to the original input order, including failed rows.
 
-Take the release from the audited system or SBOM. `Alpine:v3.17` and `distro=alpine-3.17.3` select the same branch. Debian PURLs can use a release, point release, or codename such as `debian-12`, `debian-12.4`, or `bookworm`. Use a numeric Ubuntu PURL qualifier such as `ubuntu-22.04` to select `Ubuntu:22.04`.
+Take the release from the audited system or SBOM. `Alpine:v3.17`, `Alpine:3.17.3`, and `distro=alpine-3.17.3` select the same branch. Debian tuples and PURLs can use a release, point release, or codename such as `debian-12`, `debian-12.4`, or `bookworm`; `Debian:bookworm` resolves to `Debian:12`. A suffix on a base that takes none, such as `npm`, `PyPI`, or `Go`, fails as `invalid_ecosystem`. Use a numeric Ubuntu PURL qualifier such as `ubuntu-22.04` to select `Ubuntu:22.04`.
 
 For Ubuntu binaries, pass the installed name, version, and release, including its Pro or LTS scope. OSV indexes advisories by source package. A binary can map to several sources on one release and a single source on another. If source resolution is unavailable, record the audit as incomplete even when the supplied name returns no findings. In a batch, `summary.sourceResolutionUnavailableRowRanges` identifies the rows to retry by their original indices.
 
@@ -27,7 +27,7 @@ Maven coordinates need both group ID and artifact ID. Composer PURLs use the Pac
 
 ## Gates
 
-1. Before reporting an audit complete, account for every input row. Check row errors and upstream `truncated` flags; an errored or truncated row cannot establish a clean result. Cancellation is a failed call, not a completed scan.
+1. Before reporting an audit complete, account for every input row. Check row errors and upstream `truncated` flags; an errored or truncated row cannot establish a clean result, nor can a row flagged `versionOrderingUnavailable`. OSV cannot order GitHub Actions versions, so this server matches them, and a major tag, branch, or SHA cannot be compared with an advisory range: query the exact `x.y.z` release instead. In a batch, `summary.versionOrderingUnavailableRowRanges` lists those rows. Cancellation is a failed call, not a completed scan.
 2. Before drawing conclusions from an oversized reply, retrieve the omitted fields needed for the decision. A preview is incomplete. Use `page` for fields and `cursor` to continue upstream matching.
 3. Before recommending a fixed version, identify the affected interval and release line that contains the queried version. `fixedVersions` includes fixes for multiple intervals, in advisory order; it is not a sorted upgrade recommendation. Inspect ordered range events when the release line matters.
 4. Keep package-scoped remediation attached to the original package query. A full advisory covers every affected package, and its severity may differ from the queried package's severity. A missing severity label is unknown, not low severity.
@@ -36,7 +36,7 @@ Maven coordinates need both group ID and artifact ID. Composer PURLs use the Pac
 
 Audit resolved dependencies with `osv_query_batch`, then fetch full advisory records only where the remediation decision needs more detail. Keep the original row identity when relating an advisory to a dependency. For a single dependency use `osv_query_package`; retain that query when retrieving package-scoped fixes and severity.
 
-The initial batch summary retains ascending zero-based `vulnerableRows`, `errorRows`, and `truncatedRows`, including when the preview omits those rows. Memberships are independent: a vulnerable or errored row can also be truncated. Retrieve a listed index with `/results/<index>`; continuation pages preserve original input indices and do not recompute the scan summary.
+The initial batch summary retains ascending zero-based `vulnerableRows`, `informationalOnlyRows`, `errorRows`, and `truncatedRows`, including when the preview omits those rows. Memberships are independent: a vulnerable or errored row can also be truncated. `informationalOnlyRows` marks completely checked vulnerable rows whose every finding is a RustSec warning (`informational`: `unmaintained`, `unsound`, or `notice`). Those rows are still vulnerable, never clean. A GHSA advisory for the same notice carries no `informational` kind, so a row holding one stays out of the list. An unmaintained crate is remediated by replacing it, while `unsound` advisories can carry fixes. Retrieve a listed index with `/results/<index>`; continuation pages preserve original input indices and do not recompute the scan summary.
 
 If `summary.nextInputOffset` is set, the scan processed only the prefix. Slice the current submission at that offset and submit the remainder. Accumulate the offsets across calls to map each chunk's row indices back to the original input. Repeat until `nextInputOffset` is null.
 

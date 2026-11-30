@@ -45,12 +45,13 @@ Vulnerability data from OSV.dev, the open-source vulnerability database. Query a
 
 ### `osv_query_package` <sub>tool</sub>
 
-- Provide `name`, `ecosystem`, and `version`, or a `purl` such as `pkg:pypi/jinja2@3.1.4`. Known ecosystem bases normalize case (`pypi` → `PyPI`); release and repository suffixes retain their spelling. A PURL needs exactly one version: embedded in the URL or supplied separately. Versions are exact, never ranges
-- Alpine needs a release branch, such as `Alpine:v3.17` or `distro=alpine-3.17.3` in a PURL. Debian PURLs accept a release (`12`), a point release (`12.4`), or a codename, with an optional `debian-` prefix. Releases before 7 carry a minor number (`3.1`, `4.0`): a bare `4`, `5`, or `6` selects `4.0`, `5.0`, or `6.0`, and a bare `1`, `2`, or `3` is rejected because it names several releases. Numeric Ubuntu PURL qualifiers such as `distro=ubuntu-22.04.1` select the release `Ubuntu:22.04`
+- Provide `name`, `ecosystem`, and `version`, or a `purl` such as `pkg:pypi/jinja2@3.1.4`. Known ecosystem bases normalize case (`pypi` → `PyPI`). A Debian or Alpine suffix resolves to its release (`Debian:bookworm` → `Debian:12`), a suffix on a base that takes none, such as `npm` or `PyPI`, fails as `invalid_ecosystem`, and other suffixes keep their spelling. A PURL needs exactly one version: embedded in the URL or supplied separately. Versions are exact, never ranges
+- Alpine needs a release branch, such as `Alpine:v3.17`, `Alpine:3.17.3`, or `distro=alpine-3.17.3` in a PURL. Debian tuples and PURLs accept a release (`12`), a point release (`12.4`), or a codename, with an optional `debian-` prefix (`Debian:bookworm`, `distro=bookworm`). Releases before 7 carry a minor number (`3.1`, `4.0`): a bare `4`, `5`, or `6` selects `4.0`, `5.0`, or `6.0`, and a bare `1`, `2`, or `3` is rejected because it names several releases. Numeric Ubuntu PURL qualifiers such as `distro=ubuntu-22.04.1` select the release `Ubuntu:22.04`
 - For a release-qualified Ubuntu query, supply the installed binary name and version. Both package tools look up the source packages OSV indexes for that release. For example, `libssl3` on `Ubuntu:22.04:LTS` resolves to `openssl`. A fallback lookup covers only the supplied name and marks coverage incomplete. A mapping rate limit or exhausted deadline requires a retry
 - Maven needs `groupId:artifactId` (a single `groupId/artifactId` slash normalizes). Composer PURLs map to Packagist; an optional `repository_url` keeps repository scope
 - Unsupported ecosystem-specific constraints fail as `invalid_version`; npm/crates.io exact pins with `=` or `==` normalize to the installed version
-- Each advisory carries CVE `aliases`, optional `upstream` IDs, `severityLabel` with its `severitySource`, the queried package's `fixedVersions`, `affectedRanges`, and `cweIds`
+- GitHub Actions versions are matched against advisory ranges here under SemVer 2.0 precedence, because OSV cannot order that ecosystem. A version that is not full SemVer (a major tag, branch, or commit), or a range bound that does not parse, sets `queryMeta.versionOrderingUnavailable`; a result without findings is then inconclusive, and the exact `x.y.z` release is the version to query
+- Each advisory carries CVE `aliases`, optional `upstream` IDs, `sameAs` IDs of the other advisories in the result for the same vulnerability, `severityLabel` with its `severitySource`, an optional RustSec `informational` kind (`unmaintained`, `unsound`, or `notice`), the queried package's `fixedVersions`, `affectedRanges`, and `cweIds`. `queryMeta.vulnCount` counts every advisory; `queryMeta.distinctVulnCount` counts advisories that share an ID or alias once
 - `truncated: true` indicates more OSV pages remain. Pass `nextCursor` as `cursor` with the same identifier to continue. Repeat that input cursor alongside `page` when retrieving fields from a resumed reply. An empty initial result confirms no known vulnerabilities when lookup and source resolution completed. An empty terminal resume only confirms exhaustion of the continuation
 - When upgrading from before 0.6.0, restart any Ubuntu PURL query with a numeric distro qualifier by omitting its old cursor. The new query scopes findings to the requested release
 
@@ -60,10 +61,11 @@ Vulnerability data from OSV.dev, the open-source vulnerability database. Query a
 
 - Submit 1–5,000 `{name, ecosystem, version}` tuples or `{purl, version?}` entries. The call processes the first 1,000. Set `OSV_BATCH_SERVE_OVER_CAP=false` to reject submissions above 1,000
 - `summary.submittedPackages`, `unprocessedCount`, and `nextInputOffset` account for the input. If `nextInputOffset` is set, submit `packages.slice(nextInputOffset)` in a new call and add that offset to its row indices. All outcome counts describe the processed prefix
-- Each row carries `vulnerable`, `vulnCount`, `vulns`, `truncated`, and `error`; a failure lands in the affected rows' `error` instead of failing the call
-- `summary` totals the scan (`vulnerableCount`, `cleanCount`, `truncatedCount`, `errorCount`, `totalVulns`, `worstSeverity`), and truncated rows never count as clean. The whole scan has a 50-second deadline
-- `vulnerableRows`, `errorRows`, and `truncatedRows` in `summary` retain original zero-based indices even when the preview omits those rows. Lists can overlap; retrieve a row with `/results/<index>`
+- Each row carries `vulnerable`, `vulnCount`, `distinctVulnCount`, `vulns`, `truncated`, and `error`; findings carry `sameAs` and `informational` where they apply. A failure lands in the affected rows' `error` instead of failing the call
+- `summary` totals the scan (`vulnerableCount`, `cleanCount`, `truncatedCount`, `errorCount`, `totalVulns`, `totalDistinctVulns`, `worstSeverity`). Truncated rows never count as clean, nor do rows with Ubuntu source resolution or version ordering unavailable. The whole scan has a 50-second deadline
+- `vulnerableRows`, `informationalOnlyRows`, `errorRows`, and `truncatedRows` in `summary` retain original zero-based indices even when the preview omits those rows. `informationalOnlyRows` lists vulnerable rows whose every finding carries a RustSec `informational` kind and whose check completed; they still count in `vulnerableCount`. A row there never appears in `errorRows` or `truncatedRows`; the other lists can overlap. Retrieve a row with `/results/<index>`
 - `summary.sourceResolutionUnavailableRowRanges` identifies rows checked under their supplied Ubuntu names after a mapping failure. For example, `0,3-5` means rows 0, 3, 4, and 5. Those rows are excluded from `cleanCount`
+- `summary.versionOrderingUnavailableRowRanges` uses the same format for rows whose version could not be compared with an advisory range (GitHub Actions major tags, branches, and commits). Those rows are excluded from `cleanCount`; query the exact `x.y.z` release instead
 - Resume a row through `osv_query_package` with its original identifier and `nextCursor` as `cursor`
 - If a row's field page (`/results/<index>/vulns` or any other derived field) returns a timeout or upstream error, retry the same path; the row is unchecked, not clean. You can also retrieve `/results/<index>/error` for the row diagnostic
 
@@ -80,7 +82,7 @@ Vulnerability data from OSV.dev, the open-source vulnerability database. Query a
 ### `osv_get_vulnerability` <sub>tool</sub>
 
 - One exact advisory ID from any OSV source (`GHSA-`, `PYSEC-`, `RUSTSEC-`, `GO-`, `DSA-`, `USN-`, `CVE-`, …), matched case-sensitively
-- Full record: `details`, `aliases`, optional `upstream` and `related` IDs, every affected package with its ranges and source metadata, `severityLabel`, `cweIds`, and `references`
+- Full record: `details`, `aliases`, optional `upstream` and `related` IDs, every affected package with its ranges and source metadata, `severityLabel`, `cweIds`, `references`, `credits`, and the record-level `database_specific` metadata of the source database
 - When OSV publishes evidence for a converted range, inspect `/affected/<index>/ranges/<index>/database_specific`. Its source tags and release boundaries accompany OSV's normalized events
 - An unknown ID fails as `vulnerability_not_found`; `withdrawn` is set only on retracted advisories
 
@@ -89,7 +91,7 @@ Vulnerability data from OSV.dev, the open-source vulnerability database. Query a
 ### `osv_list_ecosystems` <sub>tool</sub>
 
 - No input; returns the `ecosystems` strings the query tools accept, plus a `note` with the date the list was last checked against OSV.dev
-- Returns canonical spellings. Query tools normalize known base names case-insensitively and forward unknown names to OSV.dev; release and repository suffixes remain unchanged. The bare names `cargo` and `crates` also resolve to `crates.io`, `composer` to `Packagist`, and `python` to `PyPI` (any case, no suffix), in both `osv_query_package` and `osv_query_batch`
+- Returns canonical spellings. Query tools normalize known base names case-insensitively and forward unknown names to OSV.dev. A Debian or Alpine suffix resolves to its release, a suffix on a base that takes none fails as `invalid_ecosystem`, and other suffixes keep their spelling. The bare names `cargo` and `crates` also resolve to `crates.io`, `composer` to `Packagist`, and `python` to `PyPI` (any case, no suffix), in both `osv_query_package` and `osv_query_batch`
 
 ## Features
 
@@ -103,8 +105,8 @@ OSV-specific:
 
 Agent-friendly output:
 
-- Truncation is never read as clean — `truncated` flags incomplete OSV pagination, and truncated batch rows are left out of `cleanCount`
-- CVE-shaped `aliases` and `upstream` IDs chain to `nist-nvd-mcp-server` for CVSS base scores and CISA KEV status. The lists remain separate; a distribution advisory can cover several upstream vulnerabilities
+- Truncation is never read as clean — `truncated` flags incomplete OSV pagination, and truncated batch rows, like rows with unavailable Ubuntu source resolution or version ordering, are left out of `cleanCount`
+- CVE-shaped `aliases` and `upstream` IDs chain to `nist-nvd-mcp-server` for CVSS base scores and CISA KEV status. The lists remain separate; a distribution advisory can cover several upstream vulnerabilities. `sameAs` and `distinctVulnCount` group the advisories in one result that share an ID or alias, `vulnCount` still counts each, and `upstream` and `related` IDs never group
 - Response fields are bounded to 24,000 bytes; upstream cursors are returned intact outside that budget. Start retrieval by repeating the original input with `page: overflow.page`. Continue the same `path` with `offset: page.nextOffset` and `revision: page.revision` until `nextOffset` is null. Fetch each `entries[].deferred.path` separately at offset zero without a revision; never copy the whole output `page` object into the input
 - Advisory text in `content[]` escapes HTML and unsafe-link constructs while preserving HTTP(S) links; caller coordinates render literally. Commit data and affected metadata use reversible JSON where literal rendering needs it. `structuredContent` keeps every OSV string verbatim
 

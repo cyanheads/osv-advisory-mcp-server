@@ -213,8 +213,11 @@ src/
     osv-api/
       osv-api-service.ts                # OSV.dev REST API service (fetch, retry, normalization)
       affected-match.ts                 # Which affected[] entries match a queried package (fixedVersions, severity scope)
+      local-version-match.ts            # SemVer range matching for ecosystems OSV cannot order (GitHub Actions)
       package-identifier.ts             # PURL parsing and OSV package coordinates
       ecosystem-catalog.ts              # Canonical ecosystem names and base-name case normalization
+      query-cursor.ts                   # Opaque OSV continuation bound to an effective outbound query
+      ubuntu-source-resolution.ts       # Release-scoped Ubuntu binary-to-source resolution
       severity.ts                       # severityLabel / severitySource derivation, CVSS scoring
       types.ts                          # Domain types (OsvVuln, OsvAffected, etc.)
   mcp-server/
@@ -222,6 +225,10 @@ src/
       render-escape.ts                  # Render-boundary escape for OSV text in content[]
       response-pages.ts                 # Bounded replies and stateless JSON-pointer pages
       package-input.ts                  # Tuple and PURL input schemas
+      continuation-fields.ts            # Shared schemas and rendering for OSV query continuation
+      upstream-ids.ts                   # Shared schema for upstream advisory IDs
+      alias-groups.ts                   # Alias-equivalence groups behind sameAs and distinctVulnCount
+      inconclusive-result.ts            # Lookup flags that keep an empty result from reading clean
       definitions/
         osv-query-package.tool.ts       # osv_query_package — single package vulnerability lookup
         osv-query-batch.tool.ts         # osv_query_batch — batch dependency audit

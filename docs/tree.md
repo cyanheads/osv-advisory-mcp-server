@@ -1,6 +1,6 @@
 # osv-advisory-mcp-server - Directory Structure
 
-Generated on: 2026-11-20 22:43:34
+Generated on: 2026-11-30 06:18:00
 
 ```text
 osv-advisory-mcp-server/
@@ -161,7 +161,9 @@ osv-advisory-mcp-server/
 │   │       │   ├── osv-query-batch.tool.ts
 │   │       │   ├── osv-query-commit.tool.ts
 │   │       │   └── osv-query-package.tool.ts
+│   │       ├── alias-groups.ts
 │   │       ├── continuation-fields.ts
+│   │       ├── inconclusive-result.ts
 │   │       ├── package-input.ts
 │   │       ├── render-escape.ts
 │   │       ├── response-pages.ts
@@ -170,6 +172,7 @@ osv-advisory-mcp-server/
 │   │   └── osv-api/
 │   │       ├── affected-match.ts
 │   │       ├── ecosystem-catalog.ts
+│   │       ├── local-version-match.ts
 │   │       ├── osv-api-service.ts
 │   │       ├── package-identifier.ts
 │   │       ├── query-cursor.ts
@@ -188,12 +191,34 @@ osv-advisory-mcp-server/
 │   │       ├── DEBIAN-CVE-2025-31115.json
 │   │       ├── GHSA-29mw-wpgm-hmr9.json
 │   │       ├── GHSA-2jv5-9r88-3w3p.json
+│   │       ├── GHSA-46g3-37rh-v698.json
+│   │       ├── GHSA-5xjx-3w67-w9x9.json
 │   │       ├── GHSA-6757-jp84-gxfx.json
+│   │       ├── GHSA-6f4g-xm8v-pgv6.json
+│   │       ├── GHSA-6wcv-rj3c-mhv3.json
+│   │       ├── GHSA-88f4-frh5-gmcr.json
+│   │       ├── GHSA-cpmj-h4f6-r6pq.json
+│   │       ├── GHSA-cxww-7g56-2vh6.json
+│   │       ├── GHSA-g699-3x6g-wm3g.json
+│   │       ├── GHSA-g85v-wf27-67xc.json
+│   │       ├── GHSA-jf3h-8jvx-vcrg.json
+│   │       ├── GHSA-mcph-m25j-8j63.json
+│   │       ├── GHSA-mrrh-fwg8-r2c3.json
+│   │       ├── GHSA-mxr3-8whj-j74r.json
+│   │       ├── GHSA-qmg3-hpqr-gqvc.json
+│   │       ├── GHSA-rm8w-w798-g545.json
 │   │       ├── GHSA-rp9w-3fw7-7cwq.json
+│   │       ├── GHSA-vfv3-9w6v-23jp.json
+│   │       ├── GHSA-vxmw-7h4f-hqxh.json
+│   │       ├── GHSA-whr6-fgpq-fpv9.json
+│   │       ├── GHSA-xcf7-88g6-7xr8.json
 │   │       ├── HSEC-2023-0001.json
 │   │       ├── OESA-2023-1092.json
 │   │       ├── PYSEC-2022-190.json
 │   │       ├── PYSEC-2022-304.json
+│   │       ├── RUSTSEC-2019-0039.json
+│   │       ├── RUSTSEC-2020-0071.json
+│   │       ├── RUSTSEC-2021-0139.json
 │   │       ├── UBUNTU-CVE-2022-1271.json
 │   │       ├── UBUNTU-CVE-2024-3094.json
 │   │       ├── UBUNTU-CVE-2025-31115.json
@@ -210,6 +235,7 @@ osv-advisory-mcp-server/
 │   ├── services/
 │   │   ├── affected-match.test.ts
 │   │   ├── identifier-timing.test.ts
+│   │   ├── local-version-match.test.ts
 │   │   ├── osv-api-service.test.ts
 │   │   ├── osv-native-batch.test.ts
 │   │   ├── osv-query-deadline.test.ts
@@ -219,6 +245,8 @@ osv-advisory-mcp-server/
 │       │   ├── osv-get-vulnerability.tool.test.ts.snap
 │       │   ├── osv-query-batch.tool.test.ts.snap
 │       │   └── osv-query-package.tool.test.ts.snap
+│       ├── alias-groups.test.ts
+│       ├── inconclusive-result.test.ts
 │       ├── osv-advisory-metadata.test.ts
 │       ├── osv-continuation.test.ts
 │       ├── osv-get-vulnerability.tool.test.ts
