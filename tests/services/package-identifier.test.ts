@@ -4,7 +4,12 @@
  */
 import { describe, expect, it } from 'vitest';
 import { matchesQueriedPackage } from '@/services/osv-api/affected-match.js';
-import { packageBody, resolvePackage } from '@/services/osv-api/package-identifier.js';
+import {
+  type PackageIdentifier,
+  packageBody,
+  type ResolvedPackage,
+  resolvePackage,
+} from '@/services/osv-api/package-identifier.js';
 
 describe('OSV wire package coordinates', () => {
   it.each([
@@ -233,6 +238,376 @@ describe('OSV wire package coordinates', () => {
   });
 });
 
+describe('tuple ecosystem suffixes', () => {
+  const tuple = (ecosystem: string) => ({ name: 'openssl', ecosystem, version: '1' });
+
+  // Every form here returns results from OSV.dev as sent, so its request never changes.
+  it.each([
+    'Debian',
+    'Debian:3.0',
+    'Debian:3.1',
+    'Debian:4.0',
+    'Debian:5.0',
+    'Debian:6.0',
+    'Debian:7',
+    'Debian:8',
+    'Debian:9',
+    'Debian:10',
+    'Debian:11',
+    'Debian:12',
+    'Debian:13',
+    'Debian:14',
+    'Ubuntu:22.04:LTS',
+    'Ubuntu:22.04',
+    'Ubuntu:Pro:22.04:LTS',
+    'Alpine:v3.17',
+    'AlmaLinux:9',
+    'Rocky Linux:9',
+    'Azure Linux:3',
+    'Mageia:9',
+    'Alpaquita:23',
+    'BellSoft Hardened Containers:23',
+    'openEuler:22.03-LTS-SP1',
+    'openSUSE:Leap 15.5',
+    'SUSE:Linux Enterprise Server 15 SP4-LTSS',
+    'Red Hat:enterprise_linux:9::baseos',
+    'Red Hat Lightwell:PyPI',
+    'Echo:PyPI',
+    'Echo:Go',
+    'Packagist:https://packages.drupal.org/8',
+    'VSCode:https://open-vsx.org',
+    'Root:PyPI',
+    'TuxCare:npm',
+    'Docker Hardened Images:Debian:13',
+    'Maven:https://maven.google.com',
+    'Foo:bar',
+    'cargo:foo',
+  ])('keeps the exact request for %s', (ecosystem) => {
+    const name = ecosystem.startsWith('Maven') ? 'g:a' : 'openssl';
+    expect(packageBody(resolvePackage({ name, ecosystem, version: '1' }))).toEqual({
+      package: { name, ecosystem },
+      version: '1',
+    });
+  });
+
+  // The 28 bases the OSV schema gives no suffix and OSV.dev stores under no suffixed key.
+  it.each([
+    'Android',
+    'Bioconductor',
+    'Bitnami',
+    'Chainguard',
+    'CleanStart',
+    'ConanCenter',
+    'CRAN',
+    'crates.io',
+    'GHC',
+    'GIT',
+    'GitHub Actions',
+    'Go',
+    'Hackage',
+    'Hex',
+    'Julia',
+    'Kubernetes',
+    'Linux',
+    'MinimOS',
+    'npm',
+    'NuGet',
+    'opam',
+    'OSS-Fuzz',
+    'Pub',
+    'PyPI',
+    'RubyGems',
+    'SwiftURL',
+    'vcpkg',
+    'Wolfi',
+  ])('rejects a suffix on %s, naming the bare base', (base) => {
+    for (const ecosystem of [`${base}:foo`, `${base}:`, `${base.toLowerCase()}:x`]) {
+      expect(() => resolvePackage(tuple(ecosystem))).toThrow(
+        expect.objectContaining({
+          message: `Ecosystem "${ecosystem}" is not valid: ${base} takes no suffix. Use "${base}".`,
+          data: expect.objectContaining({ reason: 'invalid_ecosystem' }),
+        }),
+      );
+    }
+    expect(resolvePackage({ ...tuple(base), version: '1.0.0' }).ecosystem).toBe(base);
+  });
+
+  it('rejects the suffix before validating the version', () => {
+    expect(() =>
+      resolvePackage({ name: 'lodash', ecosystem: 'npm:x', version: '^4.17.20' }),
+    ).toThrow(expect.objectContaining({ data: { reason: 'invalid_ecosystem' } }));
+  });
+
+  it.each([
+    ['Debian:bookworm', 'Debian:12'],
+    ['Debian:Bookworm', 'Debian:12'],
+    ['Debian:12.4', 'Debian:12'],
+    ['Debian:12.0', 'Debian:12'],
+    ['Debian:debian-12', 'Debian:12'],
+    ['Debian:DEBIAN-Bookworm', 'Debian:12'],
+    ['debian:12', 'Debian:12'],
+    ['debian:bookworm', 'Debian:12'],
+    ['Debian:4', 'Debian:4.0'],
+    ['Debian:etch', 'Debian:4.0'],
+    ['Debian:4.0.9', 'Debian:4.0'],
+    ['Debian:trixie', 'Debian:13'],
+    ['Debian:woody', 'Debian:3.0'],
+  ])('sends %s as %s', (ecosystem, resolved) => {
+    expect(packageBody(resolvePackage(tuple(ecosystem)))).toEqual({
+      package: { name: 'openssl', ecosystem: resolved },
+      version: '1',
+    });
+  });
+
+  it.each<[string, string]>([
+    [
+      'Debian:2',
+      'Debian 2 names several releases (2.0, 2.1, 2.2). Provide one of them, a point release of it, or its codename, such as Debian:2.0.',
+    ],
+    [
+      'Debian:3',
+      'Debian 3 names several releases (3.0, 3.1). Provide one of them, a point release of it, or its codename, such as Debian:3.0.',
+    ],
+    ...['Debian:sid', 'Debian:', 'Debian:unstable', 'Debian:12:foo', 'Debian:4.1'].map(
+      (ecosystem) =>
+        [
+          ecosystem,
+          'Provide a Debian release, point release, or codename as the suffix, such as Debian:12, Debian:12.4, or Debian:bookworm.',
+        ] as [string, string],
+    ),
+  ])('rejects %s before any request', (ecosystem, message) => {
+    expect(() => resolvePackage(tuple(ecosystem))).toThrow(
+      expect.objectContaining({ message, data: { reason: 'invalid_debian_distro' } }),
+    );
+  });
+
+  it.each([
+    'Alpine:3.17',
+    'Alpine:v3.17.3',
+    'Alpine:V3.17',
+    'Alpine:alpine-3.17',
+    'Alpine:ALPINE-3.17.0',
+    'alpine:3.17',
+  ])('sends %s as Alpine:v3.17', (ecosystem) => {
+    expect(packageBody(resolvePackage(tuple(ecosystem)))).toEqual({
+      package: { name: 'openssl', ecosystem: 'Alpine:v3.17' },
+      version: '1',
+    });
+  });
+
+  it.each(['Alpine', 'Alpine:', 'Alpine:edge', 'Alpine:3', 'Alpine:v3.17-r0'])(
+    'requires a release branch for %s',
+    (ecosystem) => {
+      expect(() => resolvePackage(tuple(ecosystem))).toThrow(
+        expect.objectContaining({
+          message: 'Provide the Alpine release branch as Alpine:v<major>.<minor>.',
+          data: { reason: 'alpine_release_required' },
+        }),
+      );
+    },
+  );
+
+  it('reads an uppercase Alpine PURL distro as its release branch', () => {
+    expect(
+      packageBody(resolvePackage({ purl: 'pkg:apk/alpine/openssl@3.0.8-r0?distro=V3.17' })),
+    ).toEqual({ package: { name: 'openssl', ecosystem: 'Alpine:v3.17' }, version: '3.0.8-r0' });
+  });
+});
+
+/** Every character `String.prototype.trim()` removes, from the engine itself. */
+const TRIM_SPACES = Array.from({ length: 0x10000 }, (_, code) => String.fromCharCode(code)).filter(
+  (char) => char.trim() === '' && !/[\ud800-\udfff]/.test(char),
+);
+/** Spaces written unencoded: ASCII space, no-break space, ideographic space. */
+const LITERAL_SPACES = [0x20, 0xa0, 0x3000].map((code) => String.fromCharCode(code));
+
+describe('padded PURL components', () => {
+  // The input schema trims the whole PURL, so every slot sits inside the string.
+  const clean = 'pkg:golang/github.com/owner/repo@v1.2.3?goos=linux#sub/dir/leaf';
+  const slots: [string, (pad: string, side: 'lead' | 'trail') => string][] = [
+    [
+      'namespace segment',
+      (pad, side) => clean.replace('owner', side === 'lead' ? `${pad}owner` : `owner${pad}`),
+    ],
+    ['name', (pad, side) => clean.replace('repo', side === 'lead' ? `${pad}repo` : `repo${pad}`)],
+    [
+      'version',
+      (pad, side) => clean.replace('v1.2.3', side === 'lead' ? `${pad}v1.2.3` : `v1.2.3${pad}`),
+    ],
+    [
+      'qualifier value',
+      (pad, side) => clean.replace('linux', side === 'lead' ? `${pad}linux` : `linux${pad}`),
+    ],
+    [
+      'subpath segment',
+      (pad, side) => clean.replace('dir', side === 'lead' ? `${pad}dir` : `dir${pad}`),
+    ],
+  ];
+  const escapes = TRIM_SPACES.flatMap((char) => {
+    const encoded = encodeURIComponent(char);
+    return encoded === encoded.toLowerCase() ? [encoded] : [encoded, encoded.toLowerCase()];
+  });
+
+  it('covers every trim() space, as the issue lists them', () => {
+    expect(TRIM_SPACES).toHaveLength(25);
+    expect(escapes).toEqual(
+      expect.arrayContaining([
+        '%20',
+        '%09',
+        '%0A',
+        '%0D',
+        '%0B',
+        '%0C',
+        '%C2%A0',
+        ...Array.from({ length: 11 }, (_, i) => `%E2%80%8${i.toString(16).toUpperCase()}`),
+        '%E3%80%80',
+        '%EF%BB%BF',
+      ]),
+    );
+  });
+
+  const resolvedClean = resolvePackage({ purl: clean });
+  it.each(
+    slots.flatMap(([slot, build]) =>
+      (['lead', 'trail'] as const).flatMap((side) =>
+        [...escapes, ...LITERAL_SPACES, ...(slot === 'qualifier value' ? ['+', '++'] : [])].map(
+          (pad) => [slot, side, pad, build(pad, side)] as const,
+        ),
+      ),
+    ),
+  )('sends a %s padded at the %s with %j as the unpadded PURL', (_slot, _side, _pad, purl) => {
+    const resolved = resolvePackage({ purl });
+    expect(resolved).toEqual({ ...resolvedClean, purl });
+    expect(packageBody(resolved)).toEqual({ package: { purl: clean } });
+  });
+
+  it.each(['\t', '\n', '\r'])('deletes a literal %j anywhere, as URL parsing does', (char) => {
+    for (const purl of [
+      `pkg:npm/${char}lodash@4.17.20`,
+      `pkg:npm/lo${char}dash@4.17.20`,
+      `pkg:npm/lodash@4.17${char}.20`,
+      `pkg:n${char}pm/lodash@4.17.20`,
+    ]) {
+      expect(packageBody(resolvePackage({ purl }))).toEqual({
+        package: { purl: 'pkg:npm/lodash@4.17.20' },
+      });
+    }
+  });
+
+  it.each([
+    ['pkg:npm/%20lodash@4.17.20', 'pkg:npm/lodash@4.17.20'],
+    ['pkg:npm/lodash@%204.17.20', 'pkg:npm/lodash@4.17.20'],
+    ['pkg:npm/ lodash@4.17.20', 'pkg:npm/lodash@4.17.20'],
+    ['pkg:npm/lodash%20@4.17.20', 'pkg:npm/lodash@4.17.20'],
+    ['pkg:npm/%C2%A0lodash@4.17.20', 'pkg:npm/lodash@4.17.20'],
+    ['pkg:npm/lodash@4.17.20%09', 'pkg:npm/lodash@4.17.20'],
+    ['pkg:npm/lodash@4.17.20?foo=%20bar', 'pkg:npm/lodash@4.17.20?foo=bar'],
+    ['pkg:npm/%20%40babel/traverse@7.23.1', 'pkg:npm/%40babel/traverse@7.23.1'],
+    ['pkg:npm/%20@babel/traverse@7.23.1', 'pkg:npm/@babel/traverse@7.23.1'],
+    ['pkg:npm/%20Lodash@4.17.20', 'pkg:npm/Lodash@4.17.20'],
+    ['pkg:pypi/%20Jinja2@2.4.1', 'pkg:pypi/Jinja2@2.4.1'],
+    [
+      'pkg:deb/debian/openssl@3.0.8-1?arch=amd64&distro=%2012',
+      'pkg:deb/debian/openssl@3.0.8-1?arch=amd64&distro=12',
+    ],
+    [
+      'pkg:deb/debian/openssl@3.0.8-1?arch=amd64&distro=+12',
+      'pkg:deb/debian/openssl@3.0.8-1?arch=amd64&distro=12',
+    ],
+    [
+      'pkg:deb/debian/openssl@3.0.8-1?distro=%2012&arch=amd64',
+      'pkg:deb/debian/openssl@3.0.8-1?distro=12&arch=amd64',
+    ],
+    [
+      'pkg:deb/debian/openssl@3.0.8-1?arch=%20amd64&distro=12',
+      'pkg:deb/debian/openssl@3.0.8-1?arch=amd64&distro=12',
+    ],
+    ['pkg:deb/%20debian/openssl@3.0.8-1?distro=12', 'pkg:deb/debian/openssl@3.0.8-1?distro=12'],
+    [
+      'pkg:composer/drupal/permissions_by_term@1.34.0?repository_url=%20https://packages.drupal.org/8',
+      'pkg:composer/drupal/permissions_by_term@1.34.0?repository_url=https://packages.drupal.org/8',
+    ],
+    [
+      'pkg:maven/%20org.apache.logging.log4j/log4j-core@2.14.1',
+      'pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1',
+    ],
+    ['pkg:npm//%20lodash@4.17.20', 'pkg:npm//lodash@4.17.20'],
+  ])('resolves %s exactly as %s, echoing the original', (purl, trimmed) => {
+    const resolved = resolvePackage({ purl });
+    expect(resolved).toEqual({ ...resolvePackage({ purl: trimmed }), purl });
+    expect(packageBody(resolved)).toEqual({ package: { purl: trimmed } });
+  });
+
+  it('keeps every other byte of a padded mixed-case npm name, which toString() would lowercase', () => {
+    const resolved = resolvePackage({ purl: 'pkg:npm/%20Lodash@4.17.20' });
+    expect(packageBody(resolved)).toEqual({ package: { purl: 'pkg:npm/Lodash@4.17.20' } });
+  });
+
+  it('resolves a padded Debian distro through the trimmed release', () => {
+    const purl = 'pkg:deb/debian/openssl@3.0.8-1?arch=amd64&distro=%20debian-12';
+    const resolved = resolvePackage({ purl });
+    expect(resolved).toMatchObject({ purl, ecosystem: 'Debian:12' });
+    expect(packageBody(resolved)).toEqual({
+      package: { purl: 'pkg:deb/debian/openssl@3.0.8-1?arch=amd64&distro=12' },
+    });
+  });
+
+  it('sends a padded versionless PURL with its separate version', () => {
+    const resolved = resolvePackage({ purl: 'pkg:npm/%20lodash%09', version: '4.17.20' });
+    expect(resolved).toMatchObject({ purl: 'pkg:npm/%20lodash%09', version: '4.17.20' });
+    expect(packageBody(resolved)).toEqual({
+      package: { purl: 'pkg:npm/lodash' },
+      version: '4.17.20',
+    });
+  });
+
+  it.each([
+    [
+      'pkg:apk/alpine/%20openssl@%203.0.8-r0?arch=x86_64&distro=%203.17.3',
+      'openssl',
+      'Alpine:v3.17',
+      '3.0.8-r0',
+    ],
+    [
+      'pkg:deb/ubuntu/openssl@3.0.2-0ubuntu1?distro=%2022.04',
+      'openssl',
+      'Ubuntu:22.04',
+      '3.0.2-0ubuntu1',
+    ],
+  ])('keeps sending padded %s as its release tuple', (purl, name, ecosystem, version) => {
+    const resolved = resolvePackage({ purl });
+    expect(resolved.purl).toBe(purl);
+    expect(packageBody(resolved)).toEqual({ package: { name, ecosystem }, version });
+  });
+
+  // Unpadded PURLs keep their exact bytes, so their cursors stay valid.
+  it.each([
+    'pkg:npm/@babel/traverse@7.23.1',
+    'pkg:npm/%40babel/traverse@7.23.1',
+    'pkg:npm/Lodash@4.17.20',
+    'pkg:pypi/Jinja2@2.4.1',
+    'pkg:pypi/jinja2@2.4.1?foo=bar',
+    'pkg:deb/debian/openssl@3.0.8-1?distro=12&arch=amd64',
+    'pkg:deb/debian/openssl@3.0.8-1?distro=bookworm',
+    'pkg:composer/drupal/permissions_by_term@1.34.0?repository_url=https://packages.drupal.org/8',
+    'pkg:npm/lo%20dash@4.17.20',
+    'pkg:npm/a+b@1.0.0',
+    'pkg:npm/+lodash+@4.17.20',
+    'pkg:npm/lodash%C2%85@4.17.20',
+    'pkg:npm/lodash%E2%80%8B@4.17.20',
+    'pkg:%20npm/lodash@4.17.20',
+    'pkg: npm/lodash@4.17.20',
+  ])('sends %s unchanged', (purl) => {
+    expect(packageBody(resolvePackage({ purl }))).toEqual({ package: { purl } });
+  });
+
+  it('keeps rejecting a padded qualifier key as malformed', () => {
+    expect(() => resolvePackage({ purl: 'pkg:npm/lodash@4.17.20?%20foo=bar' })).toThrow(
+      expect.objectContaining({ data: { reason: 'invalid_purl' } }),
+    );
+  });
+});
+
 describe('exact installed versions', () => {
   it.each([
     ['npm', '04.17.20'],
@@ -311,25 +686,71 @@ describe('exact installed versions', () => {
 });
 
 describe('linear version and name scans', () => {
+  /** Least per-call CPU of three trials, each repeating the call for at least 5 ms. */
+  const measure = (run: () => void) => {
+    let best = Number.POSITIVE_INFINITY;
+    for (let trial = 0; trial < 3; trial++) {
+      const start = process.threadCpuUsage();
+      let runs = 0;
+      let elapsed = 0;
+      do {
+        run();
+        runs++;
+        const cpu = process.threadCpuUsage(start);
+        elapsed = cpu.user + cpu.system;
+      } while (elapsed < 5_000);
+      best = Math.min(best, elapsed / runs);
+    }
+    return best;
+  };
+
+  /**
+   * Double the input from 5k to 320k characters, timing the 5k call again beside each size and
+   * keeping the least growth of three pairs, and fail at the first size past linear growth with
+   * fourfold slack (below 256 across the full span).
+   */
+  const expectLinear = (runFor: (size: number) => () => void) => {
+    const base = runFor(5_000);
+    for (const size of [10_000, 20_000, 40_000, 80_000, 160_000, 320_000]) {
+      const sample = runFor(size);
+      let leastGrowth = Number.POSITIVE_INFINITY;
+      let leastCpu = Number.POSITIVE_INFINITY;
+      for (let trial = 0; trial < 3; trial++) {
+        const baseline = measure(base);
+        const cpu = measure(sample);
+        leastGrowth = Math.min(leastGrowth, cpu / baseline);
+        leastCpu = Math.min(leastCpu, cpu);
+      }
+      expect(leastCpu).toBeLessThan(50_000);
+      expect(leastGrowth).toBeLessThan(4 * (size / 5_000));
+    }
+  };
+
+  /**
+   * Assert one input's outcome, a rejection reason or a check on its resolution, and return a
+   * call that repeats it.
+   */
+  const callFor = (
+    input: PackageIdentifier,
+    expected: string | ((resolved: ResolvedPackage) => void),
+  ) => {
+    if (typeof expected === 'string')
+      expect(() => resolvePackage(input)).toThrow(
+        expect.objectContaining({ data: expect.objectContaining({ reason: expected }) }),
+      );
+    else expected(resolvePackage(input));
+    return () => {
+      try {
+        resolvePackage(input);
+      } catch (error) {
+        if (typeof expected !== 'string') throw error;
+      }
+    };
+  };
+
   it.each(['plain', 'newline-ended', 'interspersed-newlines'])(
     'bounds %s caller text across a 64-fold span',
     (shape) => {
-      const measure = (run: () => void) => {
-        let best = Number.POSITIVE_INFINITY;
-        for (let trial = 0; trial < 3; trial++) {
-          const start = process.threadCpuUsage();
-          let runs = 0;
-          let elapsed = 0;
-          do {
-            run();
-            runs++;
-            const cpu = process.threadCpuUsage(start);
-            elapsed = cpu.user + cpu.system;
-          } while (elapsed < 5_000);
-          best = Math.min(best, elapsed / runs);
-        }
-        return best;
-      };
       let baseline = 0;
       for (const size of [5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 320_000]) {
         const text =
@@ -383,7 +804,7 @@ describe('linear version and name scans', () => {
     0,
   );
 
-  it.each([
+  const debianShapes = [
     ['a point component digit run', (size: number) => `12.${'1'.repeat(size)}`, null],
     ['a digit run without a point', (size: number) => '1'.repeat(size), 'invalid_debian_distro'],
     ['repeated point components', (size: number) => '1.'.repeat(size / 2), 'invalid_debian_distro'],
@@ -398,56 +819,96 @@ describe('linear version and name scans', () => {
       (size: number) => `${'1 \r\n'.repeat(size / 4)}1`,
       'invalid_debian_distro',
     ],
+  ] as const;
+  const debianRoutes = {
+    'distro qualifier': (release: string): PackageIdentifier => ({
+      purl: `pkg:deb/debian/a@1?distro=${encodeURIComponent(release)}`,
+    }),
+    'tuple suffix': (release: string): PackageIdentifier => ({
+      name: 'a',
+      ecosystem: `Debian:${release}`,
+      version: '1',
+    }),
+  };
+
+  it.each(
+    Object.entries(debianRoutes).flatMap(([route, input]) =>
+      debianShapes.map(([shape, build, reason]) => [route, shape, input, build, reason] as const),
+    ),
+  )(
+    'bounds the Debian %s scan over %s across a 64-fold span',
+    (_route, _shape, input, build, reason) => {
+      expectLinear((size) =>
+        callFor(
+          input(build(size)),
+          reason ?? ((resolved) => expect(resolved.ecosystem).toBe('Debian:12')),
+        ),
+      );
+    },
+    0,
+  );
+
+  it.each([
+    ['a digit run without a point', (size: number) => '1'.repeat(size), false],
+    ['a minor digit run before a letter', (size: number) => `3.${'1'.repeat(size)}x`, false],
+    ['a patch digit run', (size: number) => `3.17.${'1'.repeat(size)}`, true],
+    ['repeated prefixes', (size: number) => 'alpine-'.repeat(size / 7), false],
+    ['one long line ending in a break', (size: number) => `3.${'1'.repeat(size)}\ny`, false],
+    ['breaks throughout', (size: number) => `${'1 \r\n'.repeat(size / 4)}1`, false],
   ] as const)(
-    'bounds the Debian distro scan over %s across a 64-fold span',
-    (_shape, build, reason) => {
-      const runFor = (size: number) => {
-        const purl = `pkg:deb/debian/a@1?distro=${encodeURIComponent(build(size))}`;
-        if (reason === null) expect(resolvePackage({ purl }).ecosystem).toBe('Debian:12');
-        else
-          expect(() => resolvePackage({ purl })).toThrow(
-            expect.objectContaining({ data: expect.objectContaining({ reason }) }),
-          );
-        return () => {
-          try {
-            resolvePackage({ purl });
-          } catch (error) {
-            if (reason === null) throw error;
-          }
-        };
-      };
-      // Least per-call CPU of three trials, each repeating the call for at least 5 ms.
-      const measure = (run: () => void) => {
-        let best = Number.POSITIVE_INFINITY;
-        for (let trial = 0; trial < 3; trial++) {
-          const start = process.threadCpuUsage();
-          let runs = 0;
-          let elapsed = 0;
-          do {
-            run();
-            runs++;
-            const cpu = process.threadCpuUsage(start);
-            elapsed = cpu.user + cpu.system;
-          } while (elapsed < 5_000);
-          best = Math.min(best, elapsed / runs);
-        }
-        return best;
-      };
-      const base = runFor(5_000);
-      for (const size of [10_000, 20_000, 40_000, 80_000, 160_000, 320_000]) {
-        const sample = runFor(size);
-        let leastGrowth = Number.POSITIVE_INFINITY;
-        let leastCpu = Number.POSITIVE_INFINITY;
-        for (let trial = 0; trial < 3; trial++) {
-          const baseline = measure(base);
-          const cpu = measure(sample);
-          leastGrowth = Math.min(leastGrowth, cpu / baseline);
-          leastCpu = Math.min(leastCpu, cpu);
-        }
-        expect(leastCpu).toBeLessThan(50_000);
-        // Linear growth with fourfold slack: below 256 across the full 5k → 320k span.
-        expect(leastGrowth).toBeLessThan(4 * (size / 5_000));
-      }
+    'bounds the Alpine tuple suffix scan over %s across a 64-fold span',
+    (_shape, build, resolves) => {
+      expectLinear((size) =>
+        callFor(
+          { name: 'a', ecosystem: `Alpine:${build(size)}`, version: '1' },
+          resolves
+            ? (resolved) => expect(resolved.ecosystem).toBe('Alpine:v3.17')
+            : 'alpine_release_required',
+        ),
+      );
+    },
+    0,
+  );
+
+  it.each([
+    [
+      'a leading %20 run in the name',
+      (size: number) => `pkg:npm/${'%20'.repeat(size / 3)}lodash@4.17.20`,
+      () => 'pkg:npm/lodash@4.17.20',
+    ],
+    [
+      'a trailing %20 run in the name',
+      (size: number) => `pkg:npm/lodash${'%20'.repeat(size / 3)}@4.17.20`,
+      () => 'pkg:npm/lodash@4.17.20',
+    ],
+    [
+      'a + run in distro',
+      (size: number) => `pkg:deb/debian/openssl@3.0.8-1?distro=${'+'.repeat(size)}12`,
+      () => 'pkg:deb/debian/openssl@3.0.8-1?distro=12',
+    ],
+    [
+      'repeated %E2%80 in a qualifier',
+      (size: number) => `pkg:npm/lodash@4.17.20?foo=%20${'%E2%80'.repeat(size / 6)}`,
+      (size: number) => `pkg:npm/lodash@4.17.20?foo=${'%E2%80'.repeat(size / 6)}`,
+    ],
+    [
+      'one long line ending in a break',
+      (size: number) => `pkg:npm/lodash@4.17.20?foo=${'§1 x'.repeat(size / 4)}\ny`,
+      (size: number) => `pkg:npm/lodash@4.17.20?foo=${'§1 x'.repeat(size / 4)}y`,
+    ],
+    [
+      'breaks throughout',
+      (size: number) => `pkg:npm/lodash@4.17.20?foo=${'  \r\n'.repeat(size / 4)}x`,
+      () => 'pkg:npm/lodash@4.17.20?foo=x',
+    ],
+  ] as const)(
+    'bounds the PURL padding scan over %s across a 64-fold span',
+    (_shape, build, trimmed) => {
+      expectLinear((size) =>
+        callFor({ purl: build(size) }, (resolved) =>
+          expect(packageBody(resolved)).toEqual({ package: { purl: trimmed(size) } }),
+        ),
+      );
     },
     0,
   );

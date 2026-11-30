@@ -69,6 +69,47 @@ export const SUPPORTED_ECOSYSTEMS: readonly string[] = [
   'GIT',
 ] as const;
 
+/**
+ * Bases that take no suffix, last verified 2026-11-30. The rule: the OSV schema's
+ * `ecosystems.json` defines no suffix for the base, and no `affected[].package.ecosystem` in
+ * OSV.dev's per-ecosystem exports (`gs://osv-vulnerabilities/<ecosystem>/all.zip`, withdrawn
+ * records included) writes the base with one. OSV.dev validates only the base before the
+ * first colon and matches the whole string exactly, so a suffix on one of these bases matches
+ * nothing and reads as a clean result. `GIT` belongs here because OSV.dev accepts only the
+ * exact `GIT`. Docker Hardened Images does not: its schema entry names no suffix, yet OSV.dev
+ * stores keys such as `Docker Hardened Images:Debian:13`.
+ */
+export const NO_SUFFIX_ECOSYSTEMS: ReadonlySet<string> = new Set([
+  'Android',
+  'Bioconductor',
+  'Bitnami',
+  'Chainguard',
+  'CleanStart',
+  'ConanCenter',
+  'CRAN',
+  'crates.io',
+  'GHC',
+  'GIT',
+  'GitHub Actions',
+  'Go',
+  'Hackage',
+  'Hex',
+  'Julia',
+  'Kubernetes',
+  'Linux',
+  'MinimOS',
+  'npm',
+  'NuGet',
+  'opam',
+  'OSS-Fuzz',
+  'Pub',
+  'PyPI',
+  'RubyGems',
+  'SwiftURL',
+  'vcpkg',
+  'Wolfi',
+]);
+
 const byFoldedName = new Map<string, string | undefined>();
 for (const ecosystem of SUPPORTED_ECOSYSTEMS) {
   const folded = ecosystem.toLowerCase();

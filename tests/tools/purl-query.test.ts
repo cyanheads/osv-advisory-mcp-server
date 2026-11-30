@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { osvQueryBatch, osvQueryPackage } from '@/mcp-server/tools/definitions/index.js';
 import { initOsvApiService } from '@/services/osv-api/osv-api-service.js';
 import { resolvePackage } from '@/services/osv-api/package-identifier.js';
+import { contentText } from '../helpers/markdown.js';
 import { captureOsvQueries, loadOsvRecord } from '../helpers/osv-fixtures.js';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -773,5 +774,79 @@ describe('PURL package queries', () => {
     expect(
       osvQueryBatch.output.parse(page.structuredContent).page!.entries!.map((entry) => entry.value),
     ).toEqual(output.results![2]!.vulns[0]!.fixedVersions);
+  });
+});
+
+describe('padded PURL components (#67)', () => {
+  const padded = 'pkg:npm/%20lodash@4.17.20';
+  const trimmed = 'pkg:npm/lodash@4.17.20';
+
+  it('sends the trimmed PURL and echoes the original in single results, batch rows and field pages', async () => {
+    const raw = loadOsvRecord('GHSA-29mw-wpgm-hmr9');
+    const bodies = captureOsvQueries([raw]);
+    initOsvApiService();
+    const single = await runToolContract(osvQueryPackage, { purl: padded });
+    expect(single.structuredContent).toMatchObject({
+      vulns: [{ id: raw.id, fixedVersions: ['4.17.21'] }],
+      queryMeta: { purl: padded, package: 'lodash', ecosystem: 'npm', vulnCount: 1 },
+    });
+    expect(contentText(single)).toContain('%20lodash');
+
+    const packages = [{ purl: padded }, { purl: trimmed }];
+    const batch = osvQueryBatch.output.parse(
+      (await runToolContract(osvQueryBatch, { packages })).structuredContent,
+    );
+    expect(batch.results![0]).toMatchObject({ purl: padded, name: 'lodash', error: null });
+    expect(batch.results![0]!.vulns).toEqual(batch.results![1]!.vulns);
+
+    const advisoryPage = await runToolContract(osvQueryPackage, {
+      purl: padded,
+      page: { advisoryId: raw.id, path: '/fixedVersions' },
+    });
+    const rowPage = await runToolContract(osvQueryBatch, {
+      packages,
+      page: { path: '/results/0/vulns/0/fixedVersions' },
+    });
+    for (const page of [
+      osvQueryPackage.output.parse(advisoryPage.structuredContent).page,
+      osvQueryBatch.output.parse(rowPage.structuredContent).page,
+    ])
+      expect(page!.entries!.map((entry) => entry.value)).toEqual(['4.17.21']);
+
+    expect(bodies.length).toBeGreaterThanOrEqual(3);
+    expect(bodies).toEqual(bodies.map(() => ({ package: { purl: trimmed } })));
+  });
+
+  it('resumes a padded PURL through the cursor of its trimmed request', async () => {
+    initOsvApiService({ maxQueryPages: 1 });
+    const raw = loadOsvRecord('GHSA-29mw-wpgm-hmr9');
+    const requests: unknown[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((_url: unknown, init: RequestInit) => {
+        const body = JSON.parse(String(init.body)) as { page_token?: string };
+        requests.push(body);
+        return Promise.resolve(
+          Response.json(body.page_token ? { vulns: [raw] } : { next_page_token: 'next' }),
+        );
+      }),
+    );
+    const cursorOf = async (purl: string) =>
+      osvQueryPackage.output.parse(
+        (await runToolContract(osvQueryPackage, { purl })).structuredContent,
+      ).nextCursor;
+    const cursor = await cursorOf(padded);
+    expect(cursor).toEqual(expect.any(String));
+    expect(await cursorOf(trimmed)).toBe(cursor);
+    const resumed = await runToolContract(osvQueryPackage, { purl: padded, cursor });
+    expect(resumed.structuredContent).toMatchObject({
+      vulns: [{ id: raw.id }],
+      queryMeta: { purl: padded },
+    });
+    expect(requests).toEqual([
+      { package: { purl: trimmed } },
+      { package: { purl: trimmed } },
+      { package: { purl: trimmed }, page_token: 'next' },
+    ]);
   });
 });

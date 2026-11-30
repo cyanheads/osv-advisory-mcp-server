@@ -4,12 +4,19 @@
  */
 import { validationError } from '@cyanheads/mcp-ts-core/errors';
 import { PackageURL } from 'packageurl-js';
-import { canonicalEcosystem } from './ecosystem-catalog.js';
+import { canonicalEcosystem, NO_SUFFIX_ECOSYSTEMS } from './ecosystem-catalog.js';
+import { isSemver } from './local-version-match.js';
+
+type TupleIdentifier = { name: string; ecosystem: string; version: string; purl?: never };
+type PurlIdentifier = {
+  purl: string;
+  version?: string | undefined;
+  name?: never;
+  ecosystem?: never;
+};
 
 /** The two accepted package-version identifiers. */
-export type PackageIdentifier =
-  | { name: string; ecosystem: string; version: string; purl?: never }
-  | { purl: string; version?: string | undefined; name?: never; ecosystem?: never };
+export type PackageIdentifier = TupleIdentifier | PurlIdentifier;
 
 /** Matcher coordinate plus original PURL and optional native PURL wire identity. */
 export interface ResolvedPackage {
@@ -117,6 +124,35 @@ function debianRelease(value: string): string | undefined {
 }
 
 /**
+ * The release a Debian PURL distro qualifier or tuple suffix selects, in any case and with an
+ * optional `debian-` prefix. A value naming no single release fails before any request, with
+ * guidance worded for where the caller wrote it.
+ */
+function resolveDebianRelease(distro: string, form: 'qualifier' | 'suffix'): string {
+  const folded = distro.toLowerCase();
+  const value = folded.startsWith('debian-') ? folded.slice('debian-'.length) : folded;
+  const release = debianRelease(value);
+  if (release !== undefined) return release;
+  // A bare major several releases carry (`2`) names them, so the hint never points elsewhere.
+  const candidates = DEBIAN_MAJORS.get(value);
+  if (candidates !== undefined && candidates.length > 1) {
+    const names = `Debian ${value} names several releases (${candidates.join(', ')}). Provide one of them, a point release of it, or its codename`;
+    throw validationError(
+      form === 'qualifier'
+        ? `${names}, or use a release-qualified tuple such as Debian:${candidates[0]}.`
+        : `${names}, such as Debian:${candidates[0]}.`,
+      { reason: 'invalid_debian_distro' },
+    );
+  }
+  throw validationError(
+    form === 'qualifier'
+      ? 'Provide a Debian release, point release, or codename, such as debian-12, debian-12.4, or bookworm, or use a release-qualified tuple such as Debian:12.'
+      : 'Provide a Debian release, point release, or codename as the suffix, such as Debian:12, Debian:12.4, or Debian:bookworm.',
+    { reason: 'invalid_debian_distro' },
+  );
+}
+
+/**
  * The release OSV's own PURL parser reads from a lowercased distro qualifier
  * (google/osv.dev go/purl/ecosystem_debian.go): a codename becomes its release without a
  * `.0` minor, so `etch` reads as `4`, and any other value is read as written.
@@ -127,31 +163,8 @@ function osvDebianRelease(folded: string): string {
   return release.endsWith('.0') ? release.slice(0, -'.0'.length) : release;
 }
 
-/** OSV accepts leading zeros in exact numeric components for npm and crates.io. */
 function numericIdentifier(value: string): boolean {
   return value.length > 0 && !/[^0-9]/.test(value);
-}
-
-/** Validate exact SemVer-shaped versions with linear scans, retaining OSV's leading-zero compatibility. */
-function isSemver(version: string): boolean {
-  const value = version.startsWith('v') ? version.slice(1) : version;
-  const plus = value.indexOf('+');
-  const build = plus < 0 ? undefined : value.slice(plus + 1);
-  if (
-    build !== undefined &&
-    !build.split('.').every((part) => part.length > 0 && !/[^0-9A-Za-z-]/.test(part))
-  )
-    return false;
-  const release = plus < 0 ? value : value.slice(0, plus);
-  const dash = release.indexOf('-');
-  const core = dash < 0 ? release : release.slice(0, dash);
-  const numbers = core.split('.');
-  if (numbers.length !== 3 || !numbers.every(numericIdentifier)) return false;
-  if (dash < 0) return true;
-  return release
-    .slice(dash + 1)
-    .split('.')
-    .every((part) => part.length > 0 && !/[^0-9A-Za-z-]/.test(part));
 }
 
 /** Reject only constraints whose meaning is established for this ecosystem. */
@@ -188,6 +201,156 @@ function alpineReleaseRequired(): never {
   });
 }
 
+/**
+ * The `v<major>.<minor>` branch an Alpine release names in any case, such as `3.17`, `v3.17.3`,
+ * or `alpine-3.17`: the only suffix form OSV.dev's Alpine records write.
+ */
+function alpineBranch(release: string): string {
+  const branch = /^(?:alpine-)?v?([0-9]+\.[0-9]+)(?:\.[0-9]+)?$/.exec(release.toLowerCase());
+  if (!branch) alpineReleaseRequired();
+  return `v${branch[1]}`;
+}
+
+/**
+ * The ecosystem a tuple names: its base folded to canonical case, a Debian or Alpine suffix
+ * resolved to the release key OSV.dev stores, and any other suffix kept verbatim. A suffix on
+ * a base that takes none fails before any request, since OSV.dev answers it with no results.
+ */
+function tupleEcosystem(value: string): string {
+  const ecosystem = canonicalEcosystem(value);
+  const separator = ecosystem.indexOf(':');
+  const base = separator < 0 ? ecosystem : ecosystem.slice(0, separator);
+  const suffix = separator < 0 ? undefined : ecosystem.slice(separator + 1);
+  if (base === 'Alpine') return `Alpine:${alpineBranch(suffix ?? '')}`;
+  if (suffix === undefined) return ecosystem;
+  if (NO_SUFFIX_ECOSYSTEMS.has(base))
+    throw validationError(
+      `Ecosystem "${value}" is not valid: ${base} takes no suffix. Use "${base}".`,
+      { reason: 'invalid_ecosystem' },
+    );
+  return base === 'Debian' ? `Debian:${resolveDebianRelease(suffix, 'suffix')}` : ecosystem;
+}
+
+type PurlParts = ReturnType<typeof PackageURL.parseString>;
+
+/** Parse a PURL as packageurl-js reads it: the decoded, untrimmed parts and the normalized PURL. */
+function parsePurl(purl: string): { parts: PurlParts; parsed: PackageURL } {
+  try {
+    const parts = PackageURL.parseString(purl);
+    // A missing type or name fails the constructor's own required-component check.
+    const [type = '', namespace, name = '', version, qualifiers, subpath] = parts;
+    return { parts, parsed: new PackageURL(type, namespace, name, version, qualifiers, subpath) };
+  } catch (cause) {
+    throw validationError(
+      'Malformed PURL. Provide a complete pkg:type/name@version URL, or a versionless PURL with a separate version.',
+      { reason: 'invalid_purl' },
+      { cause },
+    );
+  }
+}
+
+/**
+ * Whether packageurl-js read whitespace that OSV.dev's parser keeps: a namespace or subpath
+ * segment, name, version, or qualifier value with surrounding `trim()` space, or a literal tab,
+ * LF, or CR anywhere, which URL parsing deletes before packageurl-js reads the string. A padded
+ * type never counts: packageurl-js mis-splits the rest of the PURL around it, and OSV.dev
+ * rejects it as sent.
+ */
+function isPadded(purl: string, [type, namespace, name, version, qualifiers, subpath]: PurlParts) {
+  if (type?.trim() !== type) return false;
+  const values = [
+    ...(namespace?.split('/') ?? []),
+    name,
+    version,
+    ...new URLSearchParams(qualifiers).values(),
+    ...(subpath?.split('/') ?? []),
+  ];
+  return /[\t\n\r]/.test(purl) || values.some((value) => value?.trim() !== value);
+}
+
+/**
+ * Every character `String.prototype.trim()` removes (ECMAScript WhiteSpace and LineTerminator),
+ * as the uppercase UTF-8 percent escapes a PURL can carry it in.
+ */
+const SPACE_ESCAPES: ReadonlySet<string> = new Set(
+  [
+    0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x20, 0xa0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004,
+    0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff,
+  ].map((code) => encodeURIComponent(String.fromCharCode(code))),
+);
+/** Escape lengths of one-, two-, and three-byte UTF-8 characters; every `trim()` space is one. */
+const ESCAPE_LENGTHS = [3, 6, 9] as const;
+
+/** Raw length of the space at `index`: a literal space, its escape in either hex case, or a `+` read as one. */
+function spaceLength(component: string, index: number, plusIsSpace: boolean): number {
+  const char = component.charAt(index);
+  if (char === '+') return plusIsSpace ? 1 : 0;
+  if (char !== '%') return char.trim() === '' ? 1 : 0;
+  for (const length of ESCAPE_LENGTHS) {
+    if (SPACE_ESCAPES.has(component.slice(index, index + length).toUpperCase())) return length;
+  }
+  return 0;
+}
+
+/** One raw component cut of the spaces packageurl-js trims from its decoded form, in one pass. */
+function trimEncoded(component: string, plusIsSpace: boolean): string {
+  let start = -1;
+  let end = 0;
+  for (let index = 0; index < component.length; ) {
+    const space = spaceLength(component, index, plusIsSpace);
+    if (space > 0) {
+      index += space;
+      continue;
+    }
+    if (start < 0) start = index;
+    index += 1;
+    end = index;
+  }
+  return start < 0 ? '' : component.slice(start, end);
+}
+
+/**
+ * The caller's PURL without the padding {@link isPadded} finds, split where packageurl-js splits
+ * it, with every other byte kept: `toString()` would also lowercase npm and PyPI names, encode
+ * an npm scope's `@`, sort qualifiers, and percent-encode a repository URL, so the request would
+ * differ from the unpadded PURL's.
+ */
+function trimPadding(purl: string): string {
+  const text = purl.replace(/[\t\n\r]/g, '');
+  const hash = text.indexOf('#');
+  const end = hash < 0 ? text.length : hash;
+  const question = text.indexOf('?');
+  const pathEnd = question >= 0 && question < end ? question : end;
+  let typeStart = text.indexOf(':') + 1;
+  while (text[typeStart] === '/') typeStart++;
+  const typeEnd = text.indexOf('/', typeStart);
+  let at = text.lastIndexOf('@', pathEnd - 1);
+  // packageurl-js reads an `@` right after a slash as part of the name, such as an npm scope.
+  if (at <= typeEnd || text[at - 1] === '/') at = -1;
+  const segments = (path: string) =>
+    path
+      .split('/')
+      .map((segment) => trimEncoded(segment, false))
+      .join('/');
+  const qualifiers = text
+    .slice(pathEnd + 1, end)
+    .split('&')
+    .map((pair) => {
+      const equals = pair.indexOf('=');
+      return equals < 0
+        ? pair
+        : pair.slice(0, equals + 1) + trimEncoded(pair.slice(equals + 1), true);
+    })
+    .join('&');
+  return (
+    text.slice(0, typeEnd + 1) +
+    segments(text.slice(typeEnd + 1, at < 0 ? pathEnd : at)) +
+    (at < 0 ? '' : `@${trimEncoded(text.slice(at + 1, pathEnd), false)}`) +
+    (pathEnd < end ? `?${qualifiers}` : '') +
+    (hash < 0 ? '' : `#${segments(text.slice(hash + 1))}`)
+  );
+}
+
 function mavenName(name: string): string {
   const parts = /^([^:/\s]+)[:/]([^:/\s]+)$/.exec(name);
   if (!parts || parts[0].length !== name.length)
@@ -199,24 +362,22 @@ function mavenName(name: string): string {
 
 /** Resolve the effective query coordinate and retain the caller's original PURL for echoes. */
 export function resolvePackage(input: PackageIdentifier): ResolvedPackage {
-  if (input.purl === undefined) {
-    const ecosystem = canonicalEcosystem(input.ecosystem);
-    const version = exactVersion(input.version, ecosystem);
-    if (ecosystem === 'Alpine' || ecosystem === 'Alpine:') alpineReleaseRequired();
-    const name =
-      ecosystem === 'Maven' || ecosystem.startsWith('Maven:') ? mavenName(input.name) : input.name;
-    return { name, ecosystem, version };
-  }
-  let parsed: PackageURL;
-  try {
-    parsed = PackageURL.fromString(input.purl);
-  } catch (cause) {
-    throw validationError(
-      'Malformed PURL. Provide a complete pkg:type/name@version URL, or a versionless PURL with a separate version.',
-      { reason: 'invalid_purl' },
-      { cause },
-    );
-  }
+  return input.purl === undefined ? resolveTuple(input) : resolvePurl(input);
+}
+
+function resolveTuple(input: TupleIdentifier): ResolvedPackage {
+  const ecosystem = tupleEcosystem(input.ecosystem);
+  const version = exactVersion(input.version, ecosystem);
+  const name =
+    ecosystem === 'Maven' || ecosystem.startsWith('Maven:') ? mavenName(input.name) : input.name;
+  return { name, ecosystem, version };
+}
+
+/** A padded PURL resolves exactly as its unpadded form, keeping the caller's PURL for echoes. */
+function resolvePurl(input: PurlIdentifier): ResolvedPackage {
+  const original = parsePurl(input.purl);
+  const wire = isPadded(input.purl, original.parts) ? trimPadding(input.purl) : input.purl;
+  const { parsed } = wire === input.purl ? original : parsePurl(wire);
   const namespacedType = `${parsed.type}/${parsed.namespace ?? ''}`;
   let ecosystem = Object.hasOwn(ECOSYSTEMS, namespacedType)
     ? ECOSYSTEMS[namespacedType]
@@ -245,14 +406,7 @@ export function resolvePackage(input: PackageIdentifier): ResolvedPackage {
   if (parsed.type === 'golang' && parsed.subpath) name += `/${parsed.subpath}`;
   const distro = parsed.qualifiers?.distro;
   if (ecosystem === 'Alpine') {
-    const branch = /^(?:alpine-)?v?([0-9]+\.[0-9]+)(?:\.[0-9]+)?$/.exec(distro ?? '');
-    if (!branch || branch[0] !== distro) alpineReleaseRequired();
-    return {
-      name,
-      ecosystem: `Alpine:v${branch[1]}`,
-      version,
-      purl: input.purl,
-    };
+    return { name, ecosystem: `Alpine:${alpineBranch(distro ?? '')}`, version, purl: input.purl };
   }
   if (ecosystem === 'Ubuntu' && distro) {
     const release = /^(?:ubuntu-)?([0-9]{2}\.[0-9]{2})(?:\.[0-9]+)?$/.exec(distro);
@@ -268,28 +422,12 @@ export function resolvePackage(input: PackageIdentifier): ResolvedPackage {
   }
   if (ecosystem === 'Packagist' && parsed.qualifiers?.repository_url)
     ecosystem += `:${parsed.qualifiers.repository_url}`;
-  let wirePurl = input.purl;
+  let wirePurl = wire;
   if (ecosystem === 'Debian' && distro) {
-    const folded = distro.toLowerCase();
-    const value = folded.startsWith('debian-') ? folded.slice('debian-'.length) : folded;
-    const release = debianRelease(value);
-    // A bare major several releases carry (`2`) names them, so the hint never points elsewhere.
-    const candidates = release === undefined ? DEBIAN_MAJORS.get(value) : undefined;
-    if (candidates !== undefined && candidates.length > 1) {
-      throw validationError(
-        `Debian ${value} names several releases (${candidates.join(', ')}). Provide one of them, a point release of it, or its codename, or use a release-qualified tuple such as Debian:${candidates[0]}.`,
-        { reason: 'invalid_debian_distro' },
-      );
-    }
-    if (release === undefined) {
-      throw validationError(
-        'Provide a Debian release, point release, or codename, such as debian-12, debian-12.4, or bookworm, or use a release-qualified tuple such as Debian:12.',
-        { reason: 'invalid_debian_distro' },
-      );
-    }
+    const release = resolveDebianRelease(distro, 'qualifier');
     ecosystem += `:${release}`;
     // Rewrite only qualifiers OSV would read as another release, keeping existing cursors valid.
-    if (osvDebianRelease(folded) !== release) {
+    if (osvDebianRelease(distro.toLowerCase()) !== release) {
       parsed.qualifiers = { ...parsed.qualifiers, distro: release };
       wirePurl = parsed.toString();
     }

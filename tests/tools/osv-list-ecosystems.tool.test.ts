@@ -6,7 +6,11 @@
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it } from 'vitest';
 import { osvListEcosystems } from '@/mcp-server/tools/definitions/osv-list-ecosystems.tool.js';
-import { canonicalEcosystem, SUPPORTED_ECOSYSTEMS } from '@/services/osv-api/ecosystem-catalog.js';
+import {
+  canonicalEcosystem,
+  NO_SUFFIX_ECOSYSTEMS,
+  SUPPORTED_ECOSYSTEMS,
+} from '@/services/osv-api/ecosystem-catalog.js';
 
 describe('osvListEcosystems', () => {
   it('returns all supported ecosystems', async () => {
@@ -85,8 +89,22 @@ describe('osvListEcosystems', () => {
       expect(text).toContain('GIT');
       expect(text).toMatch(/accept/i);
       expect(text).toContain('Alpine:v3.17');
-      expect(text).toContain('Preserve suffix spelling.');
+      expect(text).not.toContain('Preserve suffix spelling.');
+      expect(text).toContain(
+        'A Debian or Alpine suffix resolves to its release, such as Debian:bookworm to Debian:12; bases with no release form, such as npm, PyPI, and crates.io, take no suffix; other suffixes keep their spelling.',
+      );
     }
+  });
+
+  it('draws every no-suffix base from the catalog, keeping suffixed Docker Hardened Images out', () => {
+    // Docker Hardened Images names no schema suffix, yet OSV.dev keys forms such as `:Debian:13`.
+    expect(NO_SUFFIX_ECOSYSTEMS.size).toBe(28);
+    for (const base of NO_SUFFIX_ECOSYSTEMS) expect(SUPPORTED_ECOSYSTEMS).toContain(base);
+    expect(SUPPORTED_ECOSYSTEMS).toContain('Docker Hardened Images');
+    expect(NO_SUFFIX_ECOSYSTEMS.has('Docker Hardened Images')).toBe(false);
+    // Every base whose suffix the catalog resolves or keeps stays out of the set.
+    for (const base of ['Debian', 'Alpine', 'Ubuntu', 'Maven', 'Packagist', 'Echo', 'Red Hat'])
+      expect(NO_SUFFIX_ECOSYSTEMS.has(base)).toBe(false);
   });
 
   it('keeps bare package-manager names off the list and mapped to listed ecosystems', async () => {
