@@ -1,6 +1,6 @@
 # osv-advisory-mcp-server - Directory Structure
 
-Generated on: 2026-11-30 06:18:00
+Generated on: 2026-11-30 07:59:11
 
 ```text
 osv-advisory-mcp-server/
@@ -212,6 +212,7 @@ osv-advisory-mcp-server/
 │   │       ├── GHSA-vxmw-7h4f-hqxh.json
 │   │       ├── GHSA-whr6-fgpq-fpv9.json
 │   │       ├── GHSA-xcf7-88g6-7xr8.json
+│   │       ├── GO-2022-0969.json
 │   │       ├── HSEC-2023-0001.json
 │   │       ├── OESA-2023-1092.json
 │   │       ├── PYSEC-2022-190.json
@@ -237,6 +238,7 @@ osv-advisory-mcp-server/
 │   │   ├── identifier-timing.test.ts
 │   │   ├── local-version-match.test.ts
 │   │   ├── osv-api-service.test.ts
+│   │   ├── osv-gha-hydration.test.ts
 │   │   ├── osv-native-batch.test.ts
 │   │   ├── osv-query-deadline.test.ts
 │   │   └── package-identifier.test.ts

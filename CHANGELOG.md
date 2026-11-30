@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.6.2](changelog/0.6.x/0.6.2.md) — 2026-11-29
+
+GitHub Actions versions are matched against advisory ranges locally instead of reading clean, Debian and Alpine tuple suffixes resolve to their release, padded PURLs are trimmed, and advisories gain RustSec informational labels and sameAs grouping with distinct-vulnerability counts.
+
 ## [0.6.1](changelog/0.6.x/0.6.1.md) — 2026-11-27
 
 Debian point releases and pre-7 releases resolve to the right OSV ecosystem, field pages under a failed batch row return the row's failure instead of reading clean, and malformed OSV records fail loudly. Bare ecosystem names and key aliases are accepted.
