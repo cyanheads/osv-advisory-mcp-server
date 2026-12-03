@@ -154,12 +154,18 @@ it('keeps range events and page semantics when OSV omits range metadata', async 
     error: {
       data: {
         reason: 'invalid_page_path',
-        recovery: { hint: 'Use an announced pointer or an available parent field and retry.' },
+        available: ['rangeType', 'events', 'introduced'],
+        recovery: {
+          hint: 'Use an announced pointer or an available parent field and retry. Available: ["rangeType","events","introduced"]',
+        },
       },
     },
   });
   expect(contentText(missing)).toContain(
     'Use an announced pointer or an available parent field and retry.',
+  );
+  expect(scanMarkdown(contentText(missing)).literalText).toContain(
+    '["rangeType","events","introduced"]',
   );
 });
 

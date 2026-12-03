@@ -171,6 +171,11 @@ export function resolvePointer(root: unknown, path: string): unknown {
       throw validationError('Unknown page path. Select an available parent field.', {
         reason: 'invalid_page_path',
         available,
+        ...(available.length > 0 && {
+          recovery: {
+            hint: `Use an announced pointer or an available parent field and retry. Available: ${JSON.stringify(available)}`,
+          },
+        }),
       });
     }
     freeForm ||= FREE_FORM_FIELDS.has(key);
