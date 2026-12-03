@@ -136,6 +136,16 @@ interface QueryDeadline {
   stop: () => void;
 }
 
+type AdvisoryLookup =
+  | { record: RawOsvVulnerability }
+  | { error: McpError | string; absent: boolean };
+
+/** State shared by the sequential row reads within one batch results page. */
+export interface BatchPageOperation {
+  advisoryLookups: Map<string, AdvisoryLookup>;
+  deadline: QueryDeadline;
+}
+
 /** Start the total query budget separately from caller cancellation. The owner stops its timer. */
 export function startQueryDeadline(ctx: Context): QueryDeadline {
   const deadline = new AbortController();
@@ -870,7 +880,7 @@ export class OsvApiService {
   async queryBatch(
     packages: PackageIdentifier[],
     ctx: Context,
-    operationDeadline?: QueryDeadline,
+    operation?: BatchPageOperation,
   ): Promise<
     Array<
       {
@@ -885,7 +895,7 @@ export class OsvApiService {
         Partial<UbuntuSourceResolution>
     >
   > {
-    const deadline = operationDeadline ?? startQueryDeadline(ctx);
+    const deadline = operation?.deadline ?? startQueryDeadline(ctx);
     const batchCtx = deadline.ctx;
     const { signal } = batchCtx;
     const inputs = packages.map((input) => {
@@ -976,17 +986,29 @@ export class OsvApiService {
       await pool(
         [...new Set(ids)].filter((id) => !rawRecords.has(id) && !detailErrors.has(id)),
         async (id) => {
-          try {
-            const { status, data } = await getJson(
-              `/v1/vulns/${encodeURIComponent(id)}`,
-              this.timeoutMs,
-              batchCtx,
-            );
-            if (status === 404) absentRecords.add(id);
-            rawRecords.set(id, requestedAdvisory(id, status, data));
-          } catch (error) {
-            checkCancelled();
-            if (!deadline.expired()) detailErrors.set(id, lookupError(error));
+          let lookup = operation?.advisoryLookups.get(id);
+          if (lookup === undefined) {
+            let absent = false;
+            try {
+              const { status, data } = await getJson(
+                `/v1/vulns/${encodeURIComponent(id)}`,
+                this.timeoutMs,
+                batchCtx,
+              );
+              absent = status === 404;
+              lookup = { record: requestedAdvisory(id, status, data) };
+            } catch (error) {
+              checkCancelled();
+              if (deadline.expired()) return;
+              lookup = { error: lookupError(error), absent };
+            }
+            operation?.advisoryLookups.set(id, lookup);
+          }
+          if ('record' in lookup) {
+            rawRecords.set(id, lookup.record);
+          } else {
+            detailErrors.set(id, lookup.error);
+            if (lookup.absent) absentRecords.add(id);
           }
         },
       );
@@ -1152,7 +1174,7 @@ export class OsvApiService {
         };
       });
     } finally {
-      if (operationDeadline === undefined) deadline.stop();
+      if (operation === undefined) deadline.stop();
     }
   }
 }

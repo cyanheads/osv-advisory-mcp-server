@@ -964,6 +964,103 @@ describe('osvQueryBatch over a real service and stubbed OSV HTTP', () => {
     vi.unstubAllGlobals();
   });
 
+  describe('advisory hydration on /results pages', () => {
+    const name = 'fixture/action';
+    const ecosystem = 'GitHub Actions';
+    const packages = ['1.0.0', '3.0.0', '1.1.0'].map((version) => ({
+      name,
+      ecosystem,
+      version,
+    }));
+    const advisory = {
+      id: 'GHSA-fixture',
+      summary: 'Action advisory',
+      affected: [
+        {
+          package: { name, ecosystem },
+          ranges: [{ type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '2.0.0' }] }],
+        },
+      ],
+    };
+
+    function stubSharedAdvisory(status: number) {
+      const paths: string[] = [];
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string, init: RequestInit) => {
+          const path = new URL(url).pathname;
+          paths.push(path);
+          if (path === '/v1/querybatch') {
+            const { queries } = JSON.parse(String(init.body));
+            return Response.json({
+              results: queries.map(({ page_token }: { page_token?: string }) => ({
+                vulns: [{ id: advisory.id }],
+                ...(page_token === undefined ? { next_page_token: 'next' } : {}),
+              })),
+            });
+          }
+          if (path === '/v1/query') return Response.json({ vulns: [advisory] });
+          expect(path).toBe(`/v1/vulns/${advisory.id}`);
+          return Response.json(status === 200 ? advisory : {}, { status });
+        }),
+      );
+      return paths;
+    }
+
+    it('preserves each row’s local version matching after a missing detail falls back to inline records', async () => {
+      const paths = stubSharedAdvisory(404);
+      const reply = await runToolContract(osvQueryBatch, { packages, page: { path: '/results' } });
+      const { page } = osvQueryBatch.output.parse(reply.structuredContent);
+      expect(page).toMatchObject({
+        nextOffset: null,
+        entries: [
+          { key: '0', value: { vulnCount: 1, vulns: [{ id: advisory.id }], error: null } },
+          { key: '1', value: { vulnCount: 0, error: null } },
+          { key: '2', value: { vulnCount: 1, vulns: [{ id: advisory.id }], error: null } },
+        ],
+      });
+      expect(paths.filter((path) => path === '/v1/query')).toHaveLength(3);
+      const text = contentText(reply);
+      expect(text.match(/"vulnCount":1/g)).toHaveLength(2);
+      expect(text).toContain('"vulnCount":0');
+      expect(text).toContain('"nextOffset":null');
+    });
+
+    it.each([200, 404])(
+      'shares one detail lookup per page across rows and tokens (HTTP %i)',
+      async (status) => {
+        const paths = stubSharedAdvisory(status);
+        const reply = await runToolContract(osvQueryBatch, {
+          packages,
+          page: { path: '/results' },
+        });
+        const { page } = osvQueryBatch.output.parse(reply.structuredContent);
+        expect(page).toMatchObject({
+          nextOffset: null,
+          entries: [
+            { key: '0', value: { vulnCount: 1, vulns: [{ id: advisory.id }], error: null } },
+            { key: '1', value: { vulnCount: 0, error: null } },
+            { key: '2', value: { vulnCount: 1, vulns: [{ id: advisory.id }], error: null } },
+          ],
+        });
+        expect(paths.filter((path) => path === '/v1/querybatch')).toHaveLength(6);
+        expect(paths.filter((path) => path.startsWith('/v1/vulns/'))).toHaveLength(1);
+
+        paths.length = 0;
+        const continued = await runToolContract(osvQueryBatch, {
+          packages,
+          page: { path: '/results', offset: 1, revision: page?.revision },
+        });
+        expect(continued.structuredContent).toMatchObject({
+          page: { offset: 1, entries: page?.entries?.slice(1) },
+        });
+        expect(contentText(continued)).toContain('"offset":1');
+        expect(paths.filter((path) => path === '/v1/querybatch')).toHaveLength(4);
+        expect(paths.filter((path) => path.startsWith('/v1/vulns/'))).toHaveLength(1);
+      },
+    );
+  });
+
   describe('field retrieval operation deadline', () => {
     const packages = ['early', 'checkpoint', 'unread'].map((name) => ({
       name,
@@ -1612,7 +1709,7 @@ describe('osvQueryBatch over a real service and stubbed OSV HTTP', () => {
     expect(bodies.map((body) => body.package.name)).toEqual(
       page.entries!.map((entry) => packages[Number(entry.key)]!.name),
     );
-    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(page.entries!.length * 2);
+    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(page.entries!.length + 1);
     expect(rows.structuredContent).not.toHaveProperty('summary');
     expect(Buffer.byteLength(JSON.stringify(rows))).toBeLessThanOrEqual(24000);
   });

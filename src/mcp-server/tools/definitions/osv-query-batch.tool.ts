@@ -17,7 +17,11 @@ import {
   escapeAdvisoryInline,
   renderAdvisoryIds,
 } from '@/mcp-server/tools/render-escape.js';
-import { getOsvApiService, startQueryDeadline } from '@/services/osv-api/osv-api-service.js';
+import {
+  type BatchPageOperation,
+  getOsvApiService,
+  startQueryDeadline,
+} from '@/services/osv-api/osv-api-service.js';
 import { type AliasIdentity, aliasGroups } from '../alias-groups.js';
 import { cursorBlock, NextCursor } from '../continuation-fields.js';
 import {
@@ -564,29 +568,32 @@ export function createOsvQueryBatch(serveOverCap: boolean) {
         vulnCount: r.vulns.length,
         ...groupRowFindings(r.vulns),
       });
-      const fetchRow = async (index: number, deadline?: ReturnType<typeof startQueryDeadline>) => {
+      const fetchRow = async (index: number, operation?: BatchPageOperation) => {
         const pkg = packages[index];
         if (!pkg)
           throw validationError('Unknown original batch row index.', {
             reason: 'invalid_page_path',
           });
-        const [row] = await service.queryBatch([pkg], ctx, deadline);
+        const [row] = await service.queryBatch([pkg], ctx, operation);
         if (!row) throw serviceUnavailable('OSV batch service omitted its requested row.');
         return row;
       };
       if (input.page?.path === '/results') {
-        const deadline = startQueryDeadline(ctx);
+        const operation: BatchPageOperation = {
+          deadline: startQueryDeadline(ctx),
+          advisoryLookups: new Map(),
+        };
         try {
           return await pageRows(
             packages.length,
             input.page,
             nodeRevision(input.packages),
-            async (index) => project(await fetchRow(index, deadline)),
+            async (index) => project(await fetchRow(index, operation)),
             measureBatch,
-            deadline.expired,
+            operation.deadline.expired,
           );
         } finally {
-          deadline.stop();
+          operation.deadline.stop();
         }
       }
       if (input.page?.path.startsWith('/results/')) {
