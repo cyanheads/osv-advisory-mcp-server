@@ -92,7 +92,7 @@
     "access": "public"
   },
   "dependencies": {
-    "@cyanheads/mcp-ts-core": "^0.13.24",
+    "@cyanheads/mcp-ts-core": "^0.13.26",
     "@turingpointde/cvss.js": "^2.1.0",
     "packageurl-js": "^2.0.1",
     "pino-pretty": "^13.2.0",
