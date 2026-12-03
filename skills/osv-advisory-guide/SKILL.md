@@ -4,7 +4,7 @@ description: Use osv_* tools to audit resolved dependencies or Git commits, retr
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.5"
+  version: "1.6"
 ---
 
 ## Scope
@@ -17,7 +17,7 @@ Take advisory IDs from `osv_query_package`, `osv_query_batch`, or `osv_query_com
 
 Page paths and revisions come from the response being retrieved. Batch row indexes refer to the original input order, including failed rows.
 
-Take the release from the audited system or SBOM. `Alpine:v3.17`, `Alpine:3.17.3`, and `distro=alpine-3.17.3` select the same branch. Debian tuples and PURLs can use a release, point release, or codename such as `debian-12`, `debian-12.4`, or `bookworm`; `Debian:bookworm` resolves to `Debian:12`. A suffix on a base that takes none, such as `npm`, `PyPI`, or `Go`, fails as `invalid_ecosystem`. Use a numeric Ubuntu PURL qualifier such as `ubuntu-22.04` to select `Ubuntu:22.04`.
+Take the release from the audited system or SBOM. `Alpine:v3.17`, `Alpine:3.17.3`, and `distro=alpine-3.17.3` select the same branch. Debian tuples and PURLs can use a release, point release, or codename such as `debian-12`, `debian-12.4`, or `bookworm`; `Debian:bookworm` resolves to `Debian:12`. A suffix on a base that takes none, such as `npm`, `PyPI`, or `Go`, fails as `invalid_ecosystem`. For a tuple such as `Ubuntu:jammy`, check the effective ecosystem in the response. If an abbreviated release or case variant matches several OSV keys, choose the exact stream from the audited system. Use a numeric Ubuntu PURL qualifier such as `ubuntu-22.04` to select `Ubuntu:22.04`.
 
 For Ubuntu binaries, pass the installed name, version, and release, including its Pro or LTS scope. OSV indexes advisories by source package. A binary can map to several sources on one release and a single source on another. If source resolution is unavailable, record the audit as incomplete even when the supplied name returns no findings. In a batch, `summary.sourceResolutionUnavailableRowRanges` identifies the rows to retry by their original indices.
 

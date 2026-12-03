@@ -6,6 +6,7 @@ import { validationError } from '@cyanheads/mcp-ts-core/errors';
 import { PackageURL } from 'packageurl-js';
 import { canonicalEcosystem, NO_SUFFIX_ECOSYSTEMS } from './ecosystem-catalog.js';
 import { isSemver } from './local-version-match.js';
+import { tupleEcosystemSuffix } from './tuple-ecosystem-suffix.js';
 
 type TupleIdentifier = { name: string; ecosystem: string; version: string; purl?: never };
 type PurlIdentifier = {
@@ -212,8 +213,7 @@ function alpineBranch(release: string): string {
 }
 
 /**
- * The ecosystem a tuple names: its base folded to canonical case, a Debian or Alpine suffix
- * resolved to the release key OSV.dev stores, and any other suffix kept verbatim. A suffix on
+ * The ecosystem a tuple names, with its base folded and recognized suffix aliases resolved. A suffix on
  * a base that takes none fails before any request, since OSV.dev answers it with no results.
  */
 function tupleEcosystem(value: string): string {
@@ -228,18 +228,23 @@ function tupleEcosystem(value: string): string {
       `Ecosystem "${value}" is not valid: ${base} takes no suffix. Use "${base}".`,
       { reason: 'invalid_ecosystem' },
     );
-  return base === 'Debian' ? `Debian:${resolveDebianRelease(suffix, 'suffix')}` : ecosystem;
+  if (base === 'Debian') return `Debian:${resolveDebianRelease(suffix, 'suffix')}`;
+  return `${base}:${tupleEcosystemSuffix(base, suffix)}`;
 }
 
 type PurlParts = ReturnType<typeof PackageURL.parseString>;
 
 /** Parse a PURL as packageurl-js reads it: the decoded, untrimmed parts and the normalized PURL. */
-function parsePurl(purl: string): { parts: PurlParts; parsed: PackageURL } {
+function parsePurl(purl: string) {
   try {
     const parts = PackageURL.parseString(purl);
     // A missing type or name fails the constructor's own required-component check.
     const [type = '', namespace, name = '', version, qualifiers, subpath] = parts;
-    return { parts, parsed: new PackageURL(type, namespace, name, version, qualifiers, subpath) };
+    return {
+      parts,
+      name,
+      parsed: new PackageURL(type, namespace, name, version, qualifiers, subpath),
+    };
   } catch (cause) {
     throw validationError(
       'Malformed PURL. Provide a complete pkg:type/name@version URL, or a versionless PURL with a separate version.',
@@ -377,7 +382,7 @@ function resolveTuple(input: TupleIdentifier): ResolvedPackage {
 function resolvePurl(input: PurlIdentifier): ResolvedPackage {
   const original = parsePurl(input.purl);
   const wire = isPadded(input.purl, original.parts) ? trimPadding(input.purl) : input.purl;
-  const { parsed } = wire === input.purl ? original : parsePurl(wire);
+  const { parsed, parts, name: wireName } = wire === input.purl ? original : parsePurl(wire);
   const namespacedType = `${parsed.type}/${parsed.namespace ?? ''}`;
   let ecosystem = Object.hasOwn(ECOSYSTEMS, namespacedType)
     ? ECOSYSTEMS[namespacedType]
@@ -397,7 +402,7 @@ function resolvePurl(input: PurlIdentifier): ResolvedPackage {
     );
   }
   let name = parsed.name;
-  if (parsed.namespace && ['npm', 'hex', 'swift', 'golang', 'composer'].includes(parsed.type)) {
+  if (parsed.namespace && ['hex', 'swift', 'golang', 'composer'].includes(parsed.type)) {
     name = `${parsed.namespace}/${name}`;
   }
   if (ecosystem === 'Maven') {
@@ -436,6 +441,20 @@ function resolvePurl(input: PurlIdentifier): ResolvedPackage {
   if (parsed.version && normalizedVersion !== version) {
     parsed.version = normalizedVersion;
     wirePurl = parsed.toString();
+  }
+  if (parsed.type === 'npm') {
+    let scope = parsed.namespace;
+    if (wirePurl === wire) {
+      // packageurl-js folds npm names and scopes, but OSV matches the decoded wire case.
+      const [, rawScope = ''] = parts;
+      let start = 0;
+      let end = rawScope.length;
+      while (rawScope[start] === '/') start++;
+      while (end > start && rawScope[end - 1] === '/') end--;
+      scope = rawScope.slice(start, end);
+      name = wireName;
+    }
+    if (scope) name = `${scope}/${name}`;
   }
   return {
     name,

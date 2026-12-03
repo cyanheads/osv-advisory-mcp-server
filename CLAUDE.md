@@ -2,7 +2,7 @@
 
 **Server:** osv-advisory-mcp-server
 **Version:** 0.6.2
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.24`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.26`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
 **MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
 **Zod:** ^4.6.7
@@ -317,7 +317,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — env-var parity, MCPB exclusions, plugins, and published skills (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` author, env-var parity, MCPB exclusions, plugins, and published skills (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
@@ -327,7 +327,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run start:http` | Production mode (HTTP) |
 | `bun run changelog:build` | Regenerate `CHANGELOG.md` from `changelog/*.md` |
 | `bun run changelog:check` | Verify `CHANGELOG.md` is in sync (used by devcheck) |
-| `bun run check:ecosystems` | Probe the OSV schema's `ecosystemName` members, `GIT`, and every `osv_list_ecosystems` entry against live `POST /v1/query`; print add / withhold / remove lists. Exits 1 on drift, 2 on a failed request. Network-dependent — run when maintaining the catalog, not in devcheck |
+| `bun run check:ecosystems` | Probe the OSV schema's `ecosystemName` members, `GIT`, and every `osv_list_ecosystems` entry against live `POST /v1/query`; print add / withhold / remove lists. Scan listed no-suffix bases’ OSV exports using Python 3. Exits 1 on drift, 2 on incomplete checks. Network-dependent — run when maintaining the catalog, not in devcheck |
 | `bun run bundle` | Build, pack, and clean a `.mcpb` for one-click Claude Desktop install |
 
 ---
@@ -342,11 +342,11 @@ When you complete a skill's checklist, check the boxes and add a completion time
 
 Root `plugin.json` and `mcp.json` carry the Agent Plugins 1.0.0 manifest and stdio connection. Keep both client overlays; Codex reads forwarded variables through `.codex-plugin/plugin.json`'s `mcpServers` pointer. Root `skills/` must stay in npm `files`, Docker, and MCPB, and pass `lint:packaging`.
 
-`bun run bundle` produces a stdio-only `.mcpb` for Claude Desktop. Root-anchored `.mcpbignore` patterns exclude source, tests, docs, caches, logs, development skills, and plugin manifests; root `skills/` ships deliberately. After packing, `scripts/clean-mcpb.ts` prunes dev dependencies, package-root agent docs, platform-specific native bindings, node-gyp intermediate output, and build-only framework files. It preserves compiled native addons and SDK runtime directories such as `dist/ext/skills/`. Keep cleaner and linter selectors aligned, and boot an unpacked bundle after changing them.
+`bun run bundle` produces a stdio-only `.mcpb` for Claude Desktop. Root-anchored `.mcpbignore` patterns exclude source, tests, docs, caches, logs, development skills, and plugin manifests. Root `skills/` ships deliberately. After packing, `scripts/clean-mcpb.ts` prunes dev dependencies, package-root agent docs, platform-specific native bindings, node-gyp intermediate output, build-only framework files, and dependency test suites. It preserves compiled native addons and SDK runtime directories such as `dist/ext/skills/` and nested `tests/` directories. Keep cleaner and linter selectors aligned, and boot an unpacked bundle after changing them.
 
 **Adding an env var requires both files:** `server.json` (registry discovery, `environmentVariables[]`) and `manifest.json` (bundle install UX, `mcp_config.env` + `user_config`). `lint:packaging` (run by `devcheck`) verifies the env var names match, that every `user_config` option is wired into `mcp_config.env` as `"X": "${user_config.X}"` (the host substitutes nothing else — `"${X}"` reaches the server as that literal string), and that an optional string option carries `"default": ""`.
 
-**README install badges** (Claude Desktop `.mcpb`, Cursor, VS Code) and the `base64` / `encodeURIComponent` config-generation commands are ship-time concerns — run the `polish-docs-meta` skill, which carries the badge format, layout, and generation snippets in `framework-skills/polish-docs-meta/references/readme.md`.
+**README install badges** (Claude Desktop `.mcpb`, Codex, GitHub Copilot) and the `encodeURIComponent` config-generation command are documented in the `polish-docs-meta` skill's `framework-skills/polish-docs-meta/references/readme.md`.
 
 ---
 
@@ -398,7 +398,7 @@ import { getMyService } from '@/services/my-domain/my-service.js';
 
 ## Checklist
 
-- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.transform()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`)
+- [ ] Zod schemas: all fields have `.describe()` and use JSON-Schema-serializable types. Input transforms list as the input type. Output transforms are unsupported.
 - [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.enrich` for clean-result notices, and `ctx.signal` for cancellable upstream calls

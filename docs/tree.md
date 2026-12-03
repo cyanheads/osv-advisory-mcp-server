@@ -1,6 +1,6 @@
 # osv-advisory-mcp-server - Directory Structure
 
-Generated on: 2026-11-30 07:59:11
+Generated on: 2026-12-03 11:17:03
 
 ```text
 osv-advisory-mcp-server/
@@ -141,6 +141,7 @@ osv-advisory-mcp-server/
 │   ├── list-skills.ts
 │   ├── prune-musl-packages.ts
 │   ├── release-github.ts
+│   ├── scan-osv-export.py
 │   └── tree.ts
 ├── skills/
 │   └── osv-advisory-guide/
@@ -177,6 +178,7 @@ osv-advisory-mcp-server/
 │   │       ├── package-identifier.ts
 │   │       ├── query-cursor.ts
 │   │       ├── severity.ts
+│   │       ├── tuple-ecosystem-suffix.ts
 │   │       ├── types.ts
 │   │       └── ubuntu-source-resolution.ts
 │   └── index.ts

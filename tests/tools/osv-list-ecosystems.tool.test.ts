@@ -91,7 +91,7 @@ describe('osvListEcosystems', () => {
       expect(text).toContain('Alpine:v3.17');
       expect(text).not.toContain('Preserve suffix spelling.');
       expect(text).toContain(
-        'A Debian or Alpine suffix resolves to its release, such as Debian:bookworm to Debian:12; bases with no release form, such as npm, PyPI, and crates.io, take no suffix; other suffixes keep their spelling.',
+        'Recognized tuple suffix aliases resolve to their release or variant, such as Ubuntu:jammy to Ubuntu:22.04:LTS. Bases such as npm, PyPI, and crates.io take no suffix.',
       );
     }
   });
@@ -120,6 +120,8 @@ describe('osvListEcosystems', () => {
       ['crates', 'crates.io'],
       ['composer', 'Packagist'],
       ['python', 'PyPI'],
+      ['pip', 'PyPI'],
+      ['gem', 'RubyGems'],
     ] as const) {
       expect(folded).not.toContain(name);
       expect(ecosystems).toContain(ecosystem);

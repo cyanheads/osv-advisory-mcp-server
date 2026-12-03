@@ -126,6 +126,8 @@ const BARE_NAME_ECOSYSTEMS = new Map([
   ['crates', 'crates.io'],
   ['composer', 'Packagist'],
   ['python', 'PyPI'],
+  ['pip', 'PyPI'],
+  ['gem', 'RubyGems'],
 ]);
 
 /**

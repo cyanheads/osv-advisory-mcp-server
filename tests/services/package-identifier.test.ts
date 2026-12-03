@@ -54,6 +54,10 @@ describe('OSV wire package coordinates', () => {
     ['Composer', 'Packagist'],
     ['python', 'PyPI'],
     ['PYTHON', 'PyPI'],
+    ['Pip', 'PyPI'],
+    ['GEM', 'RubyGems'],
+    ['pip:foo', 'pip:foo'],
+    ['gem:foo', 'gem:foo'],
     ['cargo:foo', 'cargo:foo'],
     ['Python:3.12', 'Python:3.12'],
     ['deb', 'deb'],
@@ -68,6 +72,8 @@ describe('OSV wire package coordinates', () => {
     ['cargo', '0.1'],
     ['CRATES', '^0.1.44'],
     ['python', '>=3.2.0'],
+    ['pip', '>=3.2.0'],
+    ['gem', '~>2.2'],
   ])('validates a bare %s name against its mapped ecosystem', (ecosystem, version) => {
     expect(() => resolvePackage({ name: 'example', ecosystem, version })).toThrow(
       expect.objectContaining({ data: expect.objectContaining({ reason: 'invalid_version' }) }),
@@ -78,6 +84,30 @@ describe('OSV wire package coordinates', () => {
     expect(() => resolvePackage({ name: 'example', ecosystem: 'pypi', version: '>=1' })).toThrow(
       expect.objectContaining({ data: expect.objectContaining({ reason: 'invalid_version' }) }),
     );
+  });
+
+  it('keeps npm wire identity when an embedded exact-version marker is removed', () => {
+    const purl = 'pkg:npm/Lodash@%3D4.17.20';
+    const resolved = resolvePackage({ purl });
+    expect(resolved).toMatchObject({ name: 'lodash', purl });
+    expect(packageBody(resolved)).toEqual({ package: { purl: 'pkg:npm/lodash@4.17.20' } });
+  });
+
+  it.each([
+    [{ purl: 'pkg:npm/%20Lodash@4.17.20' }, 'Lodash', 'pkg:npm/Lodash@4.17.20'],
+    [
+      { purl: 'pkg:npm/%40Babel/Traverse@7.23.1' },
+      '@Babel/Traverse',
+      'pkg:npm/%40Babel/Traverse@7.23.1',
+    ],
+    [{ purl: 'pkg:npm/Lodash', version: '4.17.20' }, 'Lodash', 'pkg:npm/Lodash'],
+  ] as const)('uses the name from the effective wire PURL for %j', (input, name, wire) => {
+    const resolved = resolvePackage(input);
+    expect(resolved).toMatchObject({ name, purl: input.purl });
+    expect(packageBody(resolved)).toEqual({
+      package: { purl: wire },
+      ...('version' in input ? { version: input.version } : {}),
+    });
   });
 
   it.each([
@@ -260,6 +290,8 @@ describe('tuple ecosystem suffixes', () => {
     'Ubuntu:22.04:LTS',
     'Ubuntu:22.04',
     'Ubuntu:Pro:22.04:LTS',
+    'Ubuntu:Pro:FIPS-updates:22.04:LTS',
+    'Ubuntu:Nvidia-BlueField:24.04:LTS',
     'Alpine:v3.17',
     'AlmaLinux:9',
     'Rocky Linux:9',
@@ -273,11 +305,18 @@ describe('tuple ecosystem suffixes', () => {
     'Red Hat:enterprise_linux:9::baseos',
     'Red Hat Lightwell:PyPI',
     'Echo:PyPI',
+    'Echo:PyPi',
     'Echo:Go',
     'Packagist:https://packages.drupal.org/8',
     'VSCode:https://open-vsx.org',
     'Root:PyPI',
     'TuxCare:npm',
+    'TuxCare:AlmaLinux:9.2',
+    'Root:Ubuntu:plucky',
+    'BellSoft Hardened Containers:stream',
+    'Ubuntu:44.04',
+    'openEuler:29.03-LTS-SP1',
+    'Homebrew:Example/Tap',
     'Docker Hardened Images:Debian:13',
     'Maven:https://maven.google.com',
     'Foo:bar',
@@ -288,6 +327,63 @@ describe('tuple ecosystem suffixes', () => {
       package: { name, ecosystem },
       version: '1',
     });
+  });
+
+  it.each(['22.09', '23.03', '23.09', '26.09', 'future-variant'])(
+    'preserves the openEuler coordinate %s without a verified LTS family',
+    (release) => {
+      const ecosystem = `openEuler:${release}`;
+      expect(packageBody(resolvePackage(tuple(ecosystem)))).toEqual({
+        package: { name: 'openssl', ecosystem },
+        version: '1',
+      });
+    },
+  );
+
+  it.each([
+    ['Ubuntu:jammy', 'Ubuntu:22.04:LTS'],
+    ['Ubuntu:dapper', 'Ubuntu:6.06:LTS'],
+    ['Ubuntu:Oracular', 'Ubuntu:24.10'],
+    ['Ubuntu:22.04.1', 'Ubuntu:22.04:LTS'],
+    ['Ubuntu:22.04:lts', 'Ubuntu:22.04:LTS'],
+    ['Ubuntu:pro:22.04:lts', 'Ubuntu:Pro:22.04:LTS'],
+    ['AlmaLinux:9.2', 'AlmaLinux:9'],
+    ['AlmaLinux:el9', 'AlmaLinux:9'],
+    ['Rocky Linux:9.0', 'Rocky Linux:9'],
+    ['Azure Linux:3.0', 'Azure Linux:3'],
+    ['Mageia:mga9', 'Mageia:9'],
+    ['Alpaquita:23.1', 'Alpaquita:23'],
+    ['BellSoft Hardened Containers:STREAM', 'BellSoft Hardened Containers:stream'],
+    ['openEuler:22.03-lts-sp1', 'openEuler:22.03-LTS-SP1'],
+    ['openSUSE:leap 15.5 nonfree', 'openSUSE:Leap 15.5 NonFree'],
+    ['SUSE:linux enterprise server 15 sp4-ltss', 'SUSE:Linux Enterprise Server 15 SP4-LTSS'],
+    ['Red Hat Lightwell:pypi', 'Red Hat Lightwell:PyPI'],
+    ['Root:pypi', 'Root:PyPI'],
+    ['Root:debian:12', 'Root:Debian:12'],
+    ['TuxCare:NPM', 'TuxCare:npm'],
+    ['TuxCare:almalinux:9.2', 'TuxCare:AlmaLinux:9.2'],
+    ['Docker Hardened Images:debian:13', 'Docker Hardened Images:Debian:13'],
+  ])('sends %s as %s', (ecosystem, resolved) => {
+    expect(packageBody(resolvePackage(tuple(ecosystem)))).toEqual({
+      package: { name: 'openssl', ecosystem: resolved },
+      version: '1',
+    });
+  });
+
+  it.each([
+    ['Ubuntu:fictional-release', 'Ubuntu:22.04:LTS'],
+    ['Ubuntu:24.10:LTS', 'Ubuntu:24.10'],
+    ['Ubuntu:oracular:lts', 'Ubuntu:22.04:LTS'],
+    ['AlmaLinux:fictional-release', 'AlmaLinux:9'],
+    ['openEuler:22.03', 'openEuler:22.03-LTS-SP1'],
+    ['Echo:pypi', 'Echo:PyPi'],
+  ])('explains unresolved suffix %s', (ecosystem, alternative) => {
+    expect(() => resolvePackage(tuple(ecosystem))).toThrow(
+      expect.objectContaining({
+        message: expect.stringContaining(alternative),
+        data: { reason: 'invalid_ecosystem_suffix' },
+      }),
+    );
   });
 
   // The 28 bases the OSV schema gives no suffix and OSV.dev stores under no suffixed key.

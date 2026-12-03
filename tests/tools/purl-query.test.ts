@@ -12,6 +12,105 @@ import { captureOsvQueries, loadOsvRecord } from '../helpers/osv-fixtures.js';
 
 afterEach(() => vi.unstubAllGlobals());
 describe('PURL package queries', () => {
+  it('uses release aliases for both tools and rejects only the ambiguous batch row', async () => {
+    const bodies = captureOsvQueries([]);
+    initOsvApiService();
+    const ubuntu = { name: 'openssl', ecosystem: 'Ubuntu:jammy', version: '3.0.2-0ubuntu1' };
+    const ambiguous = { name: 'pillow', ecosystem: 'Echo:pypi', version: '10.0.0' };
+    const single = await runToolContract(osvQueryPackage, ubuntu);
+    expect(single.structuredContent).toMatchObject({
+      queryMeta: { ecosystem: 'Ubuntu:22.04:LTS', vulnCount: 0 },
+    });
+    expect(contentText(single)).toContain('Ubuntu:22.04:LTS');
+    const error = await runToolContract(osvQueryPackage, ambiguous);
+    expect(error.structuredContent).toMatchObject({
+      error: {
+        data: { reason: 'invalid_ecosystem_suffix', recovery: { hint: expect.any(String) } },
+      },
+    });
+    expect(contentText(error)).toContain('Echo:PyPi');
+    const batch = await runToolContract(osvQueryBatch, { packages: [ubuntu, ambiguous] });
+    expect(batch.structuredContent).toMatchObject({
+      summary: { cleanCount: 1, errorRows: [1] },
+      results: [
+        { ecosystem: 'Ubuntu:22.04:LTS', error: null },
+        { error: expect.stringContaining('Echo:PyPi') },
+      ],
+    });
+    expect(contentText(batch)).toContain('Echo:PyPi');
+    expect(bodies).toEqual([
+      { package: { name: 'openssl', ecosystem: 'Ubuntu:22.04:LTS' }, version: ubuntu.version },
+      { package: { name: 'openssl', ecosystem: 'Ubuntu:22.04:LTS' }, version: ubuntu.version },
+    ]);
+  });
+
+  it('echoes the case-sensitive npm name and scopes fixes on both result surfaces', async () => {
+    const raw = loadOsvRecord('GHSA-29mw-wpgm-hmr9');
+    const record = {
+      ...raw,
+      affected: [
+        {
+          package: { name: 'Lodash', ecosystem: 'npm' },
+          ranges: [{ type: 'SEMVER' as const, events: [{ fixed: '4.17.21' }] }],
+        },
+        {
+          package: { name: 'lodash', ecosystem: 'npm' },
+          ranges: [{ type: 'SEMVER' as const, events: [{ fixed: '9.0.0' }] }],
+        },
+      ],
+    };
+    const bodies = captureOsvQueries([record]);
+    initOsvApiService();
+    const purl = 'pkg:npm/Lodash@4.17.20';
+    const result = await runToolContract(osvQueryPackage, { purl });
+    expect(result.structuredContent).toMatchObject({
+      queryMeta: { package: 'Lodash', purl, vulnCount: 1 },
+      vulns: [{ fixedVersions: ['4.17.21'] }],
+    });
+    expect(contentText(result)).toContain('Package:** `Lodash`');
+    expect(contentText(result)).toContain('Fixed in 4.17.21');
+    const batch = await runToolContract(osvQueryBatch, { packages: [{ purl }] });
+    expect(batch.structuredContent).toMatchObject({
+      results: [{ name: 'Lodash', purl, vulnCount: 1 }],
+    });
+    expect(contentText(batch)).toContain('`Lodash`');
+    const page = { advisoryId: record.id!, path: '/fixedVersions' };
+    const field = await runToolContract(osvQueryPackage, { purl, page });
+    expect(field.structuredContent).toMatchObject({ page: { entries: [{ value: '4.17.21' }] } });
+    expect(contentText(field)).toContain('4.17.21');
+    const pastEnd = await runToolContract(osvQueryPackage, { purl, page: { ...page, offset: 2 } });
+    expect(pastEnd.structuredContent).toMatchObject({ page: { entries: [], nextOffset: null } });
+    expect(contentText(pastEnd)).not.toContain('4.17.21');
+    expect(bodies).toEqual([{ package: { purl } }, { package: { purl } }]);
+  });
+
+  it('queries bare package-manager aliases as their corresponding ecosystems', async () => {
+    const bodies = captureOsvQueries([]);
+    initOsvApiService();
+    const packages = [
+      { name: 'django', ecosystem: 'Pip', version: '3.2.0' },
+      { name: 'rack', ecosystem: 'GEM', version: '2.2.3' },
+    ];
+    const single = await runToolContract(osvQueryPackage, packages[0]!);
+    expect(single.structuredContent).toMatchObject({
+      queryMeta: { ecosystem: 'PyPI', vulnCount: 0 },
+    });
+    expect(contentText(single)).toContain('PyPI');
+    const batch = await runToolContract(osvQueryBatch, { packages });
+    expect(batch.structuredContent).toMatchObject({
+      results: [
+        { ecosystem: 'PyPI', error: null },
+        { ecosystem: 'RubyGems', error: null },
+      ],
+    });
+    expect(contentText(batch)).toContain('RubyGems');
+    expect(bodies).toEqual([
+      { package: { name: 'django', ecosystem: 'PyPI' }, version: '3.2.0' },
+      { package: { name: 'django', ecosystem: 'PyPI' }, version: '3.2.0' },
+      { package: { name: 'rack', ecosystem: 'RubyGems' }, version: '2.2.3' },
+    ]);
+  });
+
   it.each([
     [
       { name: 'openssl', ecosystem: 'Alpine', version: '3.0.8-r0' },
@@ -817,36 +916,41 @@ describe('padded PURL components (#67)', () => {
     expect(bodies).toEqual(bodies.map(() => ({ package: { purl: trimmed } })));
   });
 
-  it('resumes a padded PURL through the cursor of its trimmed request', async () => {
-    initOsvApiService({ maxQueryPages: 1 });
-    const raw = loadOsvRecord('GHSA-29mw-wpgm-hmr9');
-    const requests: unknown[] = [];
-    vi.stubGlobal(
-      'fetch',
-      vi.fn((_url: unknown, init: RequestInit) => {
-        const body = JSON.parse(String(init.body)) as { page_token?: string };
-        requests.push(body);
-        return Promise.resolve(
-          Response.json(body.page_token ? { vulns: [raw] } : { next_page_token: 'next' }),
-        );
-      }),
-    );
-    const cursorOf = async (purl: string) =>
-      osvQueryPackage.output.parse(
-        (await runToolContract(osvQueryPackage, { purl })).structuredContent,
-      ).nextCursor;
-    const cursor = await cursorOf(padded);
-    expect(cursor).toEqual(expect.any(String));
-    expect(await cursorOf(trimmed)).toBe(cursor);
-    const resumed = await runToolContract(osvQueryPackage, { purl: padded, cursor });
-    expect(resumed.structuredContent).toMatchObject({
-      vulns: [{ id: raw.id }],
-      queryMeta: { purl: padded },
-    });
-    expect(requests).toEqual([
-      { package: { purl: trimmed } },
-      { package: { purl: trimmed } },
-      { package: { purl: trimmed }, page_token: 'next' },
-    ]);
-  });
+  it.each(['lodash', 'Lodash'])(
+    'resumes a padded %s PURL through the cursor of its trimmed request',
+    async (name) => {
+      initOsvApiService({ maxQueryPages: 1 });
+      const raw = loadOsvRecord('GHSA-29mw-wpgm-hmr9');
+      const padded = `pkg:npm/%20${name}@4.17.20`;
+      const trimmed = `pkg:npm/${name}@4.17.20`;
+      const requests: unknown[] = [];
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((_url: unknown, init: RequestInit) => {
+          const body = JSON.parse(String(init.body)) as { page_token?: string };
+          requests.push(body);
+          return Promise.resolve(
+            Response.json(body.page_token ? { vulns: [raw] } : { next_page_token: 'next' }),
+          );
+        }),
+      );
+      const cursorOf = async (purl: string) =>
+        osvQueryPackage.output.parse(
+          (await runToolContract(osvQueryPackage, { purl })).structuredContent,
+        ).nextCursor;
+      const cursor = await cursorOf(padded);
+      expect(cursor).toEqual(expect.any(String));
+      expect(await cursorOf(trimmed)).toBe(cursor);
+      const resumed = await runToolContract(osvQueryPackage, { purl: padded, cursor });
+      expect(resumed.structuredContent).toMatchObject({
+        vulns: [{ id: raw.id }],
+        queryMeta: { purl: padded, package: name },
+      });
+      expect(requests).toEqual([
+        { package: { purl: trimmed } },
+        { package: { purl: trimmed } },
+        { package: { purl: trimmed }, page_token: 'next' },
+      ]);
+    },
+  );
 });
