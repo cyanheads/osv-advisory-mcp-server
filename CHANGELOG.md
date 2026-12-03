@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.6.3](changelog/0.6.x/0.6.3.md) — 2026-12-03
+
+Resolve package coordinates against OSV keys and reuse advisory lookups within a batch results page.
+
 ## [0.6.2](changelog/0.6.x/0.6.2.md) — 2026-11-30
 
 GitHub Actions versions are matched against advisory ranges locally instead of reading clean, Debian and Alpine tuple suffixes resolve to their release, padded PURLs are trimmed, and advisories gain RustSec informational labels and sameAs grouping with distinct-vulnerability counts.
