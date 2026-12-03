@@ -7,8 +7,8 @@ import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { describe, expect, it } from 'vitest';
 import manifest from '../../manifest.json' with { type: 'json' };
-import { filterAgentDocEntries } from '../../scripts/clean-mcpb.js';
-import { AGENT_DOC_ENTRY } from '../../scripts/lint-packaging.js';
+import { filterAgentDocEntries, filterTestSuiteEntries } from '../../scripts/clean-mcpb.js';
+import { AGENT_DOC_ENTRY, TEST_SUITE_ENTRY } from '../../scripts/lint-packaging.js';
 
 describe('MCPB dependency documentation selectors', () => {
   it('keeps the SDK skill extension runtime in both cleaner and linter', () => {
@@ -34,6 +34,24 @@ describe('MCPB dependency documentation selectors', () => {
     ];
     expect(filterAgentDocEntries(docs)).toEqual(docs);
     expect(docs.filter((entry) => AGENT_DOC_ENTRY.test(entry))).toEqual(docs);
+  });
+});
+
+describe('MCPB dependency test selectors', () => {
+  it('strips dependency suites while preserving runtime paths and data files', () => {
+    const suites = [
+      'node_modules/example/test/helper.js',
+      'node_modules/parent/node_modules/@scope/example/__tests__/helper.js',
+      'node_modules/example/dist/lib/helper.spec.mjs',
+    ];
+    const runtime = [
+      'node_modules/example/dist/tests/index.js',
+      'node_modules/example/dist/data.test.json',
+      'node_modules/tests/index.js',
+    ];
+    const entries = [...suites, ...runtime];
+    expect(filterTestSuiteEntries(entries)).toEqual(suites);
+    expect(entries.filter((entry) => TEST_SUITE_ENTRY.test(entry))).toEqual(suites);
   });
 });
 
