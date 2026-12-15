@@ -42,6 +42,25 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+it('keeps request URLs out of the network error chain logged on retry', async () => {
+  vi.useFakeTimers();
+  const fetch = vi.fn(async () => {
+    throw new TypeError('Fetch failed for https://api.osv.dev/private-path?key=private-key');
+  });
+  vi.stubGlobal('fetch', fetch);
+  const request = new OsvApiService().getVulnerability('OSV-1', createMockContext());
+  const failure = request.catch((error: unknown) => error);
+  await vi.advanceTimersByTimeAsync(5000);
+  const error = await failure;
+  expect(fetch).toHaveBeenCalledTimes(3);
+  expect(error).toMatchObject({
+    data: { errorSource: 'FetchNetworkErrorWrapper', originalErrorName: 'TypeError' },
+  });
+  for (let cause = error; cause instanceof Error; cause = cause.cause) {
+    expect(cause.message).not.toContain('private-');
+  }
+});
+
 it('replays a POST on 307 and drops its body on 303 under one deadline', async () => {
   const fetch = vi
     .fn<(url: string, init: RequestInit) => Promise<Response>>()

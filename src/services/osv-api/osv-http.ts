@@ -117,14 +117,11 @@ async function requestJson(
           });
         }
         if (rejection) throw malformedRejection();
-        throw serviceUnavailable(
-          'Network failure while contacting OSV.',
-          {
-            errorSource: 'FetchNetworkErrorWrapper',
-            originalErrorName: error instanceof Error ? error.name : 'UnknownError',
-          },
-          { cause: error },
-        );
+        // Retry logs include the entire cause chain. Runtime errors can quote the request URL.
+        throw serviceUnavailable('Network failure while contacting OSV.', {
+          errorSource: 'FetchNetworkErrorWrapper',
+          originalErrorName: error instanceof Error ? error.name : 'UnknownError',
+        });
       } finally {
         clearTimeout(timer);
         requestDuration.record(((headersMs ?? performance.now()) - startedMs) / 1000, {
