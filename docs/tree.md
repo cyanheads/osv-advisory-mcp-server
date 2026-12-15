@@ -1,6 +1,6 @@
 # osv-advisory-mcp-server - Directory Structure
 
-Generated on: 2026-12-15 00:10:10
+Generated on: 2026-12-15 00:38:06
 
 ```text
 osv-advisory-mcp-server/
@@ -30,6 +30,7 @@ osv-advisory-mcp-server/
 │   ├── 0.4.x/
 │   ├── 0.5.x/
 │   ├── 0.6.x/
+│   ├── 0.7.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md

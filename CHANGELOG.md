@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.0](changelog/0.7.x/0.7.0.md) — 2026-12-14 · ⚠️ Breaking
+
+Track advisories across package versions and see the source of each batch severity label. Package-wide queries return null for queryMeta.version.
+
 ## [0.6.3](changelog/0.6.x/0.6.3.md) — 2026-12-03
 
 Resolve package coordinates against OSV keys and reuse advisory lookups within a batch results page.
