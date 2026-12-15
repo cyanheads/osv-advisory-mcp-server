@@ -70,8 +70,7 @@ export interface Classification {
 type SuffixDrift = { base: string; key: string };
 type CheckFailure = { kind: 'failed'; request: string; reason: string };
 type ExportCheck =
-  | { kind: 'scanned'; exportsScanned: number; suffixes: SuffixDrift[] }
-  | CheckFailure;
+  { kind: 'scanned'; exportsScanned: number; suffixes: SuffixDrift[] } | CheckFailure;
 
 /** Outcome of one check run. */
 export type CheckResult =
