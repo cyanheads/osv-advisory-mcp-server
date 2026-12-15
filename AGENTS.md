@@ -2,9 +2,9 @@
 
 **Server:** osv-advisory-mcp-server
 **Version:** 0.6.3
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.26`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -211,12 +211,13 @@ src/
     server-config.ts                    # Server-specific env vars (Zod schema)
   services/
     osv-api/
-      osv-api-service.ts                # OSV.dev REST API service (fetch, retry, normalization)
+      osv-api-service.ts                # OSV query coordination and normalization
+      osv-http.ts                       # OSV transport, deadlines, retries and rejection parsing
       affected-match.ts                 # Which affected[] entries match a queried package (fixedVersions, severity scope)
       local-version-match.ts            # SemVer range matching for ecosystems OSV cannot order (GitHub Actions)
       package-identifier.ts             # PURL parsing and OSV package coordinates
       ecosystem-catalog.ts              # Canonical ecosystem names and base-name case normalization
-      query-cursor.ts                   # Opaque OSV continuation bound to an effective outbound query
+      query-cursor.ts                   # Opaque OSV continuation bound to the query and version scope
       ubuntu-source-resolution.ts       # Release-scoped Ubuntu binary-to-source resolution
       severity.ts                       # severityLabel / severitySource derivation, CVSS scoring
       types.ts                          # Domain types (OsvVuln, OsvAffected, etc.)
@@ -230,7 +231,7 @@ src/
       alias-groups.ts                   # Alias-equivalence groups behind sameAs and distinctVulnCount
       inconclusive-result.ts            # Lookup flags that keep an empty result from reading clean
       definitions/
-        osv-query-package.tool.ts       # osv_query_package — single package vulnerability lookup
+        osv-query-package.tool.ts       # osv_query_package — exact-version checks and package-wide advisories
         osv-query-batch.tool.ts         # osv_query_batch — batch dependency audit
         osv-query-commit.tool.ts        # osv_query_commit — full Git commit vulnerability lookup
         osv-get-vulnerability.tool.ts   # osv_get_vulnerability — full advisory record fetch
@@ -269,7 +270,7 @@ Available skills:
 | `add-app-tool` | Scaffold an MCP App tool + paired UI resource |
 | `add-resource` | Scaffold a new resource definition |
 | `add-prompt` | Scaffold a new prompt definition |
-| `add-skill` | Author a published root `skills/` guide for agents calling the server — gates, identifier chains, validation, and delivery |
+| `add-skill` | Author a skill the server publishes in root `skills/` for the agents that use it — when one earns its place, structure, validation, delivery |
 | `add-service` | Scaffold a new service integration |
 | `add-test` | Scaffold test file for a tool, resource, or service |
 | `field-test` | Exercise tools/resources/prompts with real inputs, verify behavior, report issues |
@@ -313,7 +314,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run build` | Compile TypeScript |
 | `bun run rebuild` | Clean + build |
 | `bun run clean` | Remove build artifacts |
-| `bun run devcheck` | Lint + format + typecheck + security + changelog sync |
+| `bun run devcheck` | Lint, format, typecheck source and tests (`tsconfig.json`) and scripts (`tsconfig.scripts.json`), audit dependencies, and check changelog sync |
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
@@ -411,6 +412,7 @@ import { getMyService } from '@/services/my-domain/my-service.js';
 - [ ] Tests use `createMockContext()` from `@cyanheads/mcp-ts-core/testing`
 - [ ] Root `plugin.json` and `mcp.json` match package metadata and the Codex overlay's fixed stdio environment; client overlays remain in place
 - [ ] Published `skills/` passes packaging validation and every gate and identifier claim is verified against tool behavior
+- [ ] Any new root dev path has a root-anchored line in `.mcpbignore`. `bun run bundle` and `lint:packaging` pass
 - [ ] `.codex-plugin/plugin.json` populated — `name`, `version`, `description`, `repository`, `license` from `package.json`; `interface.displayName` = the unscoped repo name (never the npm scope — `lint:packaging` enforces this); `interface.shortDescription` from `package.json` description
 - [ ] `.codex-plugin/mcp.json` updated — server name key is the unscoped repo name; every user-supplied variable (API key, contact email, instance URL) is listed in `env_vars` so Codex forwards it from the user's environment. Never write `"KEY": ""` into `env` — an empty value replaces the user's exported key and is read as unset
 - [ ] `.claude-plugin/plugin.json` populated — `name`, `version`, `description`, `author`, `repository`, `license`, `keywords` from `package.json`; inline `mcpServers` entry keyed by the unscoped repo name. Every user-supplied variable is declared under `userConfig` (`type`, `title`, `description`; `sensitive: true` for keys and tokens; `required: true` or `default: ""`) and referenced from `env` as `"KEY": "${user_config.<option>}"` — mirror the `user_config` block in `manifest.json`. Never write `"KEY": ""` into `env`

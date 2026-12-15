@@ -22,6 +22,10 @@ exports[`osvQueryBatch over a real service and stubbed OSV HTTP > keeps structur
           ],
           "id": "GHSA-rp9w-3fw7-7cwq",
           "severityLabel": "MODERATE",
+          "severitySource": {
+            "score": "MODERATE",
+            "type": "database_specific",
+          },
           "summary": "DOMPurify IN_PLACE Sanitization Bypass via Attached Shadow Root Inside <template>.content",
         },
       ],

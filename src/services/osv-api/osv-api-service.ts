@@ -1,13 +1,11 @@
 /**
  * @fileoverview Service wrapping the OSV.dev REST API v1.
- * Handles HTTP fetch, timeout, retry, error body parsing, and normalization of
- * raw API responses to typed domain objects.
+ * Coordinates OSV queries and normalizes API records to typed domain objects.
  * @module services/osv-api/osv-api-service
  */
 
 import { type Context, z } from '@cyanheads/mcp-ts-core';
 import { McpError, serviceUnavailable, timeout } from '@cyanheads/mcp-ts-core/errors';
-import { fetchWithTimeout, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { DEFAULT_REQUEST_TIMEOUT_MS } from '@/config/server-config.js';
 import { matchesQueriedPackage, type PackageQuery } from './affected-match.js';
 import {
@@ -15,8 +13,10 @@ import {
   matchVersionLocally,
   needsLocalVersionMatch,
 } from './local-version-match.js';
+import { getJson, postJson } from './osv-http.js';
 import {
   type PackageIdentifier,
+  type PackageLookup,
   packageBody,
   type ResolvedPackage,
   resolvePackage,
@@ -34,7 +34,6 @@ import { deriveSeverity } from './severity.js';
 import {
   type BatchVulnBrief,
   type OsvAffectedRange,
-  type OsvApiError,
   type OsvPackageVulnerability,
   type OsvRangeEvent,
   type OsvSeverityEntry,
@@ -54,18 +53,16 @@ import {
   ubuntuMappingRelease,
 } from './ubuntu-source-resolution.js';
 
-const OSV_BASE_URL = 'https://api.osv.dev';
-
-function decodePackageContinuation(pkg: ResolvedPackage, cursor: string): PackageContinuation {
+function decodePackageContinuation(pkg: PackageLookup, cursor: string): PackageContinuation {
   const legacyUbuntuBody =
-    pkg.purl !== undefined && pkg.wirePurl === undefined && ubuntuMappingRelease(pkg.ecosystem)
+    pkg.purl !== undefined && pkg.wirePurl === undefined && ubuntuMappingRelease(pkg)
       ? packageBody({ ...pkg, wirePurl: pkg.purl })
       : undefined;
   return decodePackageCursor(packageBody(pkg), cursor, legacyUbuntuBody);
 }
 
 /** The package query OSV receives: without a version where versions are matched locally. */
-function wireQueryBody(pkg: ResolvedPackage) {
+function wireQueryBody(pkg: PackageLookup) {
   return needsLocalVersionMatch(pkg.ecosystem)
     ? { package: { name: pkg.name, ecosystem: pkg.ecosystem } }
     : packageBody(pkg);
@@ -76,8 +73,8 @@ function wireQueryBody(pkg: ResolvedPackage) {
  * whose versions are matched locally; undefined where OSV matched the version itself. `complete`
  * is false when the lookup stopped before the last page or failed.
  */
-function matchLocally(pkg: ResolvedPackage, records: RawOsvVulnerability[], complete: boolean) {
-  return needsLocalVersionMatch(pkg.ecosystem)
+function matchLocally(pkg: PackageLookup, records: RawOsvVulnerability[], complete: boolean) {
+  return pkg.version !== null && needsLocalVersionMatch(pkg.ecosystem)
     ? matchVersionLocally(records, pkg, pkg.version, complete)
     : undefined;
 }
@@ -96,18 +93,14 @@ export function invalidEcosystemMessage(ecosystem: string): string {
   return `Ecosystem "${ecosystem}" is not recognized by OSV.`;
 }
 
-function batchQueryRejection(
-  ecosystem: string,
-  detail: string | undefined,
-  original = detail,
-): string {
+function batchQueryRejection(ecosystem: string, detail: string, original = detail): string {
   if (
     detail === 'invalid ecosystem' ||
     detail === 'rpc error: code = InvalidArgument desc = invalid ecosystem'
   ) {
     return `${invalidEcosystemMessage(ecosystem)} ${INVALID_ECOSYSTEM_RECOVERY}`;
   }
-  return original ?? 'Invalid package query.';
+  return original;
 }
 
 /** Default maximum concurrent outbound requests in {@link OsvApiService.queryBatch}. */
@@ -120,12 +113,6 @@ const DEFAULT_BATCH_CONCURRENCY = 10;
  */
 const DEFAULT_MAX_QUERY_PAGES = 10;
 
-/** Maximum retries after the initial request. */
-const MAX_RETRIES = 2;
-
-/** Base delay for exponential backoff. */
-const BASE_DELAY_MS = 500;
-
 /** Bound all query stages below the SDK's default 60-second request deadline. */
 const QUERY_DEADLINE_MS = 50_000;
 
@@ -137,8 +124,7 @@ interface QueryDeadline {
 }
 
 type AdvisoryLookup =
-  | { record: RawOsvVulnerability }
-  | { error: McpError | string; absent: boolean };
+  { record: RawOsvVulnerability } | { error: McpError | string; absent: boolean };
 
 /** State shared by the sequential row reads within one batch results page. */
 export interface BatchPageOperation {
@@ -418,23 +404,15 @@ function toBrief(vuln: OsvPackageVulnerability): BatchVulnBrief {
     aliases: vuln.aliases,
     ...(vuln.upstream === undefined ? {} : { upstream: vuln.upstream }),
     severityLabel: vuln.severityLabel,
+    severitySource: vuln.severitySource,
     ...(vuln.informational === undefined ? {} : { informational: vuln.informational }),
     fixedVersions: vuln.fixedVersions,
   };
 }
 
 // ---------------------------------------------------------------------------
-// HTTP helpers
+// Response validation
 // ---------------------------------------------------------------------------
-
-/** Parse an OSV response body, preserving malformed upstream payloads as typed failures. */
-function parseJson(text: string, url: string): unknown {
-  try {
-    return JSON.parse(text);
-  } catch (error) {
-    throw serviceUnavailable('OSV API returned malformed JSON.', { url }, { cause: error });
-  }
-}
 
 /** Validate a record before normalization reads it; a failure names the advisory. */
 function parseAdvisory(record: unknown, id: string): RawOsvVulnerability {
@@ -481,87 +459,6 @@ function parseQueryPage(data: unknown): {
   return { records, nextToken: page.data.next_page_token || undefined };
 }
 
-/** Fetch and parse JSON with framework timeout, cancellation, status, and retry handling. */
-function requestJson(
-  url: string,
-  init: RequestInit,
-  expectedStatuses: number[],
-  timeoutMs: number,
-  ctx: Context,
-): Promise<{ status: number; data: unknown }> {
-  return withRetry(
-    async () => {
-      ctx.signal.throwIfAborted();
-      try {
-        const response = await fetchWithTimeout(url, timeoutMs, ctx, {
-          ...init,
-          expectedStatuses,
-          signal: ctx.signal,
-        });
-        const text = await response.text();
-        ctx.signal.throwIfAborted();
-        return { status: response.status, data: parseJson(text, url) };
-      } catch (error) {
-        ctx.signal.throwIfAborted();
-        if (!(error instanceof McpError)) throw error;
-        const status = error.data?.status;
-        if (
-          typeof status !== 'number' ||
-          !expectedStatuses.includes(status) ||
-          typeof error.data?.body !== 'string'
-        ) {
-          throw error;
-        }
-        return { status, data: parseJson(error.data.body, url) };
-      }
-    },
-    {
-      operation: 'OsvApiService.requestJson',
-      context: ctx,
-      baseDelayMs: BASE_DELAY_MS,
-      maxRetries: MAX_RETRIES,
-      signal: ctx.signal,
-    },
-  );
-}
-
-/** POST JSON to an OSV endpoint, parse the response body. */
-function postJson(
-  path: string,
-  body: unknown,
-  timeoutMs: number,
-  ctx: Context,
-): Promise<{ status: number; data: unknown }> {
-  const url = `${OSV_BASE_URL}${path}`;
-  return requestJson(
-    url,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify(body),
-    },
-    [400],
-    timeoutMs,
-    ctx,
-  );
-}
-
-/** GET from an OSV endpoint, parse the response body. */
-function getJson(
-  path: string,
-  timeoutMs: number,
-  ctx: Context,
-): Promise<{ status: number; data: unknown }> {
-  const url = `${OSV_BASE_URL}${path}`;
-  return requestJson(
-    url,
-    { method: 'GET', headers: { Accept: 'application/json' } },
-    [404],
-    timeoutMs,
-    ctx,
-  );
-}
-
 // ---------------------------------------------------------------------------
 // Service class
 // ---------------------------------------------------------------------------
@@ -605,7 +502,7 @@ export class OsvApiService {
   }
 
   /**
-   * Query vulnerabilities for a single package+version.
+   * Query one package at a pin or across versions (null).
    * Returns the full vulnerability list or an empty array when none found; each vuln's
    * `fixedVersions` is scoped to the queried package.
    * Throws for network errors; returns { invalid: true } when OSV returns HTTP 400 (invalid ecosystem).
@@ -613,9 +510,9 @@ export class OsvApiService {
   async queryPackage(
     name: string,
     ecosystem: string,
-    version: string,
+    version: string | null,
     ctx: Context,
-    identifier?: ResolvedPackage,
+    identifier?: PackageLookup,
     cursor?: string,
   ): Promise<
     | (QueryFindings<OsvPackageVulnerability> &
@@ -628,12 +525,12 @@ export class OsvApiService {
     const pkg = identifier ?? { name, ecosystem, version };
     const body = packageBody(pkg);
     const continuation = cursor === undefined ? undefined : decodePackageContinuation(pkg, cursor);
-    if (ubuntuMappingRelease(ecosystem) && continuation?.version !== 1) {
+    if (ubuntuMappingRelease(pkg) && continuation?.version !== 1) {
       return this.queryUbuntuPackage(pkg, ctx, continuation);
     }
     if (continuation?.version === 2) throw invalidCursor();
     const query: PackageQuery = { name, ecosystem };
-    // The cursor stays bound to the versioned query while the wire query may omit the version.
+    // Bind the cursor to the requested pin even when local filtering omits it on the wire.
     const result = await this.queryPages(
       wireQueryBody(pkg),
       (record) => record,
@@ -651,7 +548,7 @@ export class OsvApiService {
     };
   }
 
-  private resolveUbuntu(packages: ResolvedPackage[], ctx: Context) {
+  private resolveUbuntu(packages: PackageLookup[], ctx: Context) {
     return resolveUbuntuSources(
       packages,
       (body) => postJson('/v1experimental/ubuntu/binary-to-source', body, this.timeoutMs, ctx),
@@ -660,11 +557,11 @@ export class OsvApiService {
   }
 
   private async ubuntuPackageResolution(
-    pkg: ResolvedPackage,
+    pkg: PackageLookup,
     ctx: Context,
     continuation?: Extract<PackageContinuation, { version: 2 }>,
   ): Promise<UbuntuSourceResolution> {
-    if (!ubuntuMappingRelease(pkg.ecosystem)) throw invalidCursor();
+    if (!ubuntuMappingRelease(pkg)) throw invalidCursor();
     if (
       continuation?.sourceResolutionUnavailable &&
       continuation.sources.length === 1 &&
@@ -692,7 +589,7 @@ export class OsvApiService {
   }
 
   private async queryUbuntuPackage(
-    pkg: ResolvedPackage,
+    pkg: PackageLookup,
     ctx: Context,
     continuation?: Extract<PackageContinuation, { version: 2 }>,
   ) {
@@ -796,12 +693,9 @@ export class OsvApiService {
           deadline.ctx,
         );
         if (status === 400) {
-          const { message } = data as OsvApiError;
-          if (message?.trim().toLowerCase() === 'invalid cursor') throw invalidCursor();
-          return { invalid: true, message: message ?? 'Invalid OSV query.' };
+          if (data.message.toLowerCase() === 'invalid cursor') throw invalidCursor();
+          return { invalid: true, message: data.message };
         }
-        if (status !== 200)
-          throw serviceUnavailable(`OSV API returned HTTP ${status}.`, { status });
         const { records, nextToken } = parseQueryPage(data);
         for (const record of records) vulns.push(normalize(record));
         pageBudget.remaining--;
@@ -835,7 +729,7 @@ export class OsvApiService {
   /** Fetch one advisory and retain the original package matcher for fixes and severity. */
   async getPackageVulnerability(
     id: string,
-    query: ResolvedPackage,
+    query: PackageLookup,
     ctx: Context,
     cursor?: string,
   ): Promise<{ advisory: OsvPackageVulnerability | null } & Partial<UbuntuSourceResolution>> {
@@ -846,7 +740,7 @@ export class OsvApiService {
       const resolution =
         continuation?.version === 2
           ? await this.ubuntuPackageResolution(query, deadline.ctx, continuation)
-          : continuation === undefined && ubuntuMappingRelease(query.ecosystem)
+          : continuation === undefined && ubuntuMappingRelease(query)
             ? await this.ubuntuPackageResolution(query, deadline.ctx)
             : undefined;
       const { status, data } = await getJson(
@@ -963,11 +857,9 @@ export class OsvApiService {
               batchCtx,
             );
             if (status === 400) {
-              row.error = batchQueryRejection(row.pkg.ecosystem, (data as OsvApiError).message);
+              row.error = batchQueryRejection(row.pkg.ecosystem, data.message);
               return;
             }
-            if (status !== 200)
-              throw serviceUnavailable(`OSV API returned HTTP ${status}.`, { status });
             const { records, nextToken } = parseQueryPage(data);
             const ids = records.map((record) => {
               if (!rawRecords.has(record.id)) rawRecords.set(record.id, record);
@@ -1034,13 +926,12 @@ export class OsvApiService {
             batchCtx,
           );
           if (status === 400) {
-            const error = data as OsvApiError;
-            const indexMatch = /^error in query at index (\d+):/.exec(error.message ?? '');
+            const indexMatch = /^error in query at index (\d+):/.exec(data.message);
             const index = indexMatch ? Number(indexMatch[1]) : -1;
             const row = round[index];
             if (indexMatch && row && !recoveredIndex) {
-              const detail = error.message.slice(indexMatch[0].length).trimStart();
-              row.error = batchQueryRejection(row.pkg.ecosystem, detail, error.message);
+              const detail = data.message.slice(indexMatch[0].length).trimStart();
+              row.error = batchQueryRejection(row.pkg.ecosystem, detail, data.message);
               pending = pending.filter((target) => target !== row);
               recoveredIndex = true;
               continue;
@@ -1049,7 +940,7 @@ export class OsvApiService {
             break;
           }
           const parsed = BatchResponseSchema.safeParse(data);
-          if (status !== 200 || !parsed.success || parsed.data.results.length !== round.length) {
+          if (!parsed.success || parsed.data.results.length !== round.length) {
             throw serviceUnavailable('OSV API returned a malformed or misaligned batch response.', {
               status,
             });

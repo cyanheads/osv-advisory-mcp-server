@@ -1,6 +1,6 @@
 # osv-advisory-mcp-server - Directory Structure
 
-Generated on: 2026-12-03 11:17:03
+Generated on: 2026-12-15 00:10:10
 
 ```text
 osv-advisory-mcp-server/
@@ -175,6 +175,7 @@ osv-advisory-mcp-server/
 │   │       ├── ecosystem-catalog.ts
 │   │       ├── local-version-match.ts
 │   │       ├── osv-api-service.ts
+│   │       ├── osv-http.ts
 │   │       ├── package-identifier.ts
 │   │       ├── query-cursor.ts
 │   │       ├── severity.ts
@@ -241,6 +242,7 @@ osv-advisory-mcp-server/
 │   │   ├── local-version-match.test.ts
 │   │   ├── osv-api-service.test.ts
 │   │   ├── osv-gha-hydration.test.ts
+│   │   ├── osv-http.test.ts
 │   │   ├── osv-native-batch.test.ts
 │   │   ├── osv-query-deadline.test.ts
 │   │   └── package-identifier.test.ts
@@ -252,6 +254,7 @@ osv-advisory-mcp-server/
 │       ├── alias-groups.test.ts
 │       ├── inconclusive-result.test.ts
 │       ├── osv-advisory-metadata.test.ts
+│       ├── osv-all-versions.test.ts
 │       ├── osv-continuation.test.ts
 │       ├── osv-get-vulnerability.tool.test.ts
 │       ├── osv-list-ecosystems.tool.test.ts
@@ -288,6 +291,7 @@ osv-advisory-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

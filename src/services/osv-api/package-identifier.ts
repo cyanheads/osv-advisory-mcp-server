@@ -7,6 +7,7 @@ import { PackageURL } from 'packageurl-js';
 import { canonicalEcosystem, NO_SUFFIX_ECOSYSTEMS } from './ecosystem-catalog.js';
 import { isSemver } from './local-version-match.js';
 import { tupleEcosystemSuffix } from './tuple-ecosystem-suffix.js';
+import { ubuntuMappingRelease } from './ubuntu-source-resolution.js';
 
 type TupleIdentifier = { name: string; ecosystem: string; version: string; purl?: never };
 type PurlIdentifier = {
@@ -19,6 +20,10 @@ type PurlIdentifier = {
 /** The two accepted package-version identifiers. */
 export type PackageIdentifier = TupleIdentifier | PurlIdentifier;
 
+type PackageWide = (Omit<TupleIdentifier, 'version'> | Omit<PurlIdentifier, 'version'>) & {
+  version: null;
+};
+
 /** Matcher coordinate plus original PURL and optional native PURL wire identity. */
 export interface ResolvedPackage {
   ecosystem: string;
@@ -30,6 +35,9 @@ export interface ResolvedPackage {
   /** Absent when the effective coordinate must be sent as a tuple. */
   wirePurl?: string;
 }
+
+/** Null selects package-wide matching. Batch identifiers always resolve to exact pins. */
+export type PackageLookup = Omit<ResolvedPackage, 'version'> & { version: string | null };
 
 const ECOSYSTEMS: Record<string, string> = {
   bitnami: 'Bitnami',
@@ -235,7 +243,7 @@ function tupleEcosystem(value: string): string {
 type PurlParts = ReturnType<typeof PackageURL.parseString>;
 
 /** Parse a PURL as packageurl-js reads it: the decoded, untrimmed parts and the normalized PURL. */
-function parsePurl(purl: string) {
+function parsePurl(purl: string, allVersions: boolean) {
   try {
     const parts = PackageURL.parseString(purl);
     // A missing type or name fails the constructor's own required-component check.
@@ -247,7 +255,9 @@ function parsePurl(purl: string) {
     };
   } catch (cause) {
     throw validationError(
-      'Malformed PURL. Provide a complete pkg:type/name@version URL, or a versionless PURL with a separate version.',
+      allVersions
+        ? 'Malformed PURL. Provide a versionless pkg:type/name URL.'
+        : 'Malformed PURL. Provide a complete pkg:type/name@version URL, or a versionless PURL with a separate version.',
       { reason: 'invalid_purl' },
       { cause },
     );
@@ -366,23 +376,43 @@ function mavenName(name: string): string {
 }
 
 /** Resolve the effective query coordinate and retain the caller's original PURL for echoes. */
-export function resolvePackage(input: PackageIdentifier): ResolvedPackage {
-  return input.purl === undefined ? resolveTuple(input) : resolvePurl(input);
+export function resolvePackage(input: PackageIdentifier): ResolvedPackage;
+export function resolvePackage(input: PackageIdentifier | PackageWide): PackageLookup;
+export function resolvePackage(input: PackageIdentifier | PackageWide): PackageLookup {
+  const pkg = input.purl === undefined ? resolveTuple(input) : resolvePurl(input);
+  if (
+    pkg.version === null &&
+    (pkg.ecosystem === 'Debian' ||
+      pkg.ecosystem === 'Ubuntu' ||
+      (pkg.ecosystem.startsWith('Ubuntu:') && !ubuntuMappingRelease(pkg)))
+  ) {
+    throw validationError('Package-wide Ubuntu and Debian queries require a release.', {
+      reason: 'release_required',
+    });
+  }
+  return pkg;
 }
 
-function resolveTuple(input: TupleIdentifier): ResolvedPackage {
+function resolveTuple(
+  input: Omit<TupleIdentifier, 'version'> & { version: string | null },
+): PackageLookup {
   const ecosystem = tupleEcosystem(input.ecosystem);
-  const version = exactVersion(input.version, ecosystem);
+  const version = input.version === null ? null : exactVersion(input.version, ecosystem);
   const name =
     ecosystem === 'Maven' || ecosystem.startsWith('Maven:') ? mavenName(input.name) : input.name;
   return { name, ecosystem, version };
 }
 
 /** A padded PURL resolves exactly as its unpadded form, keeping the caller's PURL for echoes. */
-function resolvePurl(input: PurlIdentifier): ResolvedPackage {
-  const original = parsePurl(input.purl);
+function resolvePurl(input: { purl: string; version?: string | null | undefined }): PackageLookup {
+  const allVersions = input.version === null;
+  const original = parsePurl(input.purl, allVersions);
   const wire = isPadded(input.purl, original.parts) ? trimPadding(input.purl) : input.purl;
-  const { parsed, parts, name: wireName } = wire === input.purl ? original : parsePurl(wire);
+  const {
+    parsed,
+    parts,
+    name: wireName,
+  } = wire === input.purl ? original : parsePurl(wire, allVersions);
   const namespacedType = `${parsed.type}/${parsed.namespace ?? ''}`;
   let ecosystem = Object.hasOwn(ECOSYSTEMS, namespacedType)
     ? ECOSYSTEMS[namespacedType]
@@ -391,11 +421,22 @@ function resolvePurl(input: PurlIdentifier): ResolvedPackage {
       : undefined;
   if (!ecosystem)
     throw validationError(
-      'This PURL type or namespace is not supported by OSV. Use a supported PURL or the name/ecosystem/version tuple.',
+      allVersions
+        ? 'This PURL type or namespace is not supported by OSV. Use a supported PURL or the name/ecosystem tuple.'
+        : 'This PURL type or namespace is not supported by OSV. Use a supported PURL or the name/ecosystem/version tuple.',
       { reason: 'unsupported_purl' },
     );
+  if (allVersions && original.parts[3] !== undefined) {
+    throw validationError('Omit the embedded PURL version with all_versions: true.', {
+      reason: 'invalid_purl_version',
+    });
+  }
   const version = parsed.version ?? input.version;
-  if (!version || (parsed.version !== undefined && input.version !== undefined)) {
+  if (
+    version === undefined ||
+    version === '' ||
+    (parsed.version !== undefined && input.version !== undefined)
+  ) {
     throw validationError(
       'Provide exactly one version: embedded in the PURL or separate, never both or neither.',
       { reason: 'invalid_purl_version' },
@@ -414,8 +455,8 @@ function resolvePurl(input: PurlIdentifier): ResolvedPackage {
     return { name, ecosystem: `Alpine:${alpineBranch(distro ?? '')}`, version, purl: input.purl };
   }
   if (ecosystem === 'Ubuntu' && distro) {
-    const release = /^(?:ubuntu-)?([0-9]{2}\.[0-9]{2})(?:\.[0-9]+)?$/.exec(distro);
-    if (release && release[0] === distro) {
+    const release = /^(?:ubuntu-)?([0-9]{1,2}\.[0-9]{2})(?:\.[0-9]+)?$/.exec(distro);
+    if (release && release[0] === distro && (version === null || release[1]?.length === 5)) {
       return {
         name,
         ecosystem: `Ubuntu:${release[1]}`,
@@ -423,6 +464,9 @@ function resolvePurl(input: PurlIdentifier): ResolvedPackage {
         purl: input.purl,
         embeddedVersion: parsed.version !== undefined,
       };
+    }
+    if (version === null) {
+      return { name, ecosystem: tupleEcosystem(`Ubuntu:${distro}`), version, purl: input.purl };
     }
   }
   if (ecosystem === 'Packagist' && parsed.qualifiers?.repository_url)
@@ -437,8 +481,8 @@ function resolvePurl(input: PurlIdentifier): ResolvedPackage {
       wirePurl = parsed.toString();
     }
   }
-  const normalizedVersion = exactVersion(version, ecosystem);
-  if (parsed.version && normalizedVersion !== version) {
+  const normalizedVersion = version === null ? null : exactVersion(version, ecosystem);
+  if (parsed.version && normalizedVersion !== null && normalizedVersion !== version) {
     parsed.version = normalizedVersion;
     wirePurl = parsed.toString();
   }
@@ -467,11 +511,15 @@ function resolvePurl(input: PurlIdentifier): ResolvedPackage {
 }
 
 /** OSV wire query identity, keeping PURL and separate-version semantics intact. */
-export function packageBody(pkg: ResolvedPackage) {
-  return pkg.wirePurl === undefined
-    ? { package: { name: pkg.name, ecosystem: pkg.ecosystem }, version: pkg.version }
-    : {
-        package: { purl: pkg.wirePurl },
-        ...(pkg.embeddedVersion ? {} : { version: pkg.version }),
-      };
+export function packageBody(pkg: PackageLookup) {
+  const coordinate =
+    pkg.wirePurl === undefined
+      ? { name: pkg.name, ecosystem: pkg.ecosystem }
+      : { purl: pkg.wirePurl };
+  return {
+    package: coordinate,
+    ...(pkg.version === null || (pkg.wirePurl !== undefined && pkg.embeddedVersion)
+      ? {}
+      : { version: pkg.version }),
+  };
 }

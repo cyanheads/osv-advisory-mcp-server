@@ -13,6 +13,17 @@ describe('identifier timing', () => {
       (size: number) => ({ name: `${'a'.repeat(size)}\n:g`, ecosystem: 'Maven', version: '1' }),
       (size: number) => ({ name: 'a\n'.repeat(size / 2), ecosystem: 'Maven', version: '1' }),
       (size: number) => ({ purl: `pkg:apk/alpine/a@1?distro=${'1'.repeat(size)}.1` }),
+      (size: number) => ({ purl: `pkg:deb/ubuntu/a?distro=${'a'.repeat(size)}`, version: null }),
+      (size: number) => ({
+        name: 'a',
+        ecosystem: `Ubuntu:Pro:${'A'.repeat(size)}:22.04:LTS`,
+        version: null,
+      }),
+      (size: number) => ({
+        name: 'a',
+        ecosystem: `Ubuntu:Pro:${'A'.repeat(size)}:22.04:LT`,
+        version: null,
+      }),
     ];
     const measure = (run: () => void) => {
       const start = process.threadCpuUsage();
@@ -27,7 +38,13 @@ describe('identifier timing', () => {
           try {
             resolvePackage(input);
           } catch (error) {
-            expect(error).toMatchObject({ data: { reason: 'invalid_maven_name' } });
+            const reason =
+              'version' in input && input.version === null
+                ? 'purl' in input
+                  ? 'invalid_ecosystem_suffix'
+                  : 'release_required'
+                : 'invalid_maven_name';
+            expect(error).toMatchObject({ data: { reason } });
           }
         };
       };

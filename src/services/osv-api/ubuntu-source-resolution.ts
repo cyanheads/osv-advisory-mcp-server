@@ -4,7 +4,7 @@
  */
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
-import type { PackageQuery } from './affected-match.js';
+import type { PackageLookup } from './package-identifier.js';
 
 const MAX_NAMES_PER_REQUEST = 1000;
 const MappingResponse = z.object({
@@ -12,9 +12,16 @@ const MappingResponse = z.object({
 });
 
 /** Normalize the mapping release only. Advisory lookups keep the original Ubuntu ecosystem. */
-export function ubuntuMappingRelease(ecosystem: string): string | undefined {
-  const release = /^Ubuntu:(?:Pro:)?(\d{2}\.\d{2})(?::LTS)?$/.exec(ecosystem)?.[1];
-  return release === undefined ? undefined : `Ubuntu:${release}`;
+export function ubuntuMappingRelease({ ecosystem, version }: PackageLookup): string | undefined {
+  const match = /^Ubuntu:(?:Pro:)?(?:([A-Za-z][A-Za-z0-9-]*):)?(\d{1,2}\.\d{2})(?::LTS)?$/.exec(
+    ecosystem,
+  );
+  if (!match) return undefined;
+  const [, variant, release] = match;
+  if (variant === 'Pro' || variant === 'LTS') return undefined;
+  // Exact variant and pre-10 lookups retain their direct queries and cursor identities.
+  if (version !== null && (variant || release?.length === 4)) return undefined;
+  return `Ubuntu:${release}`;
 }
 
 /** A query's ordered, distinct target names and whether resolution was available. */
@@ -24,7 +31,7 @@ export type UbuntuSourceResolution = {
 };
 
 /** Map once per release and distinct name. Experimental mapping failures allow scoped fallback. */
-export async function resolveUbuntuSources<T extends PackageQuery>(
+export async function resolveUbuntuSources<T extends PackageLookup>(
   packages: T[],
   post: (body: { ecosystem: string; binary_names: string[] }) => Promise<{
     status: number;
@@ -34,7 +41,7 @@ export async function resolveUbuntuSources<T extends PackageQuery>(
 ): Promise<Map<T, UbuntuSourceResolution | McpError>> {
   const groups = new Map<string, Map<string, T[]>>();
   for (const pkg of packages) {
-    const release = ubuntuMappingRelease(pkg.ecosystem);
+    const release = ubuntuMappingRelease(pkg);
     if (!release) continue;
     let names = groups.get(release);
     if (!names) {

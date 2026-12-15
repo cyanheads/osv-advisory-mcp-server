@@ -1156,6 +1156,7 @@ describe('osvQueryPackage over a real service and stubbed OSV HTTP', () => {
         'ecosystem',
         'version',
         'purl',
+        'all_versions',
         'page',
         'cursor',
       ]);

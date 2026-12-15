@@ -6,7 +6,7 @@
 
 | Name | Description | Key Inputs | Annotations | Errors |
 |:-----|:------------|:-----------|:------------|:-------|
-| `osv_query_package` | Query a package version, retaining package-scoped severity and fixes. | `{name, ecosystem, version}` or `{purl, version?}`; optional `cursor` and `page: {path, offset?, revision?, advisoryId?}` | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: true` | Invalid identifiers, cursors and page requests fail validation; `advisory_not_found` is NotFound |
+| `osv_query_package` | Query one version or list advisories across versions, retaining package-scoped severity and fixes. | Tuple or PURL with one version, or without a version and with `all_versions: true`. Optional `cursor` and `page: {path, offset?, revision?, advisoryId?}` | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: true` | Invalid identifiers, cursors and page requests fail validation. `advisory_not_found` is NotFound |
 | `osv_query_batch` | Audit mixed tuple/PURL identifiers with positional results and package-scoped severity and fixes. | `packages` (1–5,000 identifiers, processing the first 1,000); optional `page: {path, offset?, revision?}` | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: true` | Invalid page requests fail validation; identifier and upstream failures set affected rows' `error`, and a field page under a row whose lookup failed returns that failure; cancellation fails the call |
 | `osv_query_commit` | Query a full Git commit with record-wide severity and GIT range details. | `commit` (40/64 hexadecimal characters); optional `cursor` and `page: {path, offset?, revision?}` | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: true` | `invalid_commit_query`, `invalid_cursor`, `invalid_page_path`, `stale_page_revision` (ValidationError) |
 | `osv_get_vulnerability` | Fetch the full record for one exact OSV advisory ID (`GHSA-…`, `PYSEC-…`, `RUSTSEC-…`, `GO-…`, `DSA-…-1`, `USN-…-1`, `RHSA-…`, `CVE-…`). Returns: summary, details, aliases (CVE IDs), severity, affected packages/ranges, fix versions, CWE IDs, references, credits, record-level `database_specific`. | `id` (one complete OSV advisory ID); optional `page: {path, offset?, revision?}` | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: true` | `vulnerability_not_found` (NotFound); `invalid_page_path`, `stale_page_revision` (ValidationError) |
@@ -35,7 +35,7 @@ Primary audience: developers, DevSecOps engineers, and SREs maintaining dependen
 - Read-only. No authentication. No API key required.
 - No published rate limit — API key not supported. Be respectful; `osv_query_batch` exists precisely to reduce call volume.
 - All endpoints respond with JSON. Error shape: `{ code: number, message: string }` (Google APIs error model).
-- `POST /v1/query` — package+version, PURL, or commit lookup. Returns `{ vulns: [...] }` or `{}` (empty object, not `{ vulns: [] }`) when nothing found. GitHub Actions packages are queried without a version and matched locally under SemVer 2.0 precedence: OSV cannot order that ecosystem, so a versioned query there matches explicit `versions` entries only and never reads range events.
+- `POST /v1/query` — package lookup with or without a version, PURL or commit lookup. Returns `{ vulns: [...] }` or `{}` when nothing matched. The server queries GitHub Actions without a version in both modes. For an exact pin it matches locally under SemVer 2.0 precedence because OSV only checks explicit `versions` entries in a versioned query for this ecosystem. A package-wide query keeps every match.
 - `POST /v1/querybatch` — batch lookup. Returns `{ results: [...] }` where each entry corresponds positionally to the input query. Empty entries are `{}` (no `vulns` key), not `{ vulns: [] }`.
 - `GET /v1/vulns/{id}` — full vuln record. Returns 404 with `{ code: 5, message: "Vulnerability not found" }` for unknown IDs. A 200 echoes the requested ID byte for byte; a 200 whose `id` is missing or differs fails as `ServiceUnavailable` (`OSV could not retrieve advisory <id>.`). IDs match exactly, including case; Debian, Ubuntu, and SUSE IDs carry a revision suffix (`DSA-5678` is 404, `DSA-5678-1` resolves). There is no list or prefix lookup (`GET /v1/vulns/*` is 404).
 - `/v1/vulns POST` (list-by-ecosystem) — **NOT a real endpoint.** Returns `{ code: 404, message: "The current request is not defined by this API." }`. Confirmed by live probe. `osv_list_ecosystems` returns a static list.
@@ -54,7 +54,7 @@ Primary audience: developers, DevSecOps engineers, and SREs maintaining dependen
 |:--------|:------|:--------|
 | `OsvApiService` | OSV.dev REST API v1 (`/v1/query`, `/v1/querybatch`, `/v1/vulns/{id}`) | `osv_query_package`, `osv_query_batch`, `osv_query_commit`, `osv_get_vulnerability` |
 
-Single service, single API. No shared auth state; every call is anonymous HTTP. The service handles fetch + parse + retry. No rate-limit queuing required (no published limit), but exponential backoff on 5xx.
+Each request is anonymous. `osv-http.ts` bounds each attempt across redirects and body reads and retries transient failures with backoff. A query rejection needs the complete HTTP 400 body because a diagnostic excerpt can omit the error message or part of the JSON. The transport validates a nonblank string `message` and an optional integer `code` before handling the rejection. A malformed rejection is an upstream error and the service does not retry it. An advisory GET uses the 404 status alone to identify a missing ID.
 
 ---
 
@@ -75,9 +75,9 @@ Framework env vars (`MCP_TRANSPORT_TYPE`, `MCP_HTTP_PORT`, `STORAGE_PROVIDER_TYP
 
 ## Implementation Order
 
-1. Service setup: `OsvApiService` with `fetchWithTimeout`, retry on 5xx, error body parsing
+1. Service setup with `OsvApiService` and the OSV HTTP transport
 2. `osv_list_ecosystems` — static list, no API call; validates inputs for other tools
-3. `osv_query_package` — single package+version query, normalized output
+3. `osv_query_package` — exact-version and package-wide queries, normalized output
 4. `osv_get_vulnerability` — full record fetch by OSV ID
 5. `osv_query_batch` — batch query with partial-success output
 6. `osv_query_commit` — full Git commit lookup with record-wide normalization
@@ -90,7 +90,7 @@ Each step is independently testable. Steps 3 and 4 can be developed in parallel 
 
 | Noun | Operations | API Endpoint |
 |:-----|:-----------|:-------------|
-| Vulnerability | query-by-package-version, query-by-commit, get-by-id | `POST /v1/query`, `GET /v1/vulns/{id}` |
+| Vulnerability | query-by-package, query-by-package-version, query-by-commit, get-by-id | `POST /v1/query`, `GET /v1/vulns/{id}` |
 | Batch lookup | query-multiple-packages | `POST /v1/querybatch` |
 | Ecosystem | list (static) | — (schema ecosystems OSV.dev accepts, plus `GIT`) |
 
@@ -100,9 +100,11 @@ Each step is independently testable. Steps 3 and 4 can be developed in parallel 
 
 ### Package identity and commit scope
 
-OSV indexes Ubuntu advisories under source names, while installed-package inventories commonly report binary names. Both package tools resolve names through `POST /v1experimental/ubuntu/binary-to-source` for release-qualified Ubuntu inputs. The advisory lookup uses the original version and ecosystem, including Pro or LTS scope. A successful empty mapping falls back to the supplied name. Mapping service unavailability leaves coverage incomplete.
+OSV indexes Ubuntu advisories under source names, while installed-package inventories commonly report binary names. Both package tools resolve names through `POST /v1experimental/ubuntu/binary-to-source` for `Ubuntu:YY.MM` with optional Pro and LTS scope. Package-wide queries also resolve early releases such as `Ubuntu:6.06:LTS` and named variants such as `Ubuntu:Pro:FIPS-updates:22.04:LTS`. Only the numeric release goes to the mapping service. The advisory lookup retains the full ecosystem and the version when supplied. Exact queries on early releases and named variants keep their direct lookup and cursor identity. A successful empty mapping falls back to the supplied name. Mapping service unavailability leaves coverage incomplete.
 
-Package queries accept a name/ecosystem/version tuple or a PURL with exactly one embedded or separate version. `packageurl-js` parses the standard syntax. The OSV adapter derives the coordinate for affected-package matching and echoes the original PURL. npm affected-entry matching and the displayed package name use the decoded name and scope of the effective outbound PURL, including its case. Native PURL dispatch preserves qualifiers and subpaths, and sends an unpadded PURL byte for byte. A PURL whose components carry whitespace padding, literal or percent-encoded, is sent as the caller's string with that padding removed and every other byte kept, because OSV.dev does not trim; the echo keeps the caller's original PURL. An embedded npm/crates.io exact pin can require wire normalization, as can a Debian distro qualifier OSV's PURL parser would read as another release (a `debian-` prefix, a point release, a pre-7 codename or bare major), which is rewritten to `distro=<release>`; qualifiers OSV already resolves keep their wire bytes and cursors. Alpine and numeric Ubuntu releases dispatch as release tuples because native PURL lookup loses the release. Batch rows may mix both forms, and malformed or unsupported identifiers fail their own rows without losing the submitted identity. `osv_query_package` also accepts `package` and `package_name` as input-key aliases for `name`, and `osv_query_batch` accepts `queries` for `packages` (OSV's own `querybatch` body names the list `queries`). These are spellings of input keys, not advisory `aliases`; the advertised schemas list only `name` and `packages`, and sending an alias beside its target fails validation.
+`osv_query_package` defaults to an exact version. Requiring `all_versions: true` to omit it keeps an accidental missing pin from silently widening an audit. A package-wide lookup sends the resolved package alone and keeps any distribution scope. Ubuntu, Alpine and Debian require a release in this mode. Exact queries still accept bare Ubuntu and Debian. Cursor identity includes the scope even when the wire requests coincide, as they do for GitHub Actions. Every package-wide reply, including a field page or empty result, warns that it cannot establish installed-version exposure.
+
+Exact queries accept a name/ecosystem/version tuple or a PURL with exactly one embedded or separate version. `packageurl-js` parses the standard syntax. The OSV adapter derives the coordinate for affected-package matching and echoes the original PURL. npm affected-entry matching and the displayed package name use the decoded name and scope of the effective outbound PURL, including its case. Native PURL dispatch preserves qualifiers and subpaths, and sends an unpadded PURL byte for byte. A PURL whose components carry whitespace padding, literal or percent-encoded, is sent as the caller's string with that padding removed and every other byte kept, because OSV.dev does not trim; the echo keeps the caller's original PURL. An embedded npm/crates.io exact pin can require wire normalization, as can a Debian distro qualifier OSV's PURL parser would read as another release (a `debian-` prefix, a point release, a pre-7 codename or bare major), which is rewritten to `distro=<release>`; qualifiers OSV already resolves keep their wire bytes and cursors. Alpine and numeric Ubuntu releases dispatch as release tuples because native PURL lookup loses the release. Batch rows may mix both forms, and malformed or unsupported identifiers fail their own rows without losing the submitted identity. `osv_query_package` also accepts `package` and `package_name` as input-key aliases for `name`, and `osv_query_batch` accepts `queries` for `packages` (OSV's own `querybatch` body names the list `queries`). These are spellings of input keys, not advisory `aliases`; the advertised schemas list only `name` and `packages`, and sending an alias beside its target fails validation.
 
 The shared ecosystem catalog folds known base names to canonical case before version validation, leaving unknown bases unchanged. A tuple's Debian suffix resolves to its release key by the same mappings as the PURL `distro` qualifier below (`Debian:bookworm` is `Debian:12`), and its Alpine suffix to `v<major>.<minor>` (`Alpine:3.17.3` is `Alpine:v3.17`), the only suffix form OSV.dev's Alpine records write. A suffix on a base that takes none (`npm`, `PyPI`, `crates.io`, `Go`, and the rest of the catalog's `NO_SUFFIX_ECOSYSTEMS`) fails before any request as `invalid_ecosystem`, since OSV.dev matches the whole string and answers it with no results, which would read as clean; exact keys and opaque namespaces retain their bytes. Known unambiguous distribution and stream aliases resolve before lookup. For a known family, a spelling that cannot select a single release or variant returns `invalid_ecosystem_suffix` with an example or the exact alternatives. The bare names `cargo` and `crates` map to `crates.io`, `composer` to `Packagist`, `python` and `pip` to `PyPI`, and `gem` to `RubyGems`, in any case, for both package tools and batch rows; a catalog name always wins, and only a bare name maps, so `cargo:foo` stays an unknown base OSV rejects instead of returning a false clean. Alpine requires a tuple release suffix or PURL qualifier naming a major.minor release: `3.17`, `v3.17`, and `alpine-3.17.3` select `Alpine:v3.17`. A Debian PURL with an explicit distro, or a Debian tuple suffix, requires a release, a point release (a numeric component after a release: `12.4`, `6.0.10`), a codename, or a bare major that names one release, with an optional `debian-` prefix. Releases are numbered as distro-info-data numbers them: those before 7 carry a minor (`etch` is `4.0`, `hamm` is `2.0`), so a bare `4`, `5`, or `6` selects `4.0`, `5.0`, or `6.0`, while `1`, `2`, and `3` each name several releases and are rejected as ambiguous. A numeric Ubuntu qualifier such as `ubuntu-22.04.1` selects `Ubuntu:22.04`. Maven requires `groupId:artifactId`, accepts one unambiguous slash as the separator, and retains repository suffixes. Composer PURLs retain native dispatch while deriving `Packagist` vendor/package matching and optional `repository_url` scope. Indexed and fallback batch ecosystem errors use the single-query recovery guidance without expanding the bounded retry policy.
 
@@ -160,7 +162,7 @@ OSV severity is an array of `{ type, score }` entries — CVSS vectors and Ubunt
 3. The highest score among parseable `CVSS_V3`/`CVSS_V4` vectors, banded 0.1–3.9 `LOW`, 4.0–6.9 `MODERATE`, 7.0–8.9 `HIGH`, 9.0–10.0 `CRITICAL`. A 0.0 score has no band.
 4. Otherwise `null` — never fabricated.
 
-Entries come from the record-level `severity[]`, or when it is empty, from `affected[].severity`: the entries matching the queried package (the `fixedVersions` matcher) in `osv_query_package` and `osv_query_batch`, every entry in `osv_query_commit` and `osv_get_vulnerability`. `severitySource` (`{ type, score, computedScore? }`, `null` without a label) on package/commit vulns and full records names the entry used; `osv_get_vulnerability` also returns each affected package's own `severity`. Batch rows carry the label only, and `summary.worstSeverity` ranks those labels.
+Entries come from the record-level `severity[]` or, when it is empty, from `affected[].severity`. The package and batch tools use the same package matcher as `fixedVersions`. Commit and full-record lookups consider every affected entry. Each finding pairs its label with `severitySource` (`{ type, score, computedScore? }`, null without a label). Batch findings reuse that derivation per row, so two packages sharing one advisory can have different sources without another request. Batch summaries omit raw vectors from `severity[]` and rank the labels in `summary.worstSeverity`. Only CVSS sources include `computedScore`. `osv_get_vulnerability` also returns each affected package's own `severity`.
 
 - **Scored as published, not base-only** — `computedScore` includes the temporal (CVSS 3.x) or threat and environmental (CVSS 4.0) metrics a vector carries, matching the score its publisher states: `CVE-2026-34743`'s `…/E:U` vector scores 1.7 (`LOW`), the CNA's figure; stripping `E:U` would give 6.3. CVSS 3.x environmental metrics are not applied.
 - **A provider label outranks a higher CVSS score** — `UBUNTU-CVE-2025-31115` is `MODERATE` (Ubuntu `medium`) although its CVSS 4.0 vector scores 8.7; `severitySource` makes the basis visible.
@@ -299,9 +301,9 @@ Events:
 
 ### `osv_query_package`
 
-**Description:** Query known vulnerabilities for a single package version across any supported ecosystem. Returns matching OSV advisories with severity (CVSS vectors), CVE aliases, affected version ranges, and the fixed versions listed for the queried package. Use `osv_list_ecosystems` to find canonical ecosystem identifiers.
+**Description** — Check a single version or list advisories across versions. Results include severity, CVE aliases, affected version ranges and the fixes listed for the queried package. Use `osv_list_ecosystems` to find canonical ecosystem identifiers.
 
-**Input:** `{name, ecosystem, version}` or `{purl, version?}`, with optional `cursor` for upstream continuation and `page` for field retrieval. The root schema advertises optional fields and validates their exclusivity. A PURL requires exactly one embedded or separate version and excludes `name` and `ecosystem`.
+**Input** — Use `{name, ecosystem, version}` or a `purl` with one embedded or separate version. For package-wide results, use `{name, ecosystem, all_versions: true}` or `{purl, all_versions: true}` with a versionless PURL. A PURL excludes `name` and `ecosystem`. Preserve the original identifier and scope with `cursor` for upstream continuation and `page` for field retrieval. A cursor from another scope fails as `invalid_cursor` before any OSV request.
 
 Tuple fields and separate versions use `z.string().trim().regex(/\S/, '… must not be blank …')`; batch rows use the same chain. The PURL string is trimmed and parsed by `packageurl-js`; whitespace padding inside its components is removed from the request, as described under Package identity and commit scope.
 
@@ -342,11 +344,11 @@ z.object({
     cweIds: z.array(z.string()).describe('CWE weakness IDs (e.g. ["CWE-79", "CWE-94"]). From database_specific.cwe_ids on GHSA records; empty otherwise.'),
     published: z.string().describe('ISO 8601 timestamp when the advisory was published.'),
     modified: z.string().describe('ISO 8601 timestamp of last modification.'),
-  })).describe('Vulnerabilities matching this package version. Only an empty, complete initial result confirms no known vulnerabilities.'),
+  })).describe('Advisories matching the requested scope. Only a complete initial exact-version lookup can establish that OSV knows of no matches for that version.'),
   queryMeta: z.object({
     package: z.string().describe('Queried package name.'),
     ecosystem: z.string().describe('Queried ecosystem.'),
-    version: z.string().describe('Queried version.'),
+    version: z.string().nullable().describe('Queried version, or null for all_versions.'),
     purl: z.string().optional().describe('Original PURL when used instead of the package tuple.'),
     versionOrderingUnavailable: z.literal(true).optional().describe('An advisory range could not be compared with this version: OSV cannot order GitHub Actions versions, and this one is not full SemVer (a major tag, branch or commit) or a range bound did not parse. Explicit version-list matches are kept. Findings may be incomplete; a result without findings is inconclusive.'),
     vulnCount: z.number().describe('Number of advisories found, counting advisories for one vulnerability separately.'),
@@ -355,7 +357,7 @@ z.object({
 })
 ```
 
-**Errors:** A malformed, mismatched, or upstream-rejected continuation fails as `invalid_cursor`.
+**Errors** — A malformed, mismatched or upstream-rejected continuation fails as `invalid_cursor`. Package-wide Ubuntu and Debian queries without a release fail with `release_required`. Alpine uses `alpine_release_required` in both modes.
 ```ts
 errors: [
   {
@@ -397,6 +399,7 @@ z.object({
       summary: z.string().describe('One-line advisory description.'),
       aliases: z.array(z.string()).describe('CVE IDs and other aliases. Chain to nist-nvd-mcp-server via these IDs for CVSS scores and CISA KEV status.'),
       severityLabel: z.string().nullable().describe('Severity label: "LOW", "MODERATE", "HIGH", "CRITICAL", or null. Same derivation as osv_query_package, scoped to this row\'s package.'),
+      severitySource: /* same shape as osv_query_package */,
       informational: z.string().optional().describe('RustSec informational kind ("unmaintained", "unsound" or "notice") when every affected entry for this row\'s package publishes the same database_specific.informational value. Marks a warning rather than an ordinary vulnerability; an unmaintained crate is replaced rather than upgraded. Absent on ordinary vulnerabilities and on advisories from other databases, including a GHSA advisory for the same notice.'),
       fixedVersions: z.array(z.string()).describe("Every fixed version the advisory lists for this row's package, in record order — one per affected interval, typically one per release line. Excludes other packages' fixes and GIT commits. Empty when the advisory lists no fix for this package."),
       sameAs: z.array(z.string()).optional().describe("IDs of this row's other findings for the same vulnerability, in finding order: they share an ID or alias with this finding, directly or through other findings in the row. upstream and related IDs never join. Absent when no other finding in the row shares one."),
@@ -425,7 +428,7 @@ z.object({
 })
 ```
 
-**Errors:** `invalid_page_path` and `stale_page_revision` describe bounded retrieval failures. A `packages` array outside the advertised size, a blank tuple field, or a blank separate version fails the input schema (`-32602` `invalid_arguments`) before any OSV call. Blank or malformed PURLs become per-row errors.
+**Errors** — A valid row index beyond the submitted array fails with `invalid_page_path` before lookup. The error names the zero-based index and submitted count. Repeat the original array in order or use `osv_query_package` for one package. A row in the unprocessed suffix instead requires a new slice. Malformed pointers and unknown fields also fail with `invalid_page_path`. A changed node fails a revision check with `stale_page_revision`. A `packages` array outside the advertised size, a blank tuple field, or a blank separate version fails the input schema (`-32602` `invalid_arguments`) before any OSV call. Blank or malformed PURLs become per-row errors.
 
 Ecosystems are not checked against a local allowlist: OSV.dev is the authority. Indexed validation recovery preserves original row positions, while repeated or non-indexed rejection uses per-package workers. `results[i].error` identifies failed rows and `summary.errorCount` counts them. A shared advisory detail failure, including a record that fails validation, affects every dependent row, and its field pages return that failure. Malformed native envelopes and exhausted transient failures affect the submitted group; unrelated completed rows remain successful. Cancellation is a tool error, never a completed scan.
 

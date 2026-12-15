@@ -12,6 +12,15 @@ import {
 } from '@/mcp-server/tools/definitions/index.js';
 
 describe('query guidance', () => {
+  it('distinguishes package monitoring from exact checks and withdrawal status', () => {
+    for (const text of [osvQueryPackage.description, readFileSync('src/index.ts', 'utf8')]) {
+      expect(text).toContain('all_versions: true');
+      expect(text).toContain('installed-version exposure');
+      expect(text).toContain('withdrawn');
+    }
+    expect(z.toJSONSchema(osvQueryBatch.input)).not.toHaveProperty('properties.all_versions');
+  });
+
   it('preserves alias chaining to the available NVD capabilities', () => {
     for (const [tool, path] of [
       [osvGetVulnerability, 'properties.aliases.description'],

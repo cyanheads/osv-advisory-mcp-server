@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.6.3-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/osv-advisory-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.4.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/osv-advisory-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/osv-advisory-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.6.3-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/osv-advisory-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/osv-advisory-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/osv-advisory-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -29,13 +29,13 @@
 
 ## Overview
 
-Vulnerability data from OSV.dev, the open-source vulnerability database. Query a package version or Git commit, batch-audit a dependency list or SBOM, and fetch complete advisory records with CVSS severity, CVE aliases, and affected version ranges.
+Check a package version or Git commit against OSV.dev, track advisories across package versions, or audit a dependency list or SBOM. Fetch complete advisory records with CVSS severity, CVE aliases, and affected version ranges.
 
 ### Tools
 
 | Tool | Description |
 |:---|:---|
-| `osv_query_package` | Query a package version by name/ecosystem/version or Package URL (PURL) |
+| `osv_query_package` | Check one version or list advisories across versions by name and ecosystem or Package URL (PURL) |
 | `osv_query_batch` | Audit the first 1,000 package versions in a submission of up to 5,000 |
 | `osv_query_commit` | Query known vulnerabilities for a full Git commit hash |
 | `osv_get_vulnerability` | Fetch the full advisory record for a single OSV vulnerability ID |
@@ -45,23 +45,27 @@ Vulnerability data from OSV.dev, the open-source vulnerability database. Query a
 
 ### `osv_query_package` <sub>tool</sub>
 
-- Provide `name`, `ecosystem`, and `version`, or a `purl` such as `pkg:pypi/jinja2@3.1.4`. Known ecosystem bases normalize case (`pypi` → `PyPI`). Known release spellings resolve to their OSV keys, for example `Debian:bookworm` to `Debian:12`. Use the exact release or stream when a spelling is ambiguous. A suffix on `npm` or `PyPI` fails as `invalid_ecosystem`. A PURL needs exactly one version: embedded in the URL or supplied separately. Versions are exact, never ranges
+- To check an installed version, provide `name`, `ecosystem`, and `version`, or a `purl` such as `pkg:pypi/jinja2@3.1.4`. Give exactly one version, either embedded in the PURL or supplied separately. Use the resolved version from a lockfile
+- To track advisories across versions, use `{"name":"lodash","ecosystem":"npm","all_versions":true}` or `{"purl":"pkg:npm/lodash","all_versions":true}`. Omit the version in both forms. Ubuntu, Alpine and Debian require a release in the ecosystem suffix or PURL `distro`. The result has `queryMeta.version: null` and cannot establish whether an installed version is affected. Track changes by `id` and `modified`. If an ID disappears, check `withdrawn` with `osv_get_vulnerability`
+- Known ecosystem bases normalize case (`pypi` → `PyPI`). Known release spellings resolve to their OSV keys, for example `Debian:bookworm` to `Debian:12`. Use the exact release or stream when a spelling is ambiguous. A suffix on `npm` or `PyPI` fails as `invalid_ecosystem`
 - Alpine needs a release branch, such as `Alpine:v3.17`, `Alpine:3.17.3`, or `distro=alpine-3.17.3` in a PURL. Debian tuples and PURLs accept a release (`12`), a point release (`12.4`), or a codename, with an optional `debian-` prefix (`Debian:bookworm`, `distro=bookworm`). Releases before 7 carry a minor number (`3.1`, `4.0`): a bare `4`, `5`, or `6` selects `4.0`, `5.0`, or `6.0`, and a bare `1`, `2`, or `3` is rejected because it names several releases. Numeric Ubuntu PURL qualifiers such as `distro=ubuntu-22.04.1` select the release `Ubuntu:22.04`
-- For a release-qualified Ubuntu query, supply the installed binary name and version. Both package tools look up the source packages OSV indexes for that release. For example, `libssl3` on `Ubuntu:22.04:LTS` resolves to `openssl`. A fallback lookup covers only the supplied name and marks coverage incomplete. A mapping rate limit or exhausted deadline requires a retry
+- Both package tools resolve Ubuntu binary names to source packages for `Ubuntu:YY.MM`, including Pro and LTS streams. For example, `libssl3` on `Ubuntu:22.04:LTS` resolves to `openssl`. For early releases such as `Ubuntu:6.06:LTS` and named variants such as `Ubuntu:Pro:FIPS-updates:22.04:LTS`, use the source name for exact checks. Package-wide queries also map binaries on those streams. If the mapping service is unavailable, a fallback lookup covers only the supplied name and marks coverage incomplete. A mapping rate limit or exhausted deadline requires a retry
 - Maven needs `groupId:artifactId` (a single `groupId/artifactId` slash normalizes). Composer PURLs map to Packagist; an optional `repository_url` keeps repository scope
 - Unsupported ecosystem-specific constraints fail as `invalid_version`; npm/crates.io exact pins with `=` or `==` normalize to the installed version
-- GitHub Actions versions are matched against advisory ranges here under SemVer 2.0 precedence, because OSV cannot order that ecosystem. A version that is not full SemVer (a major tag, branch, or commit), or a range bound that does not parse, sets `queryMeta.versionOrderingUnavailable`; a result without findings is then inconclusive, and the exact `x.y.z` release is the version to query
+- For exact GitHub Actions queries, the server compares the pin with advisory ranges using SemVer 2.0 precedence because OSV cannot order that ecosystem. A major tag, branch, commit or unparseable range bound sets `queryMeta.versionOrderingUnavailable`. An empty result is then inconclusive. Query the exact `x.y.z` release. Package-wide queries skip the comparison
 - Each advisory carries CVE `aliases`, optional `upstream` IDs, `sameAs` IDs of the other advisories in the result for the same vulnerability, `severityLabel` with its `severitySource`, an optional RustSec `informational` kind (`unmaintained`, `unsound`, or `notice`), the queried package's `fixedVersions`, `affectedRanges`, and `cweIds`. `queryMeta.vulnCount` counts every advisory; `queryMeta.distinctVulnCount` counts advisories that share an ID or alias once
-- `truncated: true` indicates more OSV pages remain. Pass `nextCursor` as `cursor` with the same identifier to continue. Repeat that input cursor alongside `page` when retrieving fields from a resumed reply. An empty initial result confirms no known vulnerabilities when lookup and source resolution completed. An empty terminal resume only confirms exhaustion of the continuation
+- `truncated: true` indicates more OSV pages remain. Pass `nextCursor` as `cursor` with the same identifier and version scope to continue. Repeat that input cursor alongside `page` when retrieving fields from a resumed reply. Only a complete initial lookup with an exact version, successful source resolution and available version ordering can confirm no known matches. An empty terminal resume only confirms exhaustion of the continuation
 - When upgrading from before 0.6.0, restart any Ubuntu PURL query with a numeric distro qualifier by omitting its old cursor. The new query scopes findings to the requested release
 
 ---
 
 ### `osv_query_batch` <sub>tool</sub>
 
-- Submit 1–5,000 `{name, ecosystem, version}` tuples or `{purl, version?}` entries. The call processes the first 1,000. Set `OSV_BATCH_SERVE_OVER_CAP=false` to reject submissions above 1,000
+- Submit 1–5,000 `{name, ecosystem, version}` tuples or `{purl, version?}` entries, each with exactly one version. The call processes the first 1,000. Set `OSV_BATCH_SERVE_OVER_CAP=false` to reject submissions above 1,000
 - `summary.submittedPackages`, `unprocessedCount`, and `nextInputOffset` account for the input. If `nextInputOffset` is set, submit `packages.slice(nextInputOffset)` in a new call and add that offset to its row indices. All outcome counts describe the processed prefix
 - Each row carries `vulnerable`, `vulnCount`, `distinctVulnCount`, `vulns`, `truncated`, and `error`; findings carry `sameAs` and `informational` where they apply. A failure lands in the affected rows' `error` instead of failing the call
+- Each finding pairs `severityLabel` with its package-specific `severitySource`. The source includes the published label, Ubuntu priority or CVSS vector in `score`, plus `computedScore` for CVSS. Both label and source are null when severity is unknown
+- Repeat the entire original `packages` array in the same order with a row page such as `{"path":"/results/2"}`. Index 2 refers to the third submitted package, even if earlier rows had no findings. Use `osv_query_package` to look up one package on its own
 - `summary` totals the scan (`vulnerableCount`, `cleanCount`, `truncatedCount`, `errorCount`, `totalVulns`, `totalDistinctVulns`, `worstSeverity`). Truncated rows never count as clean, nor do rows with Ubuntu source resolution or version ordering unavailable. The whole scan has a 50-second deadline
 - `vulnerableRows`, `informationalOnlyRows`, `errorRows`, and `truncatedRows` in `summary` retain original zero-based indices even when the preview omits those rows. `informationalOnlyRows` lists vulnerable rows whose every finding carries a RustSec `informational` kind and whose check completed; they still count in `vulnerableCount`. A row there never appears in `errorRows` or `truncatedRows`; the other lists can overlap. Retrieve a row with `/results/<index>`
 - `summary.sourceResolutionUnavailableRowRanges` identifies rows checked under their supplied Ubuntu names after a mapping failure. For example, `0,3-5` means rows 0, 3, 4, and 5. Those rows are excluded from `cleanCount`
@@ -100,7 +104,7 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 OSV-specific:
 
 - No API key required — OSV.dev is public and keyless, with no published rate limit
-- `osv_query_batch` finds matching advisory IDs through OSV's `/v1/querybatch`, then fetches each unique advisory once, so batch rows carry the full records (`aliases` included) the batch endpoint omits; requests are capped by `OSV_BATCH_CONCURRENCY`
+- `osv_query_batch` finds matching IDs through OSV's `/v1/querybatch`, fetches each unique advisory once, and returns package-specific summaries with aliases, severity sources and fixes. `OSV_BATCH_CONCURRENCY` limits concurrent requests
 - `bun run check:ecosystems` checks catalog membership against the live schema and API, then scans OSV’s per-ecosystem exports for suffixes the server would reject. This maintenance command requires Python 3 and downloads one archive at a time.
 
 Agent-friendly output:

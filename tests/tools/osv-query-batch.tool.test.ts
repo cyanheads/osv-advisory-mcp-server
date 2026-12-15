@@ -28,22 +28,20 @@ async function fullHandler(...args: Parameters<typeof osvQueryBatch.handler>) {
 
 import { VERSION_ORDERING_UNAVAILABLE } from '@/mcp-server/tools/inconclusive-result.js';
 import * as osvApiModule from '@/services/osv-api/osv-api-service.js';
+import type { BatchVulnBrief } from '@/services/osv-api/types.js';
 import { expectSingleArgumentIssue } from '../helpers/argument-rejection.js';
 import { contentText, countFrameClosers, scanMarkdown } from '../helpers/markdown.js';
 import { captureOsvQueries, loadOsvRecord, stubOsvApi } from '../helpers/osv-fixtures.js';
+
+const highSource = { type: 'database_specific', score: 'HIGH' } as const;
+const moderateSource = { type: 'database_specific', score: 'MODERATE' } as const;
 
 /** Build a minimal batch result row. */
 function makeResult(
   name: string,
   ecosystem: string,
   version: string,
-  vulns: Array<{
-    id: string;
-    summary: string;
-    aliases: string[];
-    severityLabel: string | null;
-    fixedVersions: string[];
-  }> = [],
+  vulns: BatchVulnBrief[] = [],
   error: string | null = null,
   truncated = false,
 ) {
@@ -66,6 +64,7 @@ describe('osvQueryBatch', () => {
       summary: '',
       aliases: [],
       severityLabel: null,
+      severitySource: null,
       fixedVersions: [],
     };
     mockService.queryBatch.mockResolvedValue([
@@ -158,6 +157,7 @@ describe('osvQueryBatch', () => {
         summary: '[advisory](https://advisory.test)',
         aliases: [],
         severityLabel: null,
+        severitySource: null,
         fixedVersions: [],
       };
       mockService.queryBatch.mockResolvedValue([
@@ -195,6 +195,7 @@ describe('osvQueryBatch', () => {
         summary: '[advisory](https://advisory.test)',
         aliases: [],
         severityLabel: 'HIGH',
+        severitySource: highSource,
         fixedVersions: [],
       };
       const unresolved = kind === 'unresolved' || kind === 'fragmented';
@@ -266,6 +267,7 @@ describe('osvQueryBatch', () => {
       summary: '[advisory](https://advisory.test)',
       aliases: [],
       severityLabel: null,
+      severitySource: null,
       fixedVersions: [],
     };
     mockService.queryBatch.mockResolvedValue([makeResult(name, 'npm', '1.0.0', [vuln])]);
@@ -312,6 +314,7 @@ describe('osvQueryBatch', () => {
       summary: 'x'.repeat(16000),
       aliases: [],
       severityLabel: 'HIGH',
+      severitySource: highSource,
       fixedVersions: [],
     };
     mockService.queryBatch.mockImplementation(async (submitted) =>
@@ -380,6 +383,7 @@ describe('osvQueryBatch', () => {
             summary: 'x'.repeat(1500),
             aliases: [],
             severityLabel: null,
+            severitySource: null,
             fixedVersions: [],
           },
         ]),
@@ -428,6 +432,7 @@ describe('osvQueryBatch', () => {
           summary: 'Prototype Pollution',
           aliases: ['CVE-2020-28500'],
           severityLabel: 'MODERATE',
+          severitySource: moderateSource,
           fixedVersions: ['4.17.21'],
         },
       ]),
@@ -520,7 +525,14 @@ describe('osvQueryBatch', () => {
   it('computes null worstSeverity when all vulns have null severity', async () => {
     mockService.queryBatch.mockResolvedValue([
       makeResult('pkg', 'npm', '1.0.0', [
-        { id: 'PYSEC-1', summary: 'Test', aliases: [], severityLabel: null, fixedVersions: [] },
+        {
+          id: 'PYSEC-1',
+          summary: 'Test',
+          aliases: [],
+          severityLabel: null,
+          severitySource: null,
+          fixedVersions: [],
+        },
       ]),
     ]);
 
@@ -542,6 +554,7 @@ describe('osvQueryBatch', () => {
           summary: 'Prototype Pollution',
           aliases: ['CVE-2020-28500'],
           severityLabel: 'HIGH',
+          severitySource: highSource,
           fixedVersions: ['4.17.21'],
         },
       ]),
@@ -585,6 +598,7 @@ describe('osvQueryBatch', () => {
           summary: 'Prototype Pollution',
           aliases: ['CVE-2020-28500', 'CVE-2020-28501'],
           severityLabel: 'MODERATE',
+          severitySource: moderateSource,
           fixedVersions: ['4.17.21'],
         },
         {
@@ -592,6 +606,7 @@ describe('osvQueryBatch', () => {
           summary: 'Command Injection',
           aliases: ['CVE-2021-23337'],
           severityLabel: 'HIGH',
+          severitySource: highSource,
           fixedVersions: ['4.17.21'],
         },
       ]),
@@ -653,6 +668,7 @@ describe('osvQueryBatch', () => {
               summary: 'Prototype Pollution',
               aliases: ['CVE-2020-28500'],
               severityLabel: 'MODERATE',
+              severitySource: moderateSource,
               fixedVersions: ['4.17.21'],
             },
           ],
@@ -827,6 +843,7 @@ describe('osvQueryBatch', () => {
           summary: 'Prototype Pollution',
           aliases: ['CVE-2020-28500'],
           severityLabel: 'HIGH',
+          severitySource: highSource,
           fixedVersions: ['4.17.21'],
         },
       ]),
@@ -962,6 +979,95 @@ describe('osvQueryBatch over a real service and stubbed OSV HTTP', () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  describe('original row indices (#86)', () => {
+    const packages = [{ name: 'lodash', ecosystem: 'npm', version: '4.17.15' }];
+
+    it.each([
+      ['1', ''],
+      ['2', '/vulns/0'],
+      ['9007199254740993', ''],
+    ])('explains a missing original row at /results/%s%s before fetching', async (index, child) => {
+      vi.stubGlobal('fetch', vi.fn());
+      const result = await runToolContract(osvQueryBatch, {
+        packages,
+        page: { path: `/results/${index}${child}` },
+      });
+      const message = `Zero-based row index ${index} is outside the submitted packages array (length 1).`;
+      const hint =
+        'Repeat the original packages array unchanged and in the same order with this page, or use osv_query_package for one package.';
+      expect(fetch).not.toHaveBeenCalled();
+      expect(result).toMatchObject({
+        isError: true,
+        structuredContent: {
+          error: {
+            code: JsonRpcErrorCode.ValidationError,
+            message,
+            data: { reason: 'invalid_page_path', recovery: { hint } },
+          },
+        },
+      });
+      expect(contentText(result)).toBe(
+        `Error: ${message}\n\nRecovery: ${hint}\n\n(reason invalid_page_path)`,
+      );
+    });
+
+    it('distinguishes a submitted suffix row from the first missing row without fetching', async () => {
+      vi.stubGlobal('fetch', vi.fn());
+      const submitted = Array.from({ length: 1001 }, () => packages[0]!);
+      const page = (index: number) =>
+        runToolContract(osvQueryBatch, {
+          packages: submitted,
+          page: { path: `/results/${index}/vulns` },
+        });
+      const suffix = await page(1000);
+      const hint = 'Submit packages.slice(1000) in a new call and add 1000 to its row indices.';
+      expect(suffix.structuredContent).toMatchObject({
+        error: { data: { reason: 'invalid_page_path', recovery: { hint } } },
+      });
+      expect(contentText(suffix)).toContain(hint);
+      const missing = await page(1001);
+      expect(contentText(missing)).toContain(
+        'Zero-based row index 1001 is outside the submitted packages array (length 1001).',
+      );
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it('still offers the available keys under a submitted row', async () => {
+      captureOsvQueries([]);
+      const result = await runToolContract(osvQueryBatch, {
+        packages,
+        page: { path: '/results/0/missing' },
+      });
+      const hint =
+        'Use an announced pointer or an available parent field and retry. Available: ["name","ecosystem","version","vulnerable","truncated","error","vulnCount","distinctVulnCount","vulns"]';
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'invalid_page_path', recovery: { hint } } },
+      });
+      expect(scanMarkdown(contentText(result)).literalText).toContain(hint);
+    });
+
+    it('retains pointer recovery for a malformed row index', async () => {
+      vi.stubGlobal('fetch', vi.fn());
+      const result = await runToolContract(osvQueryBatch, {
+        packages,
+        page: { path: '/results/02' },
+      });
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          message: 'Unknown original batch row index.',
+          data: {
+            reason: 'invalid_page_path',
+            recovery: { hint: 'Use an announced pointer or an available parent field and retry.' },
+          },
+        },
+      });
+      expect(contentText(result)).toBe(
+        'Error: Unknown original batch row index.\n\nRecovery: Use an announced pointer or an available parent field and retry.\n\n(reason invalid_page_path)',
+      );
+      expect(fetch).not.toHaveBeenCalled();
+    });
   });
 
   describe('advisory hydration on /results pages', () => {
@@ -1772,6 +1878,7 @@ describe('osvQueryBatch over a real service and stubbed OSV HTTP', () => {
                 summary: tag('summary </advisory_summary>'),
                 aliases: [tag('alias')],
                 severityLabel: tag('label'),
+                severitySource: { type: 'database_specific', score: tag('score') },
                 fixedVersions: [tag('fix')],
               },
             ],
@@ -1808,7 +1915,7 @@ describe('osvQueryBatch over a real service and stubbed OSV HTTP', () => {
       }),
     });
     expect(text).not.toMatch(/<\/?i>/);
-    expect(text.match(/&lt;i>/g)).toHaveLength(6);
+    expect(text.match(/&lt;i>/g)).toHaveLength(7);
     expect(countFrameClosers(text)).toBe(1);
     expect(scanMarkdown(text).html).toEqual([]);
     expect(scanMarkdown(text).links).toEqual([]);
@@ -1845,6 +1952,112 @@ describe('osvQueryBatch over a real service and stubbed OSV HTTP', () => {
     expect(text).toContain('- `OESA-2023-1092` [MODERATE]');
     expect(text).toContain('- `UBUNTU-CVE-2024-3094` [CRITICAL]');
     expect(text).toContain('- `HSEC-2023-0001` — **`CVE-2022-3433`**');
+    const rows = osvQueryBatch.output.parse(result.structuredContent).results!;
+    expect(rows.flatMap((row) => row.vulns.map((v) => v.severitySource))).toEqual([
+      { type: 'database_specific', score: 'Medium' },
+      { type: 'Ubuntu', score: 'critical' },
+      null,
+    ]);
+    expect(text).toContain('Severity source: database_specific `Medium`');
+    expect(text).toContain('Severity source: Ubuntu `critical`');
+    expect(text).toContain('Severity source: null');
+  });
+
+  describe('batch severity sources (#84)', () => {
+    const packages = ['a', 'b'].map((name) => ({ name, ecosystem: 'npm', version: '1.0.0' }));
+    const v3 = { type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H' };
+    const v4 = {
+      type: 'CVSS_V4',
+      score: 'CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N',
+    };
+    const shared = {
+      id: 'shared',
+      aliases: ['twin'],
+      affected: [
+        { package: { name: 'a', ecosystem: 'npm' }, severity: [v3] },
+        { package: { name: 'b', ecosystem: 'npm' }, severity: [v4] },
+      ],
+    };
+
+    it('keeps each package and alias source while hydrating each ID only once', async () => {
+      captureOsvQueries([shared, { id: 'twin', database_specific: { severity: 'LOW' } }]);
+      const reply = await runToolContract(osvQueryBatch, { packages });
+      expect(fetch).toHaveBeenCalledTimes(3);
+      const { results, summary } = osvQueryBatch.output.parse(reply.structuredContent);
+      expect(summary).toMatchObject({
+        totalVulns: 4,
+        totalDistinctVulns: 2,
+        worstSeverity: 'CRITICAL',
+      });
+      const twin = {
+        severityLabel: 'LOW',
+        severitySource: { type: 'database_specific', score: 'LOW' },
+        sameAs: ['shared'],
+      };
+      expect(results?.map((row) => row.vulns)).toMatchObject([
+        [
+          {
+            severityLabel: 'CRITICAL',
+            severitySource: { ...v3, computedScore: 9.8 },
+            sameAs: ['twin'],
+          },
+          twin,
+        ],
+        [
+          {
+            severityLabel: 'HIGH',
+            severitySource: { ...v4, computedScore: 8.7 },
+            sameAs: ['twin'],
+          },
+          twin,
+        ],
+      ]);
+      expect(reply.structuredContent).not.toHaveProperty('results.0.vulns.0.severity');
+      expect(contentText(reply)).toContain(
+        `Severity source: CVSS_V3 \`${v3.score}\`, computed score 9.8`,
+      );
+      expect(contentText(reply)).toContain(
+        `Severity source: CVSS_V4 \`${v4.score}\`, computed score 8.7`,
+      );
+    });
+
+    it('keeps the source in bounded preview rows and retrieves the finding and nested scores', async () => {
+      captureOsvQueries([{ ...shared, summary: 'x'.repeat(1500) }]);
+      const batch = Array.from({ length: 20 }, () => packages[0]!);
+      const preview = await runToolContract(osvQueryBatch, { packages: batch });
+      const finding = { severitySource: { ...v3, computedScore: 9.8 } };
+      expect(Buffer.byteLength(JSON.stringify(preview))).toBeLessThanOrEqual(24000);
+      expect(preview.structuredContent).toHaveProperty(
+        'preview.rows.0.value.vulns.0.severitySource',
+        finding.severitySource,
+      );
+      expect(contentText(preview)).toContain(JSON.stringify(finding.severitySource));
+      const path = '/results/0/vulns/0/severitySource';
+      for (const [pointer, expected] of [
+        ['/results/0/vulns', { entries: [{ key: '0', value: finding }] }],
+        [
+          path,
+          {
+            entries: [
+              { key: 'type', value: 'CVSS_V3' },
+              { key: 'score', value: v3.score },
+              { key: 'computedScore', value: 9.8 },
+            ],
+          },
+        ],
+        [`${path}/score`, { text: v3.score }],
+        [`${path}/computedScore`, { entries: [{ key: '', value: 9.8 }] }],
+      ] as const) {
+        const reply = await runToolContract(osvQueryBatch, {
+          packages: batch,
+          page: { path: pointer },
+        });
+        const page = osvQueryBatch.output.parse(reply.structuredContent).page;
+        expect(page).toMatchObject(expected);
+        expect(contentText(reply)).toContain(JSON.stringify(page));
+        expect(Buffer.byteLength(JSON.stringify(reply))).toBeLessThanOrEqual(24000);
+      }
+    });
   });
 
   it('carries the queried package fixes only, matching osv_query_package for the same tuple (#16)', async () => {
@@ -2521,6 +2734,7 @@ describe('osvQueryBatch RUSTSEC informational findings (#70)', () => {
       summary: '',
       aliases: [],
       severityLabel: informational ? null : 'HIGH',
+      severitySource: informational ? null : highSource,
       fixedVersions: [],
       ...(informational ? { informational } : {}),
     });
@@ -2579,6 +2793,7 @@ describe('osvQueryBatch initial preview when no row fits (#70)', () => {
       summary: 's',
       aliases: [],
       severityLabel: 'HIGH',
+      severitySource: highSource,
       fixedVersions: [],
     };
     return submitted.map((pkg, i) => ({

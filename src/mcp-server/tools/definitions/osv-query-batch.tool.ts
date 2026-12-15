@@ -43,6 +43,7 @@ import {
   wireMeasure,
 } from '../response-pages.js';
 import { UpstreamIds } from '../upstream-ids.js';
+import { VulnOutputSchema } from './osv-query-package.tool.js';
 
 /** Severity ordering for worstSeverity derivation. */
 const SEVERITY_RANK: Record<string, number> = {
@@ -93,7 +94,7 @@ const PackageInputSchema = z.union([
         });
     })
     .describe(
-      'Exact package tuple. A release-qualified Ubuntu ecosystem resolves binary names to source packages.',
+      'Exact package tuple. Ubuntu:YY.MM, including Pro and LTS, resolves binary names to source packages.',
     ),
   PackagePurlInput.describe('PURL alternative with exactly one version source.'),
 ]);
@@ -123,6 +124,7 @@ const BatchVulnSchema = z.object({
     .describe(
       'Severity label: "LOW", "MODERATE", "HIGH", "CRITICAL", or null. Same derivation as osv_query_package: database_specific.severity, then an Ubuntu priority, then the highest CVSS v3/v4 score, using this row\'s package-level severity entries when the record has none.',
     ),
+  severitySource: VulnOutputSchema.shape.severitySource,
   informational: z
     .string()
     .optional()
@@ -411,6 +413,12 @@ function renderBatch(result: z.infer<typeof BatchOutput>): Array<{ type: 'text';
         if (vuln.sameAs !== undefined) {
           lines.push(`  ${renderAdvisoryIds('Same as', vuln.sameAs).replaceAll('\n', '\n  ')}`);
         }
+        const source = vuln.severitySource;
+        lines.push(
+          source
+            ? `  Severity source: ${source.type} \`${esc(source.score)}\`${source.computedScore === undefined ? '' : `, computed score ${source.computedScore}`}`
+            : '  Severity source: null',
+        );
         if (vuln.summary) {
           lines.push(`  <advisory_summary>${esc(vuln.summary)}</advisory_summary>`);
         }
@@ -493,7 +501,7 @@ export function createOsvQueryBatch(serveOverCap: boolean) {
         .min(1)
         .max(maxSubmitted)
         .describe(
-          'Packages to audit. Release-qualified Ubuntu tuples and PURLs resolve binary names to source packages. One entry per dependency. Positional: result[i] corresponds to packages[i].',
+          'Packages to audit. Ubuntu:YY.MM tuples and numeric Ubuntu PURLs resolve binaries to source packages. Use a source name and release tuple for early releases such as Ubuntu:6.06:LTS and named variants such as Ubuntu:Pro:FIPS-updates:22.04:LTS. One entry per dependency. Positional: result[i] corresponds to packages[i].',
         ),
     }),
     // OSV's own querybatch body names this list `queries`.
@@ -598,11 +606,21 @@ export function createOsvQueryBatch(serveOverCap: boolean) {
       }
       if (input.page?.path.startsWith('/results/')) {
         const match = /^\/results\/(0|[1-9]\d*)(\/.*)?$/.exec(input.page.path);
-        const index = match ? Number(match[1]) : -1;
-        if (!match || index < 0 || index >= input.packages.length)
+        if (!match)
           throw validationError('Unknown original batch row index.', {
             reason: 'invalid_page_path',
           });
+        const index = Number(match[1]);
+        if (index >= submittedPackages)
+          throw validationError(
+            `Zero-based row index ${match[1]} is outside the submitted packages array (length ${submittedPackages}).`,
+            {
+              reason: 'invalid_page_path',
+              recovery: {
+                hint: 'Repeat the original packages array unchanged and in the same order with this page, or use osv_query_package for one package.',
+              },
+            },
+          );
         if (index >= packages.length)
           throw validationError(`This batch row was not processed. ${inputRemainder}`, {
             reason: 'invalid_page_path',

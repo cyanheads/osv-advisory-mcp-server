@@ -48,6 +48,7 @@ describe('batch characterization', () => {
         aliases: ['CVE-shared'],
         summary: 'Shared advisory',
         severityLabel: 'LOW',
+        severitySource: { type: 'Ubuntu', score: 'low' },
         fixedVersions: ['2', '4'],
       },
       {
@@ -55,9 +56,11 @@ describe('batch characterization', () => {
         aliases: ['CVE-shared'],
         summary: 'Shared advisory',
         severityLabel: 'CRITICAL',
+        severitySource: { type: 'Ubuntu', score: 'critical' },
         fixedVersions: ['5'],
       },
     ]);
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 });
 

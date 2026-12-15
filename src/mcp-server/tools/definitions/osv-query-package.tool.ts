@@ -1,5 +1,5 @@
 /**
- * @fileoverview Tool for querying vulnerabilities for a single package version via OSV.dev.
+ * @fileoverview Query OSV.dev advisories for one package at a pin or across versions.
  * @module mcp-server/tools/definitions/osv-query-package
  */
 
@@ -37,7 +37,6 @@ import {
   boundResponse,
   PageInput,
   pageNode,
-  type Retrieval,
   RetrievalOutput,
   renderRetrieval,
   wireMeasure,
@@ -213,7 +212,7 @@ const PackageFullOutput = z.object({
   vulns: z
     .array(PackageAdvisorySchema.describe('One vulnerability record.'))
     .describe(
-      'Vulnerabilities matching this package version. An empty initial result confirms no known vulnerabilities only when truncated is false. An empty terminal resume confirms exhaustion of the continuation.',
+      'Matching advisories. Only a complete initial exact lookup with available source resolution and version ordering can clear a pin. An empty terminal resume confirms exhaustion of the continuation.',
     ),
   truncated: z
     .boolean()
@@ -224,7 +223,7 @@ const PackageFullOutput = z.object({
     .object({
       package: z.string().describe('Queried package name.'),
       ecosystem: z.string().describe('Queried ecosystem.'),
-      version: z.string().describe('Queried version.'),
+      version: z.string().nullable().describe('Queried version, or null for all_versions: true.'),
       purl: z.string().optional().describe('Original PURL when used instead of the package tuple.'),
       sourceNames: z
         .array(z.string())
@@ -251,6 +250,9 @@ const PackageFullOutput = z.object({
     ),
 });
 const PackageOutput = PackageFullOutput.partial().extend(RetrievalOutput.shape);
+const PackageCoordinates = PackageTupleInput.omit({ version: true });
+const ALL_VERSIONS_NOTICE =
+  'Advisories across versions cannot establish whether an installed version is affected. Query an exact version to check exposure. A missing ID does not establish withdrawal. Check withdrawn with osv_get_vulnerability.';
 const SOURCE_RESOLUTION_UNAVAILABLE =
   'Ubuntu source resolution was unavailable. Only the supplied name was checked, so an empty result is inconclusive.';
 
@@ -268,8 +270,9 @@ function renderPackage(
   if (result.vulns === undefined || result.queryMeta === undefined) return retrieval;
   const lines: string[] = [];
   const { queryMeta } = result;
+  const version = queryMeta.version === null ? 'all versions' : callerCode(queryMeta.version);
   lines.push(
-    `**Package:** ${callerCode(queryMeta.package)} @ ${callerCode(queryMeta.version)} (${escapeMarkdownInline(queryMeta.ecosystem)}) — ${queryMeta.vulnCount} vuln(s)\n`,
+    `**Package:** ${callerCode(queryMeta.package)} @ ${version} (${escapeMarkdownInline(queryMeta.ecosystem)}) — ${queryMeta.vulnCount} vuln(s)\n`,
   );
   lines.push(`**Distinct vulnerabilities:** ${queryMeta.distinctVulnCount}`);
   if (queryMeta.purl !== undefined) lines.push(`**PURL:** ${escapeMarkdownInline(queryMeta.purl)}`);
@@ -282,7 +285,10 @@ function renderPackage(
   if (queryMeta.versionOrderingUnavailable) lines.push(VERSION_ORDERING_UNAVAILABLE);
 
   if (result.vulns.length === 0) {
-    if (!result.continuationExhausted && (result.truncated || !isInconclusive(queryMeta)))
+    if (
+      !result.continuationExhausted &&
+      (result.truncated || (queryMeta.version !== null && !isInconclusive(queryMeta)))
+    )
       lines.push(
         result.truncated
           ? '⚠️ **Results truncated** — additional OSV pages remain. Continue with nextCursor.'
@@ -376,7 +382,7 @@ const PackagePageInput = PageInput.extend({
 
 export const osvQueryPackage = tool('osv_query_package', {
   description:
-    'Query known vulnerabilities for a single package version using {name, ecosystem, version} or {purl, version?}; supply exactly one embedded or separate version. Release-qualified Ubuntu names are resolved to the source packages OSV indexes. Returns all matching OSV advisories with severity (CVSS vectors), CVE aliases, affected version ranges, and the fixed versions listed for the queried package. Find canonical ecosystem names and the Alpine release format in osv_list_ecosystems. Known base names are case-insensitive. Recognized tuple suffix aliases resolve to their release or variant, such as Ubuntu:jammy to Ubuntu:22.04:LTS. Bases such as npm, PyPI, and crates.io take no suffix. For overflow, repeat the original input with page: overflow.page. Continue the same path with offset: page.nextOffset and revision: page.revision until nextOffset is null. Retrieve each entries[].deferred.path separately at offset zero without a revision. Do not pass the output page object as input. Set page.advisoryId to an announced ID to fetch its fields with fixes and severity for the queried package; retain advisoryId on subsequent pages. Pages are fresh lookups; restart a changed node without a revision. Transmission overflow and upstream truncated are separate; neither confirms clean.',
+    'Query an exact version by {name, ecosystem, version} or {purl, version?} with one embedded or separate version. To monitor advisories across versions, set all_versions: true and omit both versions. Ubuntu, Debian and Alpine then require a release in the ecosystem suffix or PURL distro. Package-wide results cannot establish installed-version exposure. Check withdrawn on missing IDs with osv_get_vulnerability. Ubuntu binary names resolve to source packages for Ubuntu:YY.MM, including Pro and LTS. On early releases such as Ubuntu:6.06:LTS and named variants such as Ubuntu:Pro:FIPS-updates:22.04:LTS, only package-wide lookups map binaries. Use a source name and release tuple for exact checks there. Returns all matching OSV advisories with severity (CVSS vectors), CVE aliases, affected version ranges, and the fixed versions listed for the queried package. Find canonical ecosystem names and the Alpine release format in osv_list_ecosystems. Known base names are case-insensitive. Recognized tuple suffix aliases resolve to their release or variant, such as Ubuntu:jammy to Ubuntu:22.04:LTS. Bases such as npm, PyPI, and crates.io take no suffix. For overflow, repeat the original input with page: overflow.page. Continue the same path with offset: page.nextOffset and revision: page.revision until nextOffset is null. Retrieve each entries[].deferred.path separately at offset zero without a revision. Do not pass the output page object as input. Set page.advisoryId to an announced ID to fetch its fields with fixes and severity for the queried package; retain advisoryId on subsequent pages. Pages are fresh lookups; restart a changed node without a revision. Transmission overflow and upstream truncated are separate; neither confirms clean.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z
@@ -385,12 +391,24 @@ export const osvQueryPackage = tool('osv_query_package', {
       purl: PackagePurlInput.shape.purl
         .optional()
         .describe(
-          'PURL alternative to name and ecosystem; supply one embedded or separate version.',
+          'PURL alternative to name and ecosystem. Supply one embedded or separate version unless all_versions is true.',
+        ),
+      all_versions: z
+        .boolean()
+        .optional()
+        .describe(
+          'Set true to monitor advisories across versions. Omit embedded and separate versions. Defaults to false for exact checks.',
         ),
       page: PackagePageInput,
       cursor: CursorInput,
     })
     .superRefine((input, ctx) => {
+      if (input.all_versions && input.version !== undefined)
+        ctx.addIssue({
+          code: 'custom',
+          path: ['version'],
+          message: 'Omit version with all_versions: true, or omit all_versions to check a pin.',
+        });
       if (input.purl !== undefined) {
         if (input.name !== undefined || input.ecosystem !== undefined)
           ctx.addIssue({
@@ -399,13 +417,20 @@ export const osvQueryPackage = tool('osv_query_package', {
             message: 'Provide purl or name/ecosystem, never both.',
           });
       } else {
-        for (const field of ['name', 'ecosystem', 'version'] as const)
+        for (const field of ['name', 'ecosystem'] as const)
           if (input[field] === undefined)
             ctx.addIssue({
               code: 'custom',
               path: [field],
               message: `Provide ${field} for a tuple query, or use purl.`,
             });
+        if (!input.all_versions && input.version === undefined)
+          ctx.addIssue({
+            code: 'custom',
+            path: ['version'],
+            message:
+              'Provide version for a tuple query, use purl, or set all_versions: true to monitor the package.',
+          });
       }
     }),
   inputAliases: { package: 'name', package_name: 'name' },
@@ -417,7 +442,7 @@ export const osvQueryPackage = tool('osv_query_package', {
       .string()
       .optional()
       .describe(
-        'Present on the clean path — confirms no known vulnerabilities for the queried package.',
+        'Scope of package-wide results, an Ubuntu mapping warning, or the status of an empty exact query.',
       ),
     effectiveQuery: z
       .string()
@@ -449,22 +474,31 @@ export const osvQueryPackage = tool('osv_query_package', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'The PURL is malformed.',
       recovery:
-        'Provide a complete pkg:type/name@version URL or a versionless PURL and separate version.',
+        'Provide a valid pkg:type/name URL. Include one embedded or separate version unless all_versions is true.',
       thrownBy: 'service',
     },
     {
       reason: 'unsupported_purl',
       code: JsonRpcErrorCode.ValidationError,
       when: 'OSV does not support this PURL type or namespace.',
-      recovery: 'Use a supported PURL or provide the name, ecosystem and version tuple.',
+      recovery:
+        'Use a supported PURL or provide name and ecosystem. Include a version unless all_versions is true.',
       thrownBy: 'service',
     },
     {
       reason: 'invalid_purl_version',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Both or neither version sources were supplied.',
+      when: 'An exact PURL query lacks a single pin, or a package-wide PURL embeds one.',
       recovery:
-        'Supply exactly one version, embedded in the PURL or as the separate version field.',
+        'Supply exactly one version, embedded in the PURL or as the separate version field. For all_versions: true, omit both.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'release_required',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'An all_versions query names Ubuntu or Debian without a release.',
+      recovery:
+        'Specify a release in the tuple ecosystem (Ubuntu:22.04 or Debian:12) or PURL distro qualifier.',
       thrownBy: 'service',
     },
     {
@@ -531,49 +565,55 @@ export const osvQueryPackage = tool('osv_query_package', {
   ],
 
   async handler(request, ctx) {
-    const resolved = resolvePackage(
+    const input = resolvePackage(
       request.purl !== undefined
-        ? { purl: request.purl, version: request.version }
-        : PackageTupleInput.parse({
-            name: request.name,
-            ecosystem: request.ecosystem,
-            version: request.version,
-          }),
+        ? { purl: request.purl, version: request.all_versions ? null : request.version }
+        : request.all_versions
+          ? { ...PackageCoordinates.parse(request), version: null }
+          : PackageTupleInput.parse(request),
     );
-    const input = { ...resolved, page: request.page };
     ctx.log.info('OSV query', {
       name: input.name,
       ecosystem: input.ecosystem,
       version: input.version,
     });
     const service = getOsvApiService();
-    if (input.page?.advisoryId) {
+    if (request.page?.advisoryId) {
       const { advisory, sourceResolutionUnavailable } = await service.getPackageVulnerability(
-        input.page.advisoryId,
-        resolved,
+        request.page.advisoryId,
+        input,
         ctx,
         request.cursor,
       );
       if (!advisory) throw ctx.fail('advisory_not_found');
-      if (sourceResolutionUnavailable) ctx.enrich.notice(SOURCE_RESOLUTION_UNAVAILABLE);
-      return pageNode(projectAdvisory(advisory), input.page, measurePackage);
+      const notice = scopeNotice(input.version, sourceResolutionUnavailable);
+      if (notice) ctx.enrich.notice(notice);
+      return pageNode(
+        projectAdvisory(advisory),
+        request.page,
+        measurePackage(notice ? { notice } : {}),
+      );
     }
-    const result =
-      request.cursor !== undefined
-        ? await service.queryPackage(
-            input.name,
-            input.ecosystem,
-            input.version,
-            ctx,
-            resolved,
-            request.cursor,
-          )
-        : input.purl === undefined
-          ? await service.queryPackage(input.name, input.ecosystem, input.version, ctx)
-          : await service.queryPackage(input.name, input.ecosystem, input.version, ctx, resolved);
+    const result = await service.queryPackage(
+      input.name,
+      input.ecosystem,
+      input.version,
+      ctx,
+      input,
+      request.cursor,
+    );
 
     if (result.invalid) {
-      if (input.purl !== undefined) throw ctx.fail('invalid_purl_query', result.message);
+      if (input.purl !== undefined) {
+        if (input.version === null) {
+          throw ctx.fail('invalid_purl_query', result.message, {
+            recovery: {
+              hint: 'Check the versionless PURL or use a name and ecosystem tuple. Keep all_versions: true.',
+            },
+          });
+        }
+        throw ctx.fail('invalid_purl_query', result.message);
+      }
       throw ctx.fail('invalid_ecosystem', invalidEcosystemMessage(input.ecosystem));
     }
 
@@ -585,12 +625,16 @@ export const osvQueryPackage = tool('osv_query_package', {
     const enrichment: { notice?: string; effectiveQuery?: string } = {};
     const exhausted =
       request.cursor !== undefined && !result.truncated && result.vulns.length === 0;
-    if (result.vulns.length === 0 && !exhausted && !isInconclusive(result)) {
+    if (input.version === null) {
+      enrichment.notice = scopeNotice(null, result.sourceResolutionUnavailable);
+      ctx.enrich.notice(enrichment.notice);
+    } else if (result.vulns.length === 0 && !exhausted && !isInconclusive(result)) {
       // A truncated empty page is NOT a clean result — never emit the false-clean notice.
+      const query = `${input.name}@${input.version} (${input.ecosystem})`;
       enrichment.notice = result.truncated
-        ? `Results for ${input.name}@${input.version} (${input.ecosystem}) are INCOMPLETE. More OSV pages remain. Continue with nextCursor.`
-        : `No known vulnerabilities for ${input.name}@${input.version} (${input.ecosystem}).`;
-      enrichment.effectiveQuery = `${input.name}@${input.version} (${input.ecosystem})`;
+        ? `Results for ${query} are INCOMPLETE. More OSV pages remain. Continue with nextCursor.`
+        : `No known vulnerabilities for ${query}.`;
+      enrichment.effectiveQuery = query;
     }
 
     // Grouped over the whole result, so a /vulns field page carries the same sameAs values.
@@ -620,11 +664,17 @@ export const osvQueryPackage = tool('osv_query_package', {
           ? { continuationExhausted: true as const }
           : {}
         : { nextCursor: result.nextCursor, truncated: true };
-    if (input.page)
-      return pageNode({ ...full, ...enrichment }, input.page, measurePackage, retained);
+    const source = input.version === null ? full : { ...full, ...enrichment };
+    if (request.page)
+      return pageNode(
+        source,
+        request.page,
+        measurePackage(input.version === null ? enrichment : {}),
+        retained,
+      );
     const shaped = boundResponse(
       full,
-      (value) => measurePackage(value, enrichment),
+      measurePackage(enrichment),
       {
         vulns: full.vulns.map((v) => ({
           id: v.id,
@@ -639,9 +689,9 @@ export const osvQueryPackage = tool('osv_query_package', {
         queryMeta: full.queryMeta,
       },
       retained,
-      { ...full, ...enrichment },
+      source,
     );
-    if (!('overflow' in shaped)) {
+    if (input.version !== null && !('overflow' in shaped)) {
       if (enrichment.notice !== undefined) ctx.enrich.notice(enrichment.notice);
       if (enrichment.effectiveQuery !== undefined) ctx.enrich.echo(enrichment.effectiveQuery);
     }
@@ -652,8 +702,13 @@ export const osvQueryPackage = tool('osv_query_package', {
   enrichmentTrailer: { notice: { render: renderCallerNotice } },
 });
 
-const measurePackage: (
-  value: Retrieval & Record<string, unknown>,
-  enrichment?: { notice?: string; effectiveQuery?: string },
-) => number = (value, enrichment) =>
-  wireMeasure((v) => renderPackage(PackageOutput.parse(v)), enrichment, renderCallerNotice)(value);
+function scopeNotice(version: string | null, unavailable?: true) {
+  if (version !== null) return unavailable ? SOURCE_RESOLUTION_UNAVAILABLE : '';
+  return unavailable
+    ? `${ALL_VERSIONS_NOTICE} ${SOURCE_RESOLUTION_UNAVAILABLE}`
+    : ALL_VERSIONS_NOTICE;
+}
+
+function measurePackage(enrichment: { notice?: string; effectiveQuery?: string }) {
+  return wireMeasure((v) => renderPackage(PackageOutput.parse(v)), enrichment, renderCallerNotice);
+}

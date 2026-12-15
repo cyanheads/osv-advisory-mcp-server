@@ -152,12 +152,6 @@ export type RawOsvPackage = z.infer<typeof RawOsvPackageSchema>;
 export type RawOsvAffected = z.infer<typeof RawOsvAffectedSchema>;
 export type RawOsvVulnerability = z.infer<typeof RawOsvVulnerabilitySchema>;
 
-/** Google API error body. */
-export interface OsvApiError {
-  code: number;
-  message: string;
-}
-
 // ---------------------------------------------------------------------------
 // Normalized output shapes
 // ---------------------------------------------------------------------------
@@ -293,6 +287,7 @@ export interface BatchVulnBrief {
   /** See {@link OsvPackageVulnerability.informational}. */
   informational?: string;
   severityLabel: string | null;
+  severitySource: OsvSeveritySource | null;
   summary: string;
   upstream?: string[];
 }
