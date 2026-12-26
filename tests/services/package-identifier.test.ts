@@ -135,6 +135,22 @@ describe('OSV wire package coordinates', () => {
     },
   );
 
+  it.each([
+    ['ubuntu-6.06', 'Ubuntu:6.06'],
+    ['6.06', 'Ubuntu:6.06'],
+    ['ubuntu-8.04', 'Ubuntu:8.04'],
+    ['8.04.4', 'Ubuntu:8.04'],
+  ])('scopes exact pre-10 Ubuntu distro %s to its release tuple (#89)', (distro, ecosystem) => {
+    const purl = `pkg:deb/ubuntu/libssl0.9.8@0.9.8g-4ubuntu3?distro=${distro}`;
+    const resolved = resolvePackage({ purl });
+    expect(resolved.purl).toBe(purl);
+    expect(resolved.wirePurl).toBeUndefined();
+    expect(packageBody(resolved)).toEqual({
+      package: { name: 'libssl0.9.8', ecosystem },
+      version: '0.9.8g-4ubuntu3',
+    });
+  });
+
   it.each(['debian-12', 'debian-bookworm'])('normalizes Debian distro %s on the wire', (distro) => {
     const purl = `pkg:deb/debian/openssl@3.0.8-1?arch=source&distro=${distro}`;
     const resolved = resolvePackage({ purl });
@@ -368,6 +384,103 @@ describe('tuple ecosystem suffixes', () => {
       package: { name: 'openssl', ecosystem: resolved },
       version: '1',
     });
+  });
+
+  it.each([
+    'Ubuntu:16.04',
+    'Ubuntu:22.04',
+    'Ubuntu:24.10',
+    'Ubuntu:25.10',
+    'Ubuntu:Pro:25.10',
+    'Ubuntu:44.04',
+    'Ubuntu:44.04:LTS',
+    'Ubuntu:Pro:44.04',
+    'Ubuntu:Pro:44.04:LTS',
+  ])(
+    'characterization: preserves bare, non-LTS, and unknown future Ubuntu key %s without unverified flag',
+    (ecosystem) => {
+      const resolved = resolvePackage(tuple(ecosystem));
+      expect(packageBody(resolved)).toEqual({
+        package: { name: 'openssl', ecosystem },
+        version: '1',
+      });
+      expect(resolved).not.toHaveProperty('unverifiedEcosystemSuffix');
+    },
+  );
+
+  it.each([
+    ['Ubuntu:Pro:16.04', 'Ubuntu:Pro:16.04:LTS'],
+    ['Ubuntu:pro:16.04', 'Ubuntu:Pro:16.04:LTS'],
+    ['Ubuntu:Pro:22.04', 'Ubuntu:Pro:22.04:LTS'],
+    ['Ubuntu:Pro:FIPS:16.04', 'Ubuntu:Pro:FIPS:16.04:LTS'],
+    ['Ubuntu:pro:fips:18.04', 'Ubuntu:Pro:FIPS:18.04:LTS'],
+    ['Ubuntu:Pro:FIPS-updates:16.04', 'Ubuntu:Pro:FIPS-updates:16.04:LTS'],
+    ['Ubuntu:pro:fips-updates:16.04', 'Ubuntu:Pro:FIPS-updates:16.04:LTS'],
+    ['Ubuntu:Pro:FIPS-preview:22.04', 'Ubuntu:Pro:FIPS-preview:22.04:LTS'],
+    ['Ubuntu:Pro:Realtime:22.04', 'Ubuntu:Pro:Realtime:22.04:LTS'],
+    ['Ubuntu:pro:realtime:22.04:lts', 'Ubuntu:Pro:Realtime:22.04:LTS'],
+    ['Ubuntu:Nvidia-BlueField:24.04', 'Ubuntu:Nvidia-BlueField:24.04:LTS'],
+    ['Ubuntu:nvidia-bluefield:24.04', 'Ubuntu:Nvidia-BlueField:24.04:LTS'],
+    ['Ubuntu:Pro:FIPS-updates:24.10', 'Ubuntu:Pro:FIPS-updates:24.10'],
+    ['Ubuntu:Pro:FIPS-updates:44.04', 'Ubuntu:Pro:FIPS-updates:44.04'],
+    ['Ubuntu:Pro:FIPS-updates:44.04:LTS', 'Ubuntu:Pro:FIPS-updates:44.04:LTS'],
+  ])(
+    'completes verified Ubuntu stream %s to %s without unverified flag (#88)',
+    (ecosystem, expected) => {
+      const resolved = resolvePackage(tuple(ecosystem));
+      expect(packageBody(resolved)).toEqual({
+        package: { name: 'openssl', ecosystem: expected },
+        version: '1',
+      });
+      expect(resolved).not.toHaveProperty('unverifiedEcosystemSuffix');
+    },
+  );
+
+  it.each([
+    ['Ubuntu:ESM:16.04', 'Ubuntu:ESM:16.04'],
+    ['Ubuntu:ESM:16.04:LTS', 'Ubuntu:ESM:16.04:LTS'],
+    ['Ubuntu:Custom:22.04:LTS', 'Ubuntu:Custom:22.04:LTS'],
+    ['Ubuntu:Pro:Custom:22.04', 'Ubuntu:Pro:Custom:22.04'],
+    ['Ubuntu:Pro:Custom:22.04:LTS', 'Ubuntu:Pro:Custom:22.04:LTS'],
+  ])(
+    'preserves syntactically valid unverified Ubuntu stream %s and marks it unverified (#88)',
+    (ecosystem, expected) => {
+      const resolved = resolvePackage(tuple(ecosystem));
+      expect(packageBody(resolved)).toEqual({
+        package: { name: 'openssl', ecosystem: expected },
+        version: '1',
+      });
+      expect(resolved).toMatchObject({ unverifiedEcosystemSuffix: true });
+      const distro = ecosystem.slice('Ubuntu:'.length);
+      const purlWide = resolvePackage({
+        purl: `pkg:deb/ubuntu/openssl?distro=${encodeURIComponent(distro)}`,
+        version: null,
+      });
+      expect(purlWide).toMatchObject({ ecosystem: expected, unverifiedEcosystemSuffix: true });
+    },
+  );
+
+  it.each([
+    ['Ubuntu:LTS:22.04', 'Ubuntu:22.04:LTS'],
+    ['Ubuntu:Pro:LTS:22.04', 'Ubuntu:Pro:22.04:LTS'],
+    ['Ubuntu:Pro:Pro:22.04:LTS', 'Ubuntu:Pro:22.04:LTS'],
+    ['Ubuntu:xenial:Pro', 'Ubuntu:Pro:16.04:LTS'],
+    ['Ubuntu:22.04:LTS:extra', 'Ubuntu:22.04:LTS'],
+    ['Ubuntu:22.04:extra', 'Ubuntu:22.04'],
+    ['Ubuntu:Pro:22.04:LTS:extra', 'Ubuntu:Pro:22.04:LTS'],
+    ['Ubuntu:Pro::22.04', 'Ubuntu:Pro:22.04:LTS'],
+    ['Ubuntu:Pro:FIPS:22.04:', 'Ubuntu:Pro:FIPS:22.04:LTS'],
+    ['Ubuntu:Pro:FIPS-updates', 'Ubuntu:Pro:FIPS-updates:22.04:LTS'],
+    ['Ubuntu:Pro:FIPS:22.4', 'Ubuntu:Pro:FIPS:22.04:LTS'],
+    ['Ubuntu:Pro:FIPS-updates:24.10:LTS', 'Ubuntu:Pro:FIPS-updates:24.10'],
+    ['Ubuntu:ESM:24.10:LTS', 'Ubuntu:ESM:24.10'],
+  ])('rejects malformed Ubuntu suffix %s naming %s (#88)', (ecosystem, canonical) => {
+    expect(() => resolvePackage(tuple(ecosystem))).toThrow(
+      expect.objectContaining({
+        message: expect.stringContaining(canonical),
+        data: { reason: 'invalid_ecosystem_suffix' },
+      }),
+    );
   });
 
   it.each([

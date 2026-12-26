@@ -29,6 +29,8 @@ import {
 } from '../continuation-fields.js';
 import {
   isInconclusive,
+  UNVERIFIED_ECOSYSTEM_SUFFIX,
+  UnverifiedEcosystemSuffixField,
   VERSION_ORDERING_UNAVAILABLE,
   VersionOrderingUnavailableField,
 } from '../inconclusive-result.js';
@@ -233,6 +235,7 @@ const PackageFullOutput = z.object({
         .literal(true)
         .optional()
         .describe('The Ubuntu mapping was unavailable and only the supplied name was queried.'),
+      unverifiedEcosystemSuffix: UnverifiedEcosystemSuffixField,
       versionOrderingUnavailable: VersionOrderingUnavailableField,
       vulnCount: z
         .number()
@@ -282,6 +285,7 @@ function renderPackage(
     );
   }
   if (queryMeta.sourceResolutionUnavailable) lines.push(SOURCE_RESOLUTION_UNAVAILABLE);
+  if (queryMeta.unverifiedEcosystemSuffix) lines.push(UNVERIFIED_ECOSYSTEM_SUFFIX);
   if (queryMeta.versionOrderingUnavailable) lines.push(VERSION_ORDERING_UNAVAILABLE);
 
   if (result.vulns.length === 0) {
@@ -382,7 +386,7 @@ const PackagePageInput = PageInput.extend({
 
 export const osvQueryPackage = tool('osv_query_package', {
   description:
-    'Query an exact version by {name, ecosystem, version} or {purl, version?} with one embedded or separate version. To monitor advisories across versions, set all_versions: true and omit both versions. Ubuntu, Debian and Alpine then require a release in the ecosystem suffix or PURL distro. Package-wide results cannot establish installed-version exposure. Check withdrawn on missing IDs with osv_get_vulnerability. Ubuntu binary names resolve to source packages for Ubuntu:YY.MM, including Pro and LTS. On early releases such as Ubuntu:6.06:LTS and named variants such as Ubuntu:Pro:FIPS-updates:22.04:LTS, only package-wide lookups map binaries. Use a source name and release tuple for exact checks there. Returns all matching OSV advisories with severity (CVSS vectors), CVE aliases, affected version ranges, and the fixed versions listed for the queried package. Find canonical ecosystem names and the Alpine release format in osv_list_ecosystems. Known base names are case-insensitive. Recognized tuple suffix aliases resolve to their release or variant, such as Ubuntu:jammy to Ubuntu:22.04:LTS. Bases such as npm, PyPI, and crates.io take no suffix. For overflow, repeat the original input with page: overflow.page. Continue the same path with offset: page.nextOffset and revision: page.revision until nextOffset is null. Retrieve each entries[].deferred.path separately at offset zero without a revision. Do not pass the output page object as input. Set page.advisoryId to an announced ID to fetch its fields with fixes and severity for the queried package; retain advisoryId on subsequent pages. Pages are fresh lookups; restart a changed node without a revision. Transmission overflow and upstream truncated are separate; neither confirms clean.',
+    'Query an exact version by {name, ecosystem, version} or {purl, version?} with one embedded or separate version. To monitor advisories across versions, set all_versions: true and omit both versions. Ubuntu, Debian and Alpine then require a release in the ecosystem suffix or PURL distro. Package-wide results cannot establish installed-version exposure. Check withdrawn on missing IDs with osv_get_vulnerability. Ubuntu binary names resolve to source packages for release-qualified Ubuntu ecosystems, including early releases such as Ubuntu:6.06:LTS, Pro, LTS, and named variants such as Ubuntu:Pro:FIPS-updates:22.04:LTS. Recognized Ubuntu Pro and verified variant suffixes complete :LTS for LTS releases; syntactically valid unverified Ubuntu variants still query OSV but mark coverage inconclusive. Returns all matching OSV advisories with severity (CVSS vectors), CVE aliases, affected version ranges, and the fixed versions listed for the queried package. Find canonical ecosystem names and the Alpine release format in osv_list_ecosystems. Known base names are case-insensitive. Recognized tuple suffix aliases resolve to their release or variant, such as Ubuntu:jammy to Ubuntu:22.04:LTS. Bases such as npm, PyPI, and crates.io take no suffix. For overflow, repeat the original input with page: overflow.page. Continue the same path with offset: page.nextOffset and revision: page.revision until nextOffset is null. Retrieve each entries[].deferred.path separately at offset zero without a revision. Do not pass the output page object as input. Set page.advisoryId to an announced ID to fetch its fields with fixes and severity for the queried package; retain advisoryId on subsequent pages. Pages are fresh lookups; restart a changed node without a revision. Transmission overflow and upstream truncated are separate; neither confirms clean.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z
@@ -442,7 +446,7 @@ export const osvQueryPackage = tool('osv_query_package', {
       .string()
       .optional()
       .describe(
-        'Scope of package-wide results, an Ubuntu mapping warning, or the status of an empty exact query.',
+        'Scope of package-wide results, an Ubuntu coverage warning, or the status of an empty exact query.',
       ),
     effectiveQuery: z
       .string()
@@ -586,7 +590,11 @@ export const osvQueryPackage = tool('osv_query_package', {
         request.cursor,
       );
       if (!advisory) throw ctx.fail('advisory_not_found');
-      const notice = scopeNotice(input.version, sourceResolutionUnavailable);
+      const notice = scopeNotice(
+        input.version,
+        sourceResolutionUnavailable,
+        input.unverifiedEcosystemSuffix,
+      );
       if (notice) ctx.enrich.notice(notice);
       return pageNode(
         projectAdvisory(advisory),
@@ -626,7 +634,11 @@ export const osvQueryPackage = tool('osv_query_package', {
     const exhausted =
       request.cursor !== undefined && !result.truncated && result.vulns.length === 0;
     if (input.version === null) {
-      enrichment.notice = scopeNotice(null, result.sourceResolutionUnavailable);
+      enrichment.notice = scopeNotice(
+        null,
+        result.sourceResolutionUnavailable,
+        result.unverifiedEcosystemSuffix,
+      );
       ctx.enrich.notice(enrichment.notice);
     } else if (result.vulns.length === 0 && !exhausted && !isInconclusive(result)) {
       // A truncated empty page is NOT a clean result — never emit the false-clean notice.
@@ -653,6 +665,7 @@ export const osvQueryPackage = tool('osv_query_package', {
         ...(result.sourceResolutionUnavailable
           ? { sourceResolutionUnavailable: true as const }
           : {}),
+        ...(result.unverifiedEcosystemSuffix ? { unverifiedEcosystemSuffix: true as const } : {}),
         ...(result.versionOrderingUnavailable ? { versionOrderingUnavailable: true as const } : {}),
         vulnCount: result.vulns.length,
         distinctVulnCount: groups.distinctCount,
@@ -702,11 +715,16 @@ export const osvQueryPackage = tool('osv_query_package', {
   enrichmentTrailer: { notice: { render: renderCallerNotice } },
 });
 
-function scopeNotice(version: string | null, unavailable?: true) {
-  if (version !== null) return unavailable ? SOURCE_RESOLUTION_UNAVAILABLE : '';
-  return unavailable
-    ? `${ALL_VERSIONS_NOTICE} ${SOURCE_RESOLUTION_UNAVAILABLE}`
-    : ALL_VERSIONS_NOTICE;
+function scopeNotice(
+  version: string | null,
+  sourceResolutionUnavailable?: true,
+  unverifiedEcosystemSuffix?: true,
+) {
+  const parts: string[] = [];
+  if (version === null) parts.push(ALL_VERSIONS_NOTICE);
+  if (sourceResolutionUnavailable) parts.push(SOURCE_RESOLUTION_UNAVAILABLE);
+  if (unverifiedEcosystemSuffix) parts.push(UNVERIFIED_ECOSYSTEM_SUFFIX);
+  return parts.join(' ');
 }
 
 function measurePackage(enrichment: { notice?: string; effectiveQuery?: string }) {

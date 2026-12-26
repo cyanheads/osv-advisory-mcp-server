@@ -6,6 +6,7 @@ import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { osvQueryPackage } from '@/mcp-server/tools/definitions/osv-query-package.tool.js';
 import { initOsvApiService } from '@/services/osv-api/osv-api-service.js';
+import { encodeQueryCursor } from '@/services/osv-api/query-cursor.js';
 import { contentText } from '../helpers/markdown.js';
 import { loadOsvRecord } from '../helpers/osv-fixtures.js';
 
@@ -74,22 +75,49 @@ it.each(['Debian', 'Ubuntu'])('keeps a bare %s exact query release-neutral', asy
   ]);
 });
 
-it('preserves the direct exact query and cursor for early Ubuntu series', async () => {
+it('maps binaries for exact early Ubuntu series and still resumes v1 cursors directly (#89)', async () => {
+  const mapping = { results: [{ source_names: ['openssl'] }] };
   const fetch = vi
     .fn()
+    .mockResolvedValueOnce(Response.json(mapping))
     .mockResolvedValueOnce(Response.json({ next_page_token: 'next' }))
+    .mockResolvedValueOnce(Response.json(mapping))
+    .mockResolvedValueOnce(Response.json({}))
     .mockResolvedValueOnce(Response.json({}));
   vi.stubGlobal('fetch', fetch);
-  const input = { name: 'openssl', ecosystem: 'Ubuntu:dapper', version: '0.9.8' };
+  const input = { name: 'libssl0.9.8', ecosystem: 'Ubuntu:dapper', version: '0.9.8a-7ubuntu0.5' };
   const first = await runToolContract(osvQueryPackage, input);
   const cursor = osvQueryPackage.output.parse(first.structuredContent).nextCursor;
   expect(cursor).toEqual(expect.any(String));
+  expect(first.structuredContent).toMatchObject({
+    queryMeta: { ecosystem: 'Ubuntu:6.06:LTS', sourceNames: ['openssl'] },
+  });
   const last = await runToolContract(osvQueryPackage, { ...input, cursor });
   expect(last.structuredContent).toMatchObject({ continuationExhausted: true });
-  const query = { package: { name: 'openssl', ecosystem: 'Ubuntu:6.06:LTS' }, version: '0.9.8' };
-  expect(fetch.mock.calls.map(([, init]) => JSON.parse(init.body))).toEqual([
-    query,
-    { ...query, page_token: 'next' },
+
+  const v1Body = {
+    package: { name: 'openssl', ecosystem: 'Ubuntu:6.06:LTS' },
+    version: '0.9.8a-7ubuntu0.5',
+  };
+  const v1Resumed = await runToolContract(osvQueryPackage, {
+    name: 'openssl',
+    ecosystem: 'Ubuntu:dapper',
+    version: '0.9.8a-7ubuntu0.5',
+    cursor: encodeQueryCursor(v1Body, 'legacy-next'),
+  });
+  expect(v1Resumed.structuredContent).toMatchObject({ continuationExhausted: true });
+
+  const map = { ecosystem: 'Ubuntu:6.06', binary_names: ['libssl0.9.8'] };
+  const mappedQuery = {
+    package: { name: 'openssl', ecosystem: 'Ubuntu:6.06:LTS' },
+    version: '0.9.8a-7ubuntu0.5',
+  };
+  expect(fetch.mock.calls.map(([, init]) => JSON.parse(String(init.body)))).toEqual([
+    map,
+    mappedQuery,
+    map,
+    { ...mappedQuery, page_token: 'next' },
+    { ...v1Body, page_token: 'legacy-next' },
   ]);
 });
 
@@ -170,13 +198,32 @@ it.each([
   [{ purl: 'pkg:deb/debian/x', all_versions: true }, 'release_required'],
   [{ name: 'x', ecosystem: 'Ubuntu', all_versions: true }, 'release_required'],
   [{ name: 'x', ecosystem: 'Ubuntu:Pro:FIPS', all_versions: true }, 'invalid_ecosystem_suffix'],
-  [{ name: 'x', ecosystem: 'Ubuntu:Pro:FIPS-updates', all_versions: true }, 'release_required'],
-  [{ name: 'x', ecosystem: 'Ubuntu:Pro:FIPS:22.4', all_versions: true }, 'release_required'],
-  [{ name: 'x', ecosystem: 'Ubuntu:Pro::22.04', all_versions: true }, 'release_required'],
-  [{ name: 'x', ecosystem: 'Ubuntu:Pro:FIPS:22.04:', all_versions: true }, 'release_required'],
+  [
+    { name: 'x', ecosystem: 'Ubuntu:Pro:FIPS-updates', all_versions: true },
+    'invalid_ecosystem_suffix',
+  ],
+  [
+    { name: 'x', ecosystem: 'Ubuntu:Pro:FIPS:22.4', all_versions: true },
+    'invalid_ecosystem_suffix',
+  ],
+  [{ name: 'x', ecosystem: 'Ubuntu:Pro::22.04', all_versions: true }, 'invalid_ecosystem_suffix'],
+  [
+    { name: 'x', ecosystem: 'Ubuntu:Pro:FIPS:22.04:', all_versions: true },
+    'invalid_ecosystem_suffix',
+  ],
+  [{ name: 'x', ecosystem: 'Ubuntu:LTS:22.04', all_versions: true }, 'invalid_ecosystem_suffix'],
+  [
+    { name: 'x', ecosystem: 'Ubuntu:Pro:FIPS-updates:24.10:LTS', all_versions: true },
+    'invalid_ecosystem_suffix',
+  ],
   [{ purl: 'pkg:deb/ubuntu/x', all_versions: true }, 'release_required'],
   [{ purl: 'pkg:deb/ubuntu/x?distro=unknown', all_versions: true }, 'invalid_ecosystem_suffix'],
   [{ purl: 'pkg:deb/ubuntu/x?distro=ubuntu-6.6', all_versions: true }, 'invalid_ecosystem_suffix'],
+  [{ purl: 'pkg:deb/ubuntu/x?distro=LTS%3A22.04', all_versions: true }, 'invalid_ecosystem_suffix'],
+  [
+    { purl: 'pkg:deb/ubuntu/x?distro=Pro%3A%3A22.04', all_versions: true },
+    'invalid_ecosystem_suffix',
+  ],
 ] as const)('rejects %j before lookup', async (input, reason) => {
   const fetch = vi.fn(async () => Response.json({}));
   vi.stubGlobal('fetch', fetch);
@@ -329,4 +376,35 @@ it('preserves fallback warnings and checkpoints through fields and advisory retr
   }
   expect(fetch).toHaveBeenCalledTimes(4);
   expect(JSON.parse(fetch.mock.calls[2]![1].body)).toEqual({ package: input, page_token: 'more' });
+});
+
+it('propagates unverified Ubuntu variant warnings through all_versions tuple, PURL, fields, and advisoryId (#88)', async () => {
+  const inputs = [
+    { name: 'libssl1.0.0', ecosystem: 'Ubuntu:ESM:16.04' },
+    { purl: 'pkg:deb/ubuntu/libssl1.0.0?distro=ESM%3A16.04' },
+  ];
+  for (const input of inputs) {
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ results: [] }))
+      .mockResolvedValueOnce(Response.json({ next_page_token: 'more' }))
+      .mockResolvedValueOnce(Response.json({ vulns: [{ id: 'OSV-unverified' }] }))
+      .mockResolvedValueOnce(Response.json({ id: 'OSV-unverified' }));
+    vi.stubGlobal('fetch', fetch);
+    const first = await monitor(input);
+    expect(first.queryMeta).toMatchObject({
+      ecosystem: 'Ubuntu:ESM:16.04',
+      sourceResolutionUnavailable: true,
+      unverifiedEcosystemSuffix: true,
+    });
+    expect(first.text).toContain('Ubuntu source resolution was unavailable');
+    expect(first.text).toContain('unverified variant stream');
+    for (const page of [{ path: '/vulns' }, { path: '/id', advisoryId: 'OSV-unverified' }]) {
+      const next = await monitor({ ...input, cursor: first.nextCursor, page });
+      expect(next.text).toContain('Ubuntu source resolution was unavailable');
+      expect(next.text).toContain('unverified variant stream');
+      expect(next.text).toContain('OSV-unverified');
+    }
+    expect(fetch).toHaveBeenCalledTimes(4);
+  }
 });

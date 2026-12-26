@@ -518,6 +518,7 @@ export class OsvApiService {
     | (QueryFindings<OsvPackageVulnerability> &
         Partial<UbuntuSourceResolution> & {
           invalid: false;
+          unverifiedEcosystemSuffix?: true;
           versionOrderingUnavailable?: true;
         })
     | { invalid: true; message: string }
@@ -544,6 +545,7 @@ export class OsvApiService {
       ...result,
       vulns: (local?.records ?? result.vulns).map((record) => normalizePackageVuln(record, query)),
       invalid: false,
+      ...(pkg.unverifiedEcosystemSuffix ? { unverifiedEcosystemSuffix: true as const } : {}),
       ...orderingUnavailable(local),
     };
   }
@@ -642,6 +644,7 @@ export class OsvApiService {
         truncated,
         sourceNames,
         ...(sourceResolutionUnavailable ? { sourceResolutionUnavailable } : {}),
+        ...(pkg.unverifiedEcosystemSuffix ? { unverifiedEcosystemSuffix: true as const } : {}),
         ...(truncated
           ? { nextCursor: encodeSourceCursor(originalBody, sources, sourceResolutionUnavailable) }
           : {}),
@@ -784,6 +787,7 @@ export class OsvApiService {
         purl?: string;
         error: string | null;
         lookupFailure?: McpError;
+        unverifiedEcosystemSuffix?: true;
         versionOrderingUnavailable?: true;
       } & QueryFindings<BatchVulnBrief> &
         Partial<UbuntuSourceResolution>

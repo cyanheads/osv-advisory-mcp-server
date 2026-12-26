@@ -18,7 +18,13 @@ describe('query guidance', () => {
       expect(text).toContain('installed-version exposure');
       expect(text).toContain('withdrawn');
     }
-    expect(z.toJSONSchema(osvQueryBatch.input)).not.toHaveProperty('properties.all_versions');
+    for (const schema of [
+      z.toJSONSchema(osvQueryBatch.input),
+      z.toJSONSchema(osvQueryBatch.input, { io: 'input' }),
+    ]) {
+      expect(schema).not.toHaveProperty('properties.all_versions');
+      expect(JSON.stringify(schema)).not.toContain('all_versions');
+    }
   });
 
   it('preserves alias chaining to the available NVD capabilities', () => {
@@ -56,5 +62,15 @@ describe('query guidance', () => {
       expect(tool.description).toContain('output page');
       expect(tool.description).not.toContain('eligibility criteria');
     }
+  });
+
+  it('removes superseded exact-mode Ubuntu binary mapping restrictions from tool descriptions (#89)', () => {
+    expect(osvQueryPackage.description).not.toContain('only package-wide lookups map binaries');
+    expect(osvQueryPackage.description).toContain('release-qualified Ubuntu ecosystems');
+    expect(osvQueryBatch.description).toContain('Release-qualified Ubuntu tuples');
+    expect(z.toJSONSchema(osvQueryBatch.input)).toHaveProperty(
+      'properties.packages.description',
+      expect.not.stringContaining('Use a source name and release tuple for early releases'),
+    );
   });
 });

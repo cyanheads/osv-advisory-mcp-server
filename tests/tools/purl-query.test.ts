@@ -2,6 +2,7 @@
  * @fileoverview PURL queries through real normalization, native batches and both output surfaces.
  * @module tests/tools/purl-query.test
  */
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { osvQueryBatch, osvQueryPackage } from '@/mcp-server/tools/definitions/index.js';
@@ -755,15 +756,37 @@ describe('PURL package queries', () => {
     ).toBe(false);
   });
 
-  it('preserves stripping unrelated tuple row properties but rejects mixed PURL identifiers', () => {
+  it('preserves stripping unrelated tuple row properties (including all_versions: false) and rejects mixed or unknown-key PURL identifiers', async () => {
     const tuple = { name: 'a', ecosystem: 'npm', version: '1' };
     expect(
       osvQueryBatch.input.parse({ packages: [{ ...tuple, extra: 'legacy ignored property' }] })
         .packages,
     ).toEqual([tuple]);
     expect(
+      osvQueryBatch.input.parse({ packages: [{ ...tuple, all_versions: false }] }).packages,
+    ).toEqual([tuple]);
+    expect(
       osvQueryBatch.input.safeParse({ packages: [{ ...tuple, purl: 'pkg:npm/a@1' }] }).success,
     ).toBe(false);
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    const unknownKeyReply = await runToolContract(osvQueryBatch, {
+      packages: [{ purl: 'pkg:npm/lodash@4.17.20', extra: 'foo' }],
+    } as unknown as Parameters<typeof runToolContract<typeof osvQueryBatch>>[1]);
+    expect(unknownKeyReply).toMatchObject({
+      isError: true,
+      structuredContent: {
+        error: {
+          code: JsonRpcErrorCode.InvalidParams,
+          message: expect.stringContaining('"extra"'),
+          data: {
+            reason: 'invalid_arguments',
+            recovery: { hint: expect.stringContaining('packages.0.extra') },
+          },
+        },
+      },
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
   it('reports an upstream PURL rejection distinctly from invalid ecosystem', async () => {
@@ -953,4 +976,82 @@ describe('padded PURL components (#67)', () => {
       ]);
     },
   );
+
+  it('maps exact pre-10 numeric Ubuntu PURL across batch, continuation, and advisoryId retrieval (#89)', async () => {
+    const purl = 'pkg:deb/ubuntu/libssl0.9.8?distro=ubuntu-8.04';
+    const version = '0.9.8g-4ubuntu3';
+    const input = { purl, version };
+    const record = {
+      id: 'UBUNTU-CVE-2009-PRE10',
+      affected: [
+        {
+          package: { name: 'openssl', ecosystem: 'Ubuntu:16.04:LTS' },
+          severity: [{ type: 'Ubuntu', score: 'critical' }],
+          ranges: [{ type: 'ECOSYSTEM', events: [{ introduced: '0' }, { fixed: '1.0.2g-9' }] }],
+        },
+        {
+          package: { name: 'openssl', ecosystem: 'Ubuntu:8.04:LTS' },
+          severity: [{ type: 'Ubuntu', score: 'medium' }],
+          ranges: [
+            { type: 'ECOSYSTEM', events: [{ introduced: '0' }, { fixed: '0.9.8g-4ubuntu3.5' }] },
+          ],
+        },
+      ],
+    };
+    const fetchMock = vi.fn((url: string | URL, init?: RequestInit) => {
+      const path = new URL(String(url)).pathname;
+      if (path === '/v1experimental/ubuntu/binary-to-source') {
+        expect(JSON.parse(String(init?.body))).toEqual({
+          ecosystem: 'Ubuntu:8.04',
+          binary_names: ['libssl0.9.8'],
+        });
+        return Promise.resolve(Response.json({ results: [{ source_names: ['openssl'] }] }));
+      }
+      if (path === '/v1/querybatch') {
+        expect(JSON.parse(String(init?.body))).toEqual({
+          queries: [{ package: { name: 'openssl', ecosystem: 'Ubuntu:8.04' }, version }],
+        });
+        return Promise.resolve(Response.json({ results: [{ next_page_token: 'next' }] }));
+      }
+      if (path === '/v1/query') {
+        expect(JSON.parse(String(init?.body))).toEqual({
+          package: { name: 'openssl', ecosystem: 'Ubuntu:8.04' },
+          version,
+          page_token: 'next',
+        });
+        return Promise.resolve(Response.json({ vulns: [record] }));
+      }
+      expect(path).toBe(`/v1/vulns/${record.id}`);
+      return Promise.resolve(Response.json(record));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    initOsvApiService({ maxQueryPages: 1 });
+
+    const batch = await runToolContract(osvQueryBatch, {
+      packages: [{ name: 'openssl', ecosystem: 'Ubuntu:LTS:22.04', version: '3.0.2' }, input],
+    });
+    const parsedBatch = osvQueryBatch.output.parse(batch.structuredContent);
+    expect(parsedBatch.summary).toMatchObject({ errorRows: [0], truncatedRows: [1] });
+    expect(parsedBatch.results?.[0]?.error).toContain('Ubuntu:22.04:LTS');
+    expect(parsedBatch.results?.[1]).toMatchObject({
+      purl,
+      ecosystem: 'Ubuntu:8.04',
+      sourceNames: ['openssl'],
+      truncated: true,
+    });
+    const cursor = parsedBatch.results![1]!.nextCursor!;
+    const resumed = await runToolContract(osvQueryPackage, { ...input, cursor });
+    expect(resumed.structuredContent).toMatchObject({
+      queryMeta: { purl, ecosystem: 'Ubuntu:8.04', sourceNames: ['openssl'] },
+      vulns: [{ fixedVersions: ['0.9.8g-4ubuntu3.5'], severityLabel: 'MODERATE' }],
+    });
+    const field = await runToolContract(osvQueryPackage, {
+      ...input,
+      cursor,
+      page: { advisoryId: record.id, path: '/fixedVersions' },
+    });
+    expect(field.structuredContent).toMatchObject({
+      page: { entries: [{ value: '0.9.8g-4ubuntu3.5' }] },
+    });
+  });
 });

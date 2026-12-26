@@ -1839,4 +1839,51 @@ describe('osvQueryPackage RUSTSEC informational advisories (#70)', () => {
     expect(text).toContain('["GHSA-vfv3-9w6v-23jp",["RUSTSEC-2019-0039"],"CRITICAL",[],null]');
     expect(text).toContain('["RUSTSEC-2019-0039",["GHSA-vfv3-9w6v-23jp"],null,[],"unmaintained"]');
   });
+
+  it('preserves unverifiedEcosystemSuffix through overflow preview and field paging (#88)', async () => {
+    const record = {
+      id: 'UBUNTU-UNVERIFIED-BIG',
+      summary: 'x'.repeat(24000),
+      affected: [],
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) =>
+        new URL(url).pathname === '/v1experimental/ubuntu/binary-to-source'
+          ? Response.json({ results: [{}] })
+          : Response.json({ vulns: [record] }),
+      ),
+    );
+    const input = { name: 'openssl', ecosystem: 'Ubuntu:ESM:16.04', version: '1.0.2g-1ubuntu4.20' };
+    const overflow = await runToolContract(osvQueryPackage, input);
+    expect(Buffer.byteLength(JSON.stringify(overflow))).toBeLessThanOrEqual(24000);
+    const out = osvQueryPackage.output.parse(overflow.structuredContent);
+    expect(out.overflow).toBeDefined();
+    expect(out.preview?.queryMeta).toMatchObject({
+      ecosystem: 'Ubuntu:ESM:16.04',
+      unverifiedEcosystemSuffix: true,
+      vulnCount: 1,
+    });
+    expect(contentText(overflow)).toContain('"unverifiedEcosystemSuffix":true');
+
+    const field = await runToolContract(osvQueryPackage, {
+      ...input,
+      page: { path: '/queryMeta/unverifiedEcosystemSuffix' },
+    });
+    expect(osvQueryPackage.output.parse(field.structuredContent).page).toMatchObject({
+      type: 'scalar',
+      total: 1,
+      entries: [{ key: '', value: true }],
+    });
+    expect(contentText(field)).toContain('{"key":"","value":true}');
+
+    const pastEnd = await runToolContract(osvQueryPackage, {
+      ...input,
+      page: { path: '/queryMeta/unverifiedEcosystemSuffix', offset: 2 },
+    });
+    expect(osvQueryPackage.output.parse(pastEnd.structuredContent).page).toMatchObject({
+      entries: [],
+      nextOffset: null,
+    });
+  });
 });

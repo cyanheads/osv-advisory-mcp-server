@@ -348,3 +348,445 @@ it('propagates cancellation during mapping without performing advisory I/O', asy
   expect(contentText(response)).toMatch(/cancel|abort/i);
   expect(fetch).toHaveBeenCalledTimes(1);
 });
+
+it('maps exact Ubuntu named variants and pre-10 releases and scopes fixedVersions/severitySource (#89)', async () => {
+  initOsvApiService();
+  const fipsEco = 'Ubuntu:Pro:FIPS-updates:16.04:LTS';
+  const record = {
+    id: 'UBUNTU-CVE-2019-1563',
+    summary: 'OpenSSL padding oracle',
+    affected: [
+      {
+        package: { name: 'openssl', ecosystem: 'Ubuntu:16.04:LTS' },
+        severity: [{ type: 'Ubuntu', score: 'low' }],
+        ranges: [{ type: 'ECOSYSTEM', events: [{ introduced: '0' }, { fixed: '1.0.2g-other' }] }],
+      },
+      {
+        package: { name: 'openssl', ecosystem: fipsEco },
+        severity: [{ type: 'Ubuntu', score: 'high' }],
+        ranges: [
+          {
+            type: 'ECOSYSTEM',
+            events: [{ introduced: '0' }, { fixed: '1.0.2g-1ubuntu4.fips.4.13.2' }],
+          },
+        ],
+      },
+    ],
+  };
+  const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+    const path = new URL(url).pathname;
+    if (path === `/v1/vulns/${record.id}`) return Response.json(record);
+    const body = JSON.parse(String(init?.body));
+    if (path === '/v1experimental/ubuntu/binary-to-source') {
+      return Response.json({
+        results: body.binary_names.map((name: string) =>
+          name === 'libssl1.0.0' ? { source_names: ['openssl'] } : {},
+        ),
+      });
+    }
+    if (path === '/v1/query') return Response.json({ vulns: [record] });
+    if (path === '/v1/querybatch')
+      return Response.json({ results: [{ vulns: [{ id: record.id }] }] });
+    throw new Error(`Unexpected request: ${url}`);
+  });
+  vi.stubGlobal('fetch', fetch);
+
+  const input = {
+    name: 'libssl1.0.0',
+    ecosystem: 'Ubuntu:Pro:FIPS-updates:16.04',
+    version: '1.0.2g-1ubuntu4.fips.4.13.1',
+  };
+  const single = await runToolContract(osvQueryPackage, input);
+  expect(single.structuredContent).toMatchObject({
+    queryMeta: {
+      package: 'libssl1.0.0',
+      ecosystem: fipsEco,
+      sourceNames: ['openssl'],
+      vulnCount: 1,
+    },
+    vulns: [
+      {
+        id: record.id,
+        fixedVersions: ['1.0.2g-1ubuntu4.fips.4.13.2'],
+        severityLabel: 'HIGH',
+        severitySource: { type: 'Ubuntu', score: 'high' },
+      },
+    ],
+  });
+  expect(contentText(single)).toContain('Fixed in 1.0.2g-1ubuntu4.fips.4.13.2');
+  expect(contentText(single)).toContain('openssl');
+  expect(
+    fetch.mock.calls.map(([url, init]) => [
+      new URL(String(url)).pathname,
+      JSON.parse(String(init?.body)),
+    ]),
+  ).toEqual([
+    [
+      '/v1experimental/ubuntu/binary-to-source',
+      { ecosystem: 'Ubuntu:16.04', binary_names: ['libssl1.0.0'] },
+    ],
+    ['/v1/query', { package: { name: 'openssl', ecosystem: fipsEco }, version: input.version }],
+  ]);
+
+  const batch = await runToolContract(osvQueryBatch, { packages: [input] });
+  expect(batch.structuredContent).toMatchObject({
+    results: [
+      {
+        name: 'libssl1.0.0',
+        ecosystem: fipsEco,
+        sourceNames: ['openssl'],
+        vulnerable: true,
+        vulns: [
+          {
+            id: record.id,
+            fixedVersions: ['1.0.2g-1ubuntu4.fips.4.13.2'],
+            severityLabel: 'HIGH',
+            severitySource: { type: 'Ubuntu', score: 'high' },
+          },
+        ],
+      },
+    ],
+    summary: { vulnerableCount: 1, cleanCount: 0 },
+  });
+});
+
+it('flags unverified Ubuntu variants inconclusive on both tools and keeps verified variants clean (#88)', async () => {
+  initOsvApiService();
+  const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+    const path = new URL(url).pathname;
+    const body = JSON.parse(String(init?.body));
+    if (path === '/v1experimental/ubuntu/binary-to-source') {
+      return Response.json({ results: body.binary_names.map(() => ({})) });
+    }
+    if (path === '/v1/query') return Response.json({});
+    if (path === '/v1/querybatch') return Response.json({ results: body.queries.map(() => ({})) });
+    throw new Error(`Unexpected request: ${url}`);
+  });
+  vi.stubGlobal('fetch', fetch);
+
+  const unverified = {
+    name: 'openssl',
+    ecosystem: 'Ubuntu:ESM:16.04',
+    version: '1.0.2g-1ubuntu4.20',
+  };
+  const verified = {
+    name: 'openssl',
+    ecosystem: 'Ubuntu:Nvidia-BlueField:24.04',
+    version: '3.0.13-0ubuntu3',
+  };
+
+  const single = await runToolContract(osvQueryPackage, unverified);
+  expect(single.structuredContent).toMatchObject({
+    vulns: [],
+    queryMeta: {
+      ecosystem: 'Ubuntu:ESM:16.04',
+      unverifiedEcosystemSuffix: true,
+      vulnCount: 0,
+    },
+  });
+  expect(single.structuredContent).not.toHaveProperty('notice');
+  expect(contentText(single)).toContain('unverified variant stream');
+  expect(contentText(single)).not.toContain('No known vulnerabilities');
+
+  const verifiedSingle = await runToolContract(osvQueryPackage, verified);
+  expect(verifiedSingle.structuredContent).toMatchObject({
+    vulns: [],
+    queryMeta: { ecosystem: 'Ubuntu:Nvidia-BlueField:24.04:LTS', vulnCount: 0 },
+    notice: expect.stringContaining('No known vulnerabilities'),
+  });
+  expect((verifiedSingle.structuredContent as { queryMeta?: object }).queryMeta).not.toHaveProperty(
+    'unverifiedEcosystemSuffix',
+  );
+
+  const batch = await runToolContract(osvQueryBatch, { packages: [unverified, verified] });
+  expect(batch.structuredContent).toMatchObject({
+    results: [
+      { ecosystem: 'Ubuntu:ESM:16.04', unverifiedEcosystemSuffix: true, vulnCount: 0 },
+      { ecosystem: 'Ubuntu:Nvidia-BlueField:24.04:LTS', vulnCount: 0 },
+    ],
+    summary: {
+      cleanCount: 1,
+      errorCount: 0,
+      unverifiedEcosystemSuffixRowRanges: '0',
+    },
+  });
+  expect(contentText(batch)).toContain('unverifiedEcosystemSuffixRowRanges: 0');
+  expect(contentText(batch)).toContain('unverified variant stream');
+  expect(contentText(batch)).not.toMatch(/Ubuntu:ESM:16\.04\) — clean/);
+  expect(contentText(batch)).toContain('(Ubuntu:Nvidia-BlueField:24.04:LTS) — clean');
+});
+
+it.each([
+  ['Ubuntu:Pro:FIPS:18.04:LTS', 'Ubuntu:18.04'],
+  ['Ubuntu:Pro:FIPS-updates:22.04:LTS', 'Ubuntu:22.04'],
+  ['Ubuntu:Nvidia-BlueField:24.04:LTS', 'Ubuntu:24.04'],
+  ['Ubuntu:6.06:LTS', 'Ubuntu:6.06'],
+  ['Ubuntu:8.04:LTS', 'Ubuntu:8.04'],
+  ['Ubuntu:dapper', 'Ubuntu:6.06'],
+] as const)(
+  'maps exact binary queries on %s via %s in 2 requests and marks unavailable mapping inconclusive (#89)',
+  async (ecosystem, mappingEcosystem) => {
+    initOsvApiService();
+    const expectedEco = ecosystem === 'Ubuntu:dapper' ? 'Ubuntu:6.06:LTS' : ecosystem;
+    const mappedFetch = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ results: [{ source_names: ['openssl'] }] }))
+      .mockResolvedValueOnce(Response.json({}));
+    vi.stubGlobal('fetch', mappedFetch);
+
+    const input = { name: 'libssl-bin', ecosystem, version: '1.0.0-1' };
+    const clean = await runToolContract(osvQueryPackage, input);
+    expect(clean.structuredContent).toMatchObject({
+      queryMeta: { ecosystem: expectedEco, sourceNames: ['openssl'], vulnCount: 0 },
+      notice: expect.stringContaining('No known vulnerabilities'),
+    });
+    expect(mappedFetch).toHaveBeenCalledTimes(2);
+    expect(
+      mappedFetch.mock.calls.map(([url, init]) => [
+        new URL(String(url)).pathname,
+        JSON.parse(String(init?.body)),
+      ]),
+    ).toEqual([
+      [
+        '/v1experimental/ubuntu/binary-to-source',
+        { ecosystem: mappingEcosystem, binary_names: ['libssl-bin'] },
+      ],
+      ['/v1/query', { package: { name: 'openssl', ecosystem: expectedEco }, version: '1.0.0-1' }],
+    ]);
+
+    const unavailableFetch = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ results: [] }))
+      .mockResolvedValueOnce(Response.json({}))
+      .mockResolvedValueOnce(Response.json({ results: [] }))
+      .mockResolvedValueOnce(Response.json({ results: [{}] }));
+    vi.stubGlobal('fetch', unavailableFetch);
+
+    const singleUnavail = await runToolContract(osvQueryPackage, input);
+    expect(singleUnavail.structuredContent).toMatchObject({
+      queryMeta: {
+        ecosystem: expectedEco,
+        sourceNames: ['libssl-bin'],
+        sourceResolutionUnavailable: true,
+      },
+      vulns: [],
+    });
+    expect(singleUnavail.structuredContent).not.toHaveProperty('notice');
+    expect(contentText(singleUnavail)).toContain('Ubuntu source resolution was unavailable');
+    expect(contentText(singleUnavail)).not.toContain('No known vulnerabilities');
+
+    const batchUnavail = await runToolContract(osvQueryBatch, { packages: [input] });
+    expect(batchUnavail.structuredContent).toMatchObject({
+      results: [{ ecosystem: expectedEco, sourceResolutionUnavailable: true, vulnCount: 0 }],
+      summary: { cleanCount: 0, sourceResolutionUnavailableRowRanges: '0' },
+    });
+    expect(contentText(batchUnavail)).not.toContain('— clean');
+  },
+);
+
+it.each([
+  { purl: 'pkg:deb/ubuntu/libssl0.9.8@0.9.8g-4ubuntu3?distro=ubuntu-6.06', release: 'Ubuntu:6.06' },
+  { purl: 'pkg:deb/ubuntu/libssl0.9.8@0.9.8g-4ubuntu3?distro=ubuntu-8.04', release: 'Ubuntu:8.04' },
+  {
+    purl: 'pkg:deb/ubuntu/libssl0.9.8?distro=ubuntu-8.04',
+    version: '0.9.8g-4ubuntu3',
+    release: 'Ubuntu:8.04',
+  },
+])(
+  'maps exact pre-10 numeric Ubuntu PURL ($purl) and gives legacy cursor restart guidance (#89)',
+  async ({ purl, version, release }) => {
+    initOsvApiService();
+    const input = version === undefined ? { purl } : { purl, version };
+    const oldBody = {
+      package: { purl },
+      ...(version === undefined ? {} : { version }),
+    };
+    const legacyCursor = encodeQueryCursor(oldBody, 'legacy-page');
+    const noIoFetch = vi.fn();
+    vi.stubGlobal('fetch', noIoFetch);
+    const restart = await runToolContract(osvQueryPackage, { ...input, cursor: legacyCursor });
+    const hint =
+      'Omit cursor and repeat the original Ubuntu PURL query to start over with the requested release.';
+    expect(restart.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_cursor', recovery: { hint } } },
+    });
+    expect(contentText(restart)).toContain(hint);
+    expect(noIoFetch).not.toHaveBeenCalled();
+
+    const liveFetch = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ results: [{ source_names: ['openssl'] }] }))
+      .mockResolvedValueOnce(Response.json({ vulns: [{ id: 'UBUNTU-PRE10' }] }));
+    vi.stubGlobal('fetch', liveFetch);
+    const mapped = await runToolContract(osvQueryPackage, input);
+    expect(mapped.structuredContent).toMatchObject({
+      queryMeta: {
+        package: 'libssl0.9.8',
+        ecosystem: release,
+        purl,
+        sourceNames: ['openssl'],
+        vulnCount: 1,
+      },
+      vulns: [{ id: 'UBUNTU-PRE10' }],
+    });
+    expect(
+      liveFetch.mock.calls.map(([url, init]) => [
+        new URL(String(url)).pathname,
+        JSON.parse(String(init?.body)),
+      ]),
+    ).toEqual([
+      [
+        '/v1experimental/ubuntu/binary-to-source',
+        { ecosystem: release, binary_names: ['libssl0.9.8'] },
+      ],
+      [
+        '/v1/query',
+        { package: { name: 'openssl', ecosystem: release }, version: '0.9.8g-4ubuntu3' },
+      ],
+    ]);
+  },
+);
+
+it('resumes an existing v1 cursor on Ubuntu:Pro:FIPS-updates:16.04:LTS without calling binary-to-source (#89)', async () => {
+  initOsvApiService();
+  const input = {
+    name: 'openssl',
+    ecosystem: 'Ubuntu:Pro:FIPS-updates:16.04:LTS',
+    version: '1.0.2g-1ubuntu4.fips.4.13.1',
+  };
+  const body = {
+    package: { name: input.name, ecosystem: input.ecosystem },
+    version: input.version,
+  };
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json({}));
+  vi.stubGlobal('fetch', fetch);
+  const response = await runToolContract(osvQueryPackage, {
+    ...input,
+    cursor: encodeQueryCursor(body, 'v1-token'),
+  });
+  expect(response.structuredContent).toMatchObject({
+    truncated: false,
+    continuationExhausted: true,
+  });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(String(fetch.mock.calls[0]?.[1]?.body))).toEqual({
+    ...body,
+    page_token: 'v1-token',
+  });
+});
+
+it('handles unverified Ubuntu variants in combination with mapping failure, findings, advisoryId, and batch FAILED_ROW_FIELDS (#88)', async () => {
+  initOsvApiService();
+  const unverified = {
+    name: 'libssl1.0.0',
+    ecosystem: 'Ubuntu:Custom:22.04:LTS',
+    version: '3.0.2-0ubuntu1',
+  };
+  const malformed = { name: 'openssl', ecosystem: 'Ubuntu:LTS:22.04', version: '3.0.2-0ubuntu1' };
+  const verified = {
+    name: 'openssl',
+    ecosystem: 'Ubuntu:Pro:Realtime:22.04',
+    version: '3.0.2-0ubuntu1',
+  };
+  const advisory = { id: 'UBUNTU-CUSTOM-1', summary: 'Custom stream advisory' };
+
+  const singleFetch = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ results: [] }))
+    .mockResolvedValueOnce(Response.json({ vulns: [advisory] }))
+    .mockResolvedValueOnce(Response.json({ results: [] }))
+    .mockResolvedValueOnce(Response.json(advisory));
+  vi.stubGlobal('fetch', singleFetch);
+
+  const combined = await runToolContract(osvQueryPackage, unverified);
+  expect(combined.structuredContent).toMatchObject({
+    vulns: [{ id: advisory.id }],
+    queryMeta: {
+      ecosystem: 'Ubuntu:Custom:22.04:LTS',
+      sourceNames: ['libssl1.0.0'],
+      sourceResolutionUnavailable: true,
+      unverifiedEcosystemSuffix: true,
+      vulnCount: 1,
+    },
+  });
+  expect(contentText(combined)).toContain('Ubuntu source resolution was unavailable');
+  expect(contentText(combined)).toContain('unverified variant stream');
+  expect(contentText(combined)).toContain(advisory.id);
+
+  const advisoryPage = await runToolContract(osvQueryPackage, {
+    ...unverified,
+    page: { advisoryId: advisory.id, path: '/summary' },
+  });
+  expect(advisoryPage.structuredContent).toMatchObject({
+    page: { text: advisory.summary },
+    notice: expect.stringContaining('unverified variant stream'),
+  });
+  expect(contentText(advisoryPage)).toContain('Ubuntu source resolution was unavailable');
+  expect(contentText(advisoryPage)).toContain('unverified variant stream');
+
+  // Mixed batch: malformed suffix error row, unverified row whose advisory hydration fails, verified clean row.
+  const batchFetch = vi.fn(async (url: string, init?: RequestInit) => {
+    const path = new URL(url).pathname;
+    if (path === '/v1/vulns/UBUNTU-FAIL') return Response.json({}, { status: 404 });
+    const body = JSON.parse(String(init?.body));
+    if (path === '/v1experimental/ubuntu/binary-to-source') {
+      return Response.json({ results: body.binary_names.map(() => ({})) });
+    }
+    if (path === '/v1/querybatch') {
+      return Response.json({
+        results: body.queries.map((q: { package: { ecosystem: string } }) =>
+          q.package.ecosystem === 'Ubuntu:Custom:22.04:LTS'
+            ? { vulns: [{ id: 'UBUNTU-FAIL' }] }
+            : {},
+        ),
+      });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  });
+  vi.stubGlobal('fetch', batchFetch);
+
+  const packages = [malformed, unverified, verified];
+  const batch = await runToolContract(osvQueryBatch, { packages });
+  expect(batch.structuredContent).toMatchObject({
+    results: [
+      { error: expect.stringContaining('Ubuntu:22.04:LTS') },
+      {
+        ecosystem: 'Ubuntu:Custom:22.04:LTS',
+        unverifiedEcosystemSuffix: true,
+        error: 'OSV could not retrieve advisory UBUNTU-FAIL.',
+      },
+      { ecosystem: 'Ubuntu:Pro:Realtime:22.04:LTS', error: null, vulnCount: 0 },
+    ],
+    summary: {
+      cleanCount: 1,
+      errorCount: 2,
+      errorRows: [0, 1],
+      unverifiedEcosystemSuffixRowRanges: '1',
+    },
+  });
+
+  // FAILED_ROW_FIELDS: /results/1/unverifiedEcosystemSuffix stays readable while /results/1/vulns throws the lookup error.
+  const flagPage = await runToolContract(osvQueryBatch, {
+    packages,
+    page: { path: '/results/1/unverifiedEcosystemSuffix' },
+  });
+  expect(flagPage.isError).not.toBe(true);
+  expect(flagPage.structuredContent).toMatchObject({
+    page: { type: 'scalar', total: 1, entries: [{ key: '', value: true }] },
+  });
+  expect(contentText(flagPage)).toContain('{"key":"","value":true}');
+
+  const vulnsPage = await runToolContract(osvQueryBatch, {
+    packages,
+    page: { path: '/results/1/vulns' },
+  });
+  expect(vulnsPage).toMatchObject({
+    isError: true,
+    structuredContent: {
+      error: {
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        message: 'OSV could not retrieve advisory UBUNTU-FAIL.',
+      },
+    },
+  });
+});

@@ -2095,11 +2095,12 @@ describe('osvQueryBatch over a real service and stubbed OSV HTTP', () => {
       const schema = z.toJSONSchema(osvQueryBatch.input) as unknown as {
         properties: {
           packages: {
-            items: { anyOf: Array<{ properties: Record<string, Record<string, unknown>> }> };
+            items: { properties: Record<string, Record<string, unknown>> };
           };
         };
       };
-      const { properties } = schema.properties.packages.items.anyOf[0]!;
+      const { properties } = schema.properties.packages.items;
+      expect(Object.keys(properties)).toEqual(['name', 'ecosystem', 'version', 'purl']);
       for (const field of FIELDS) {
         expect(properties[field]).toMatchObject({ type: 'string', pattern: '\\S' });
         expect(properties[field]).not.toHaveProperty('minLength');
@@ -2759,6 +2760,7 @@ describe('osvQueryBatch RUSTSEC informational findings (#70)', () => {
         sourceResolutionUnavailable: true,
       }),
       row('unordered', [finding('RUSTSEC-5', 'notice')], { versionOrderingUnavailable: true }),
+      row('unverified', [finding('RUSTSEC-5B', 'notice')], { unverifiedEcosystemSuffix: true }),
       row('kinds', [finding('RUSTSEC-6', 'unsound'), finding('RUSTSEC-7', 'unmaintained')]),
       row('plain', [finding('GHSA-8')]),
     ];
@@ -2770,13 +2772,15 @@ describe('osvQueryBatch RUSTSEC informational findings (#70)', () => {
     });
     const { summary } = osvQueryBatch.output.parse(reply.structuredContent);
     expect(summary).toMatchObject({
-      vulnerableRows: [0, 1, 2, 6, 7, 8, 9],
+      vulnerableRows: [0, 1, 2, 6, 7, 8, 9, 10],
       errorRows: [4, 5],
       truncatedRows: [2, 5],
       cleanCount: 1,
-      informationalOnlyRows: [0, 8],
+      informationalOnlyRows: [0, 9],
+      unverifiedEcosystemSuffixRowRanges: '8',
     });
-    expect(contentText(reply)).toContain('informationalOnlyRows: [0,8]');
+    expect(contentText(reply)).toContain('informationalOnlyRows: [0,9]');
+    expect(contentText(reply)).toContain('unverifiedEcosystemSuffixRowRanges: 8');
   });
 });
 
@@ -2855,5 +2859,258 @@ describe('osvQueryBatch initial preview when no row fits (#70)', () => {
     const page = osvQueryBatch.output.parse(rows.structuredContent).page!;
     expect(page).toMatchObject({ path: '/results', offset: 0, total: 1000 });
     expect(page.entries?.[0]?.key).toBe('0');
+  });
+
+  it('keeps all three interleaved coverage row-range fields within the 24 KB budget at 1000 rows (#88)', async () => {
+    const packages = Array.from({ length: 1000 }, (_, i) => ({
+      name: `pkg${i}`,
+      ecosystem: 'npm',
+      version: '1.0.0',
+    }));
+    vi.spyOn(osvApiModule, 'getOsvApiService').mockReturnValue({
+      queryBatch: async (submitted: typeof packages) =>
+        submitted.map((pkg, i) => ({
+          ...pkg,
+          vulns: [],
+          error: null,
+          truncated: false,
+          ...(i % 3 === 0
+            ? { sourceNames: [pkg.name], sourceResolutionUnavailable: true }
+            : i % 3 === 1
+              ? { unverifiedEcosystemSuffix: true }
+              : { versionOrderingUnavailable: true }),
+        })),
+    } as unknown as ReturnType<typeof osvApiModule.getOsvApiService>);
+    const reply = await runToolContract(osvQueryBatch, { packages });
+    expect(reply.isError).not.toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(reply))).toBeLessThanOrEqual(24000);
+    const unverified = Array.from({ length: 333 }, (_, k) => 3 * k + 1).join(',');
+    expect(osvQueryBatch.output.parse(reply.structuredContent).summary).toMatchObject({
+      cleanCount: 0,
+      unverifiedEcosystemSuffixRowRanges: unverified,
+    });
+    expect(scanMarkdown(contentText(reply)).literalText).toContain(
+      `"unverifiedEcosystemSuffixRowRanges":"${unverified}"`,
+    );
+  });
+});
+
+describe('osvQueryBatch row validation (#91)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  const raw = (args: Record<string, unknown>) => args as z.input<typeof osvQueryBatch.input>;
+
+  function expectInvalidArguments(reply: Awaited<ReturnType<typeof runToolContract>>) {
+    expect(reply.isError).toBe(true);
+    const { error } = reply.structuredContent as {
+      error: {
+        code: number;
+        message: string;
+        data: { reason: string; recovery: { hint: string } };
+      };
+    };
+    expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(error.data.reason).toBe('invalid_arguments');
+    return {
+      message: error.message,
+      hint: error.data.recovery.hint,
+      text: contentText(reply),
+    };
+  }
+
+  it.each([
+    ['versionless tuple', [{ ecosystem: 'npm', name: 'lodash' }]],
+    [
+      'versionless tuple with all_versions: true',
+      [{ ecosystem: 'npm', name: 'lodash', all_versions: true }],
+    ],
+    [
+      'versionless tuple with all_versions: false',
+      [{ ecosystem: 'npm', name: 'lodash', all_versions: false }],
+    ],
+  ])(
+    'rejects %s cleanly with exact-version and osv_query_package recovery on both surfaces',
+    async (_label, packages) => {
+      const fetchSpy = vi.fn();
+      vi.stubGlobal('fetch', fetchSpy);
+      const reply = await runToolContract(osvQueryBatch, raw({ packages }));
+      const { message, hint, text } = expectInvalidArguments(reply);
+      for (const surface of [message, hint, text]) {
+        expect(surface).toContain('Provide the installed version, or use purl.');
+        expect(surface).toContain('osv_query_package');
+        expect(surface).toContain('all_versions: true');
+        expect(surface).toContain('row 0');
+        expect(surface).not.toMatch(/Unrecognized key|Unknown key/);
+      }
+      expect(fetchSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('compresses mixed missing-version row indices once without repeating per row', async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    const reply = await runToolContract(
+      osvQueryBatch,
+      raw({
+        packages: [
+          { ecosystem: 'npm', name: 'lodash' },
+          { ecosystem: 'npm', name: 'axios', version: '1.7.0' },
+          { ecosystem: 'npm', name: 'react' },
+          { ecosystem: 'npm', name: 'vue', all_versions: true },
+        ],
+      }),
+    );
+    const { message, hint, text } = expectInvalidArguments(reply);
+    for (const surface of [message, hint, text]) {
+      expect(surface).toContain('Provide the installed version, or use purl.');
+      expect(surface).toContain('osv_query_package');
+      expect(surface).toContain('all_versions: true');
+      expect(surface).toContain('rows 0, 2-3');
+      expect(surface).not.toMatch(/Unrecognized key|Unknown key/);
+    }
+    expect(message.match(/Provide the installed version, or use purl\./g)).toHaveLength(1);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('keeps guidance and recovery unclipped past the 1,024-char line cap on 500 contiguous and 1,000 alternating missing-version rows', async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    const contiguous = Array.from({ length: 500 }, (_, i) => ({
+      ecosystem: 'npm',
+      name: `pkg-${i}`,
+    }));
+    const contiguousReply = await runToolContract(osvQueryBatch, raw({ packages: contiguous }));
+    const c = expectInvalidArguments(contiguousReply);
+    for (const surface of [c.message, c.hint, c.text]) {
+      expect(surface).toContain('Provide the installed version, or use purl.');
+      expect(surface).toContain('osv_query_package');
+      expect(surface).toContain('all_versions: true');
+      expect(surface).toContain('rows 0-499');
+    }
+    expect(c.hint).not.toContain('…');
+
+    const alternating = Array.from({ length: 1000 }, (_, i) =>
+      i % 2 === 0
+        ? { ecosystem: 'npm', name: `pkg-${i}` }
+        : { ecosystem: 'npm', name: `pkg-${i}`, version: '1.0.0' },
+    );
+    const altReply = await runToolContract(osvQueryBatch, raw({ packages: alternating }));
+    const a = expectInvalidArguments(altReply);
+    for (const surface of [a.message, a.hint, a.text]) {
+      expect(surface).toContain('Provide the installed version, or use purl.');
+      expect(surface).toContain('osv_query_package');
+      expect(surface).toContain('all_versions: true');
+      expect(surface).toContain('rows 0, 2, 4');
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['versionless PURL with all_versions: true', [{ purl: 'pkg:npm/lodash', all_versions: true }]],
+    [
+      'versioned PURL with all_versions: true',
+      [{ purl: 'pkg:npm/lodash@4.17.20', all_versions: true }],
+    ],
+    ['PURL with all_versions: false', [{ purl: 'pkg:npm/lodash', all_versions: false }]],
+    [
+      'versioned tuple with all_versions: true',
+      [{ name: 'lodash', ecosystem: 'npm', version: '4.17.21', all_versions: true }],
+    ],
+  ])(
+    'rejects %s naming osv_query_package with all_versions: true instead of unrecognized key',
+    async (_label, packages) => {
+      const fetchSpy = vi.fn();
+      vi.stubGlobal('fetch', fetchSpy);
+      const reply = await runToolContract(osvQueryBatch, raw({ packages }));
+      const { message, hint, text } = expectInvalidArguments(reply);
+      for (const surface of [message, hint, text]) {
+        expect(surface).toContain('osv_query_package');
+        expect(surface).toContain('all_versions: true');
+        expect(surface).toContain('row 0');
+        expect(surface).not.toMatch(/Unrecognized key|Unknown key/);
+      }
+      expect(fetchSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects name-only, ecosystem-only, empty {}, and mixed purl + tuple rows cleanly without unrecognized-key noise', async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const nameOnly = expectInvalidArguments(
+      await runToolContract(osvQueryBatch, raw({ packages: [{ name: 'lodash' }] })),
+    );
+    for (const surface of [nameOnly.message, nameOnly.hint, nameOnly.text]) {
+      expect(surface).toContain('ecosystem');
+      expect(surface).toContain('Provide the installed version, or use purl.');
+      expect(surface).not.toMatch(/Unrecognized key|Unknown key/);
+    }
+
+    const ecoOnly = expectInvalidArguments(
+      await runToolContract(osvQueryBatch, raw({ packages: [{ ecosystem: 'npm' }] })),
+    );
+    for (const surface of [ecoOnly.message, ecoOnly.hint, ecoOnly.text]) {
+      expect(surface).toContain('name');
+      expect(surface).toContain('Provide the installed version, or use purl.');
+      expect(surface).not.toMatch(/Unrecognized key|Unknown key/);
+    }
+
+    const emptyRow = expectInvalidArguments(
+      await runToolContract(osvQueryBatch, raw({ packages: [{}] })),
+    );
+    for (const surface of [emptyRow.message, emptyRow.hint, emptyRow.text]) {
+      expect(surface).toContain('packages.0');
+      expect(surface).not.toMatch(/Unrecognized key|Unknown key/);
+    }
+
+    for (const mixed of [
+      { purl: 'pkg:npm/lodash@4.17.20', name: 'lodash', ecosystem: 'npm', version: '4.17.20' },
+      { purl: 'pkg:npm/lodash@4.17.20', name: 'lodash' },
+    ]) {
+      const mixedResult = expectInvalidArguments(
+        await runToolContract(osvQueryBatch, raw({ packages: [mixed] })),
+      );
+      for (const surface of [mixedResult.message, mixedResult.hint, mixedResult.text]) {
+        expect(surface).toContain('Provide purl or name/ecosystem, never both.');
+        expect(surface).not.toMatch(/Unrecognized key|Unknown key/);
+      }
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('preserves Validated queries as packages. alongside missing-version recovery', async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    const reply = await runToolContract(
+      osvQueryBatch,
+      raw({ queries: [{ ecosystem: 'npm', name: 'lodash' }] }),
+    );
+    const { message, hint, text } = expectInvalidArguments(reply);
+    for (const surface of [message, hint, text]) {
+      expect(surface).toContain('Provide the installed version, or use purl.');
+      expect(surface).toContain('osv_query_package');
+      expect(surface).toContain('all_versions: true');
+      expect(surface).not.toMatch(/Unrecognized key|Unknown key/);
+    }
+    expect(hint).toContain('Validated queries as packages.');
+    expect(text).toContain('Validated queries as packages.');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('preserves integer-to-string representation repair on tuple version', async () => {
+    osvApiModule.initOsvApiService();
+    const bodies = captureOsvQueries([]);
+    const reply = await runToolContract(
+      osvQueryBatch,
+      raw({ packages: [{ name: 'jinja2', ecosystem: 'PyPI', version: 1 }] }),
+    );
+    expect(reply.isError).not.toBe(true);
+    expect(bodies).toEqual([{ package: { name: 'jinja2', ecosystem: 'PyPI' }, version: '1' }]);
+    expect(reply.structuredContent).toMatchObject({
+      results: [{ name: 'jinja2', ecosystem: 'PyPI', version: '1', error: null }],
+    });
   });
 });

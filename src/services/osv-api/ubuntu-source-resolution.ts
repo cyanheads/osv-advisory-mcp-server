@@ -12,15 +12,13 @@ const MappingResponse = z.object({
 });
 
 /** Normalize the mapping release only. Advisory lookups keep the original Ubuntu ecosystem. */
-export function ubuntuMappingRelease({ ecosystem, version }: PackageLookup): string | undefined {
+export function ubuntuMappingRelease({ ecosystem }: PackageLookup): string | undefined {
   const match = /^Ubuntu:(?:Pro:)?(?:([A-Za-z][A-Za-z0-9-]*):)?(\d{1,2}\.\d{2})(?::LTS)?$/.exec(
     ecosystem,
   );
   if (!match) return undefined;
   const [, variant, release] = match;
   if (variant === 'Pro' || variant === 'LTS') return undefined;
-  // Exact variant and pre-10 lookups retain their direct queries and cursor identities.
-  if (version !== null && (variant || release?.length === 4)) return undefined;
   return `Ubuntu:${release}`;
 }
 

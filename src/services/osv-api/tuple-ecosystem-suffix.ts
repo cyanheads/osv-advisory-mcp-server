@@ -57,6 +57,25 @@ const UBUNTU_RELEASE_BY_NUMBER = new Map(
   Array.from(UBUNTU_RELEASES.values(), (release) => [release.replace(':LTS', ''), release]),
 );
 
+/** Verified Ubuntu variant prefixes mapped from lowercased spelling to canonical OSV casing. */
+const UBUNTU_VERIFIED_VARIANTS = new Map([
+  ['pro:fips', 'Pro:FIPS'],
+  ['pro:fips-updates', 'Pro:FIPS-updates'],
+  ['pro:fips-preview', 'Pro:FIPS-preview'],
+  ['pro:realtime', 'Pro:Realtime'],
+  ['nvidia-bluefield', 'Nvidia-BlueField'],
+]);
+
+const UBUNTU_GUIDE = 'Use a release or codename such as Ubuntu:22.04:LTS or Ubuntu:jammy.';
+const UBUNTU_RELEASE_PATTERN = /^\d{1,2}\.\d{2}$/;
+const UBUNTU_VARIANT_PATTERN = /^[A-Za-z][A-Za-z0-9-]*$/;
+
+/** Resolved tuple ecosystem suffix plus whether an Ubuntu variant is unverified. */
+export interface ResolvedEcosystemSuffix {
+  suffix: string;
+  unverified?: true;
+}
+
 /** Majors whose aliases can be resolved. Exact numeric keys remain open to new releases. */
 const MAJOR_RELEASES = new Map([
   ['AlmaLinux', { alias: /^(?:el(\d+)|(\d+)\.\d+)$/, majors: ['8', '9', '10'], example: '9' }],
@@ -125,54 +144,168 @@ function invalidSuffix(base: string, suffix: string, guide: string): never {
   );
 }
 
-function ubuntuSuffix(suffix: string): string {
-  const guide = 'Use a release or codename such as Ubuntu:22.04:LTS or Ubuntu:jammy.';
+type UbuntuParseResult = ResolvedEcosystemSuffix | { nonLts: string } | { invalidGuide: string };
+
+function tryParseUbuntuSuffix(suffix: string): UbuntuParseResult | undefined {
   const explicit = /^(Pro:)?(\d{1,2}\.\d{2})(:LTS)?$/i.exec(suffix);
   if (explicit) {
     const [, pro, number = '', lts] = explicit;
-    if (lts && UBUNTU_RELEASE_BY_NUMBER.get(number) === number) {
-      return invalidSuffix(
-        'Ubuntu',
-        suffix,
-        `Use Ubuntu:${pro ? 'Pro:' : ''}${number} for this non-LTS release.`,
-      );
+    const known = UBUNTU_RELEASE_BY_NUMBER.get(number);
+    if (lts && known === number) {
+      return { nonLts: `${pro ? 'Pro:' : ''}${number}` };
     }
-    return `${pro ? 'Pro:' : ''}${number}${lts ? ':LTS' : ''}`;
+    if (pro) {
+      const resolved = known?.endsWith(':LTS') ? known : `${number}${lts ? ':LTS' : ''}`;
+      return { suffix: `Pro:${resolved}` };
+    }
+    return { suffix: `${number}${lts ? ':LTS' : ''}` };
   }
+
   const alias = /^(Pro:)?(?:ubuntu-)?([a-z]+|\d{1,2}\.\d{2})(?:\.(\d+))?(?::(LTS))?$/i.exec(suffix);
   if (alias) {
     const [, pro, value = '', , lts] = alias;
     const release = UBUNTU_RELEASES.get(value.toLowerCase()) ?? UBUNTU_RELEASE_BY_NUMBER.get(value);
-    if (release && (!lts || release.endsWith(':LTS'))) return `${pro ? 'Pro:' : ''}${release}`;
-    return invalidSuffix('Ubuntu', suffix, guide);
+    if (release) {
+      if (!lts || release.endsWith(':LTS')) return { suffix: `${pro ? 'Pro:' : ''}${release}` };
+      return { invalidGuide: UBUNTU_GUIDE };
+    }
+    return undefined;
   }
-  // Preserve the open namespace used for variants such as Pro:FIPS-updates and Nvidia-BlueField.
-  if (/^[^:]+:.+/.test(suffix)) return suffix;
-  return invalidSuffix('Ubuntu', suffix, guide);
+
+  const parts = suffix.split(':', 5);
+  const hasPro = parts[0]?.toLowerCase() === 'pro';
+  const index = hasPro ? 1 : 0;
+  const variant = parts[index];
+  const release = parts[index + 1];
+  const ltsSegment = parts[index + 2];
+  const validLength =
+    parts.length === index + 2 ||
+    (parts.length === index + 3 && ltsSegment?.toLowerCase() === 'lts');
+  if (!validLength || variant === undefined || release === undefined) return undefined;
+  if (!UBUNTU_VARIANT_PATTERN.test(variant) || !UBUNTU_RELEASE_PATTERN.test(release)) {
+    return undefined;
+  }
+  const lowerVariant = variant.toLowerCase();
+  if (lowerVariant === 'pro' || lowerVariant === 'lts' || UBUNTU_RELEASES.has(lowerVariant)) {
+    return undefined;
+  }
+
+  const hasLts = parts.length === index + 3;
+  const known = UBUNTU_RELEASE_BY_NUMBER.get(release);
+  const canonicalVariant = UBUNTU_VERIFIED_VARIANTS.get(`${hasPro ? 'pro:' : ''}${lowerVariant}`);
+  if (hasLts && known === release) {
+    const prefix = canonicalVariant ?? `${hasPro ? 'Pro:' : ''}${variant}`;
+    return { nonLts: `${prefix}:${release}` };
+  }
+  if (canonicalVariant !== undefined) {
+    const normalizedRelease = hasLts ? `${release}:LTS` : (known ?? release);
+    return { suffix: `${canonicalVariant}:${normalizedRelease}` };
+  }
+  return {
+    suffix: `${hasPro ? 'Pro:' : ''}${variant}:${release}${hasLts ? ':LTS' : ''}`,
+    unverified: true,
+  };
+}
+
+function ubuntuCanonicalHint(suffix: string): string {
+  if (suffix.length > 128) return UBUNTU_GUIDE;
+  const rawParts = suffix.split(':', 7);
+  if (rawParts.length > 6) return UBUNTU_GUIDE;
+  const parts = rawParts.filter(Boolean);
+  if (parts.length === 0) return UBUNTU_GUIDE;
+
+  if (parts.length < rawParts.length) {
+    const cleaned = tryParseUbuntuSuffix(parts.join(':'));
+    if (cleaned && 'suffix' in cleaned) return `Use Ubuntu:${cleaned.suffix}.`;
+    if (cleaned && 'nonLts' in cleaned) {
+      return `Use Ubuntu:${cleaned.nonLts} for this non-LTS release.`;
+    }
+  }
+
+  const hasPro = parts.some((part) => part.toLowerCase() === 'pro');
+  const nonMeta = parts.filter((part) => {
+    const lower = part.toLowerCase();
+    return lower !== 'pro' && lower !== 'lts';
+  });
+
+  for (const segment of nonMeta) {
+    const lower = segment.toLowerCase();
+    const verified =
+      UBUNTU_VERIFIED_VARIANTS.get(`${hasPro ? 'pro:' : ''}${lower}`) ??
+      UBUNTU_VERIFIED_VARIANTS.get(lower);
+    if (verified) {
+      const releaseSegment = nonMeta.find(
+        (candidate) =>
+          candidate !== segment &&
+          (UBUNTU_RELEASE_PATTERN.test(candidate) || UBUNTU_RELEASES.has(candidate.toLowerCase())),
+      );
+      if (releaseSegment) {
+        const resolved =
+          UBUNTU_RELEASES.get(releaseSegment.toLowerCase()) ??
+          UBUNTU_RELEASE_BY_NUMBER.get(releaseSegment) ??
+          releaseSegment;
+        return `Use Ubuntu:${verified}:${resolved}.`;
+      }
+      return `Use a release-qualified key such as Ubuntu:${verified}:22.04:LTS.`;
+    }
+  }
+
+  const hasLts = parts.some((part) => part.toLowerCase() === 'lts');
+  for (const segment of nonMeta) {
+    const lower = segment.toLowerCase();
+    const byName = UBUNTU_RELEASES.get(lower);
+    const byNumber = UBUNTU_RELEASE_BY_NUMBER.get(segment);
+    if (byName || byNumber || UBUNTU_RELEASE_PATTERN.test(segment)) {
+      const canonical = byName ?? byNumber ?? (hasLts ? `${segment}:LTS` : segment);
+      if (hasPro) return `Use Ubuntu:Pro:${canonical}.`;
+      if (hasLts && canonical.endsWith(':LTS')) return `Use Ubuntu:${canonical}.`;
+      if (byName) return `Use Ubuntu:${byName}.`;
+      if (byNumber?.endsWith(':LTS')) return `Use Ubuntu:${segment} or Ubuntu:${byNumber}.`;
+      return `Use Ubuntu:${canonical}.`;
+    }
+  }
+
+  return UBUNTU_GUIDE;
+}
+
+function ubuntuSuffix(suffix: string): ResolvedEcosystemSuffix {
+  const parsed = tryParseUbuntuSuffix(suffix);
+  if (parsed) {
+    if ('suffix' in parsed) return parsed;
+    if ('nonLts' in parsed) {
+      return invalidSuffix(
+        'Ubuntu',
+        suffix,
+        `Use Ubuntu:${parsed.nonLts} for this non-LTS release.`,
+      );
+    }
+    return invalidSuffix('Ubuntu', suffix, parsed.invalidGuide);
+  }
+  return invalidSuffix('Ubuntu', suffix, ubuntuCanonicalHint(suffix));
 }
 
 /** Resolve only the recognized release and variant spellings of a canonical base. */
-export function tupleEcosystemSuffix(base: string, suffix: string): string {
+export function tupleEcosystemSuffix(base: string, suffix: string): ResolvedEcosystemSuffix {
   if (base === 'Ubuntu') return ubuntuSuffix(suffix);
 
   const major = MAJOR_RELEASES.get(base);
   if (major) {
-    if (/^\d+$/.test(suffix)) return suffix;
+    if (/^\d+$/.test(suffix)) return { suffix };
     if (
       (base === 'Alpaquita' || base === 'BellSoft Hardened Containers') &&
       suffix.toLowerCase() === 'stream'
     )
-      return 'stream';
+      return { suffix: 'stream' };
     const match = major.alias.exec(suffix.toLowerCase());
     const release = match?.[1] ?? match?.[2];
-    if (release && major.majors.includes(release)) return release;
+    if (release && major.majors.includes(release)) return { suffix: release };
     return invalidSuffix(base, suffix, `Use a major release such as ${base}:${major.example}.`);
   }
 
   if (base === 'openEuler') {
-    if (/^\d{2}\.\d{2}-LTS(?:-SP\d+)?$/i.test(suffix)) return suffix.toUpperCase();
+    if (/^\d{2}\.\d{2}-LTS(?:-SP\d+)?$/i.test(suffix)) return { suffix: suffix.toUpperCase() };
     const servicePacks = OPENEULER_LTS_SERVICE_PACKS.get(suffix);
-    if (servicePacks === undefined) return suffix;
+    if (servicePacks === undefined) return { suffix };
     const baseline = `openEuler:${suffix}-LTS`;
     const choices = [
       baseline,
@@ -182,9 +315,11 @@ export function tupleEcosystemSuffix(base: string, suffix: string): string {
   }
 
   if (base === 'openSUSE') {
-    if (suffix.toLowerCase() === 'tumbleweed') return 'Tumbleweed';
+    if (suffix.toLowerCase() === 'tumbleweed') return { suffix: 'Tumbleweed' };
     const leap = /^leap( micro)? (\d+\.\d+)( nonfree)?$/i.exec(suffix);
-    if (leap) return `Leap${leap[1] ? ' Micro' : ''} ${leap[2]}${leap[3] ? ' NonFree' : ''}`;
+    if (leap) {
+      return { suffix: `Leap${leap[1] ? ' Micro' : ''} ${leap[2]}${leap[3] ? ' NonFree' : ''}` };
+    }
   }
 
   if (base === 'SUSE') {
@@ -193,15 +328,17 @@ export function tupleEcosystemSuffix(base: string, suffix: string): string {
     );
     if (enterprise) {
       const family = enterprise[1]?.toLowerCase() === 'server' ? 'Server' : 'Desktop';
-      return `Linux Enterprise ${family} ${enterprise[2]}${enterprise[3]?.toUpperCase() ?? ''}${enterprise[4]?.toUpperCase() ?? ''}`;
+      return {
+        suffix: `Linux Enterprise ${family} ${enterprise[2]}${enterprise[3]?.toUpperCase() ?? ''}${enterprise[4]?.toUpperCase() ?? ''}`,
+      };
     }
   }
 
   const variants = VARIANTS.get(base);
-  if (!variants) return suffix;
+  if (!variants) return { suffix };
   const separator = suffix.indexOf(':');
   const variant = separator === -1 ? suffix : suffix.slice(0, separator);
-  if (variants.includes(variant)) return suffix;
+  if (variants.includes(variant)) return { suffix };
   const matches = variants.filter((known) => known.toLowerCase() === variant.toLowerCase());
   if (matches.length > 1) {
     return invalidSuffix(
@@ -210,5 +347,5 @@ export function tupleEcosystemSuffix(base: string, suffix: string): string {
       `Choose the exact variant: ${matches.map((known) => `${base}:${known}`).join(' or ')}.`,
     );
   }
-  return matches[0] === undefined ? suffix : matches[0] + suffix.slice(variant.length);
+  return { suffix: matches[0] === undefined ? suffix : matches[0] + suffix.slice(variant.length) };
 }

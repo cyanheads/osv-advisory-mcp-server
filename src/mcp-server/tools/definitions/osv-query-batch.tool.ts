@@ -22,10 +22,13 @@ import {
   getOsvApiService,
   startQueryDeadline,
 } from '@/services/osv-api/osv-api-service.js';
+import type { PackageIdentifier } from '@/services/osv-api/package-identifier.js';
 import { type AliasIdentity, aliasGroups } from '../alias-groups.js';
 import { cursorBlock, NextCursor } from '../continuation-fields.js';
 import {
   isInconclusive,
+  UNVERIFIED_ECOSYSTEM_SUFFIX,
+  UnverifiedEcosystemSuffixField,
   VERSION_ORDERING_UNAVAILABLE,
   VersionOrderingUnavailableField,
 } from '../inconclusive-result.js';
@@ -79,25 +82,145 @@ function groupRowFindings<T extends AliasIdentity>(vulns: T[]) {
   };
 }
 
-const PackageInputSchema = z.union([
-  PackageTupleInput.extend({
+const KNOWN_ROW_KEYS: ReadonlySet<string> = new Set(['name', 'ecosystem', 'version', 'purl']);
+
+const PackageInputSchema = z
+  .looseObject({
+    ...PackageTupleInput.partial().shape,
     purl: PackagePurlInput.shape.purl
       .optional()
-      .describe('Use purl instead of the tuple, never together with name or ecosystem.'),
+      .describe(
+        'PURL alternative to name and ecosystem. Supply its version either here or separately, exactly once.',
+      ),
   })
-    .superRefine((input, ctx) => {
-      if (input.purl !== undefined)
+  .describe(
+    'One package to audit: either a {name, ecosystem, version} tuple (release-qualified Ubuntu streams, including early releases, Pro, LTS, and named variants, resolve binary names to source packages) or a {purl, version?} identifier with exactly one version source.',
+  );
+
+/** Compress sorted ascending zero-based row indices into comma-separated indices and inclusive ranges. */
+function formatIndexRanges(indices: readonly number[], separator: string): string {
+  const ranges: string[] = [];
+  for (let i = 0; i < indices.length; i++) {
+    const start = indices[i];
+    if (start === undefined) continue;
+    let end = start;
+    while (indices[i + 1] === end + 1) {
+      end++;
+      i++;
+    }
+    ranges.push(start === end ? String(start) : `${start}-${end}`);
+  }
+  return ranges.join(separator);
+}
+
+/**
+ * Validate flattened batch rows so versionless tuples and `all_versions` never surface PURL
+ * unrecognized-key errors, and range-compress affected rows at the `packages` root so recovery
+ * text survives the framework's 1,024-character per-issue line cap.
+ */
+function validateBatchRows(
+  rows: Array<z.infer<typeof PackageInputSchema>>,
+  ctx: z.RefinementCtx,
+): void {
+  const missingVersionRows: number[] = [];
+  const allVersionsRows: number[] = [];
+
+  for (const [index, row] of rows.entries()) {
+    const hasName = row.name !== undefined;
+    const hasEcosystem = row.ecosystem !== undefined;
+    const hasPurl = row.purl !== undefined;
+    const hasVersion = row.version !== undefined;
+    const hasAllVersions = Object.hasOwn(row, 'all_versions') && row.all_versions !== undefined;
+    const wantsAllVersions = hasAllVersions && row.all_versions !== false;
+
+    if (hasPurl) {
+      if (hasName || hasEcosystem) {
         ctx.addIssue({
           code: 'custom',
-          path: ['purl'],
+          path: [index, 'purl'],
           message: 'Provide purl or name/ecosystem, never both.',
         });
-    })
-    .describe(
-      'Exact package tuple. Ubuntu:YY.MM, including Pro and LTS, resolves binary names to source packages.',
-    ),
-  PackagePurlInput.describe('PURL alternative with exactly one version source.'),
-]);
+      }
+      if (hasAllVersions) allVersionsRows.push(index);
+      const unknownKeys = Object.keys(row).filter(
+        (key) => !KNOWN_ROW_KEYS.has(key) && key !== 'all_versions',
+      );
+      if (unknownKeys.length > 0) {
+        ctx.addIssue({
+          code: 'unrecognized_keys',
+          keys: unknownKeys,
+          path: [index],
+          message:
+            unknownKeys.length === 1
+              ? `Unrecognized key: "${unknownKeys[0]}"`
+              : `Unrecognized keys: ${unknownKeys.map((key) => `"${key}"`).join(', ')}`,
+        });
+      }
+      continue;
+    }
+
+    if (hasName || hasEcosystem) {
+      if (!hasName) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [index, 'name'],
+          message: 'Provide name for a tuple query, or use purl.',
+        });
+      }
+      if (!hasEcosystem) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [index, 'ecosystem'],
+          message: 'Provide ecosystem for a tuple query, or use purl.',
+        });
+      }
+      if (!hasVersion) {
+        missingVersionRows.push(index);
+      } else if (wantsAllVersions) {
+        allVersionsRows.push(index);
+      }
+      continue;
+    }
+
+    ctx.addIssue({
+      code: 'custom',
+      path: [index],
+      message: 'Provide a {name, ecosystem, version} tuple or a {purl, version?} identifier.',
+    });
+    if (wantsAllVersions) allVersionsRows.push(index);
+  }
+
+  if (missingVersionRows.length > 0) {
+    const label = missingVersionRows.length === 1 ? 'row' : 'rows';
+    ctx.addIssue({
+      code: 'custom',
+      path: [],
+      message: `Provide the installed version, or use purl. osv_query_batch checks exact versions only; call osv_query_package with all_versions: true to list a package's advisories across versions. Missing version at ${label} ${formatIndexRanges(missingVersionRows, ', ')}.`,
+    });
+  }
+
+  if (allVersionsRows.length > 0) {
+    const label = allVersionsRows.length === 1 ? 'row' : 'rows';
+    ctx.addIssue({
+      code: 'custom',
+      path: [],
+      message: `osv_query_batch does not support all_versions; omit all_versions to check an exact version, or call osv_query_package with all_versions: true to list a package's advisories across versions. Unsupported all_versions at ${label} ${formatIndexRanges(allVersionsRows, ', ')}.`,
+    });
+  }
+}
+
+/** Strip legacy extra properties from validated tuple rows so parsed inputs and revisions match. */
+function stripBatchRowExtras(rows: Array<z.infer<typeof PackageInputSchema>>) {
+  return rows.map((row) =>
+    row.purl !== undefined
+      ? { purl: row.purl, ...(row.version === undefined ? {} : { version: row.version }) }
+      : {
+          ...(row.name === undefined ? {} : { name: row.name }),
+          ...(row.ecosystem === undefined ? {} : { ecosystem: row.ecosystem }),
+          ...(row.version === undefined ? {} : { version: row.version }),
+        },
+  );
+}
 
 const BATCH_PROCESS_LIMIT = 1000;
 const BATCH_SUBMISSION_LIMIT = 5000;
@@ -162,6 +285,7 @@ const PerPackageResultSchema = z.object({
     .describe(
       'Ubuntu source resolution was unavailable. A result without findings is inconclusive.',
     ),
+  unverifiedEcosystemSuffix: UnverifiedEcosystemSuffixField,
   versionOrderingUnavailable: VersionOrderingUnavailableField,
   vulnerable: z.boolean().describe('True if any vulnerabilities were found. False on error.'),
   nextCursor: RowNextCursor,
@@ -191,8 +315,8 @@ const PerPackageResultSchema = z.object({
 
 /**
  * Row fields a failed lookup still answers: the caller's identifier, the Ubuntu source
- * resolution that ran before the advisory lookup, whether the version can be ordered, and the
- * failure itself.
+ * resolution that ran before the advisory lookup, whether an Ubuntu variant suffix is unverified,
+ * whether the version can be ordered, and the failure itself.
  */
 const FAILED_ROW_FIELDS: ReadonlySet<string> = new Set([
   'name',
@@ -201,6 +325,7 @@ const FAILED_ROW_FIELDS: ReadonlySet<string> = new Set([
   'purl',
   'sourceNames',
   'sourceResolutionUnavailable',
+  'unverifiedEcosystemSuffix',
   'versionOrderingUnavailable',
   'error',
 ] satisfies Array<keyof z.infer<typeof PerPackageResultSchema>>);
@@ -270,6 +395,12 @@ const BatchFullOutput = z.object({
         .describe(
           'Zero-based original rows with unavailable Ubuntu source resolution, as comma-separated indices and inclusive ranges (e.g. 0,3-5). Retrieve details at /results/<index>.',
         ),
+      unverifiedEcosystemSuffixRowRanges: z
+        .string()
+        .optional()
+        .describe(
+          'Zero-based original rows whose Ubuntu ecosystem suffix uses an unverified variant stream, in the same format. These rows are never counted clean. Retrieve details at /results/<index>.',
+        ),
       versionOrderingUnavailableRowRanges: z
         .string()
         .optional()
@@ -318,17 +449,13 @@ function isInformationalOnly(row: z.infer<typeof PerPackageResultSchema>): boole
 /** Zero-based rows carrying `flag`, as comma-separated indices and inclusive ranges. */
 function rowRanges(
   rows: Array<z.infer<typeof PerPackageResultSchema>>,
-  flag: 'sourceResolutionUnavailable' | 'versionOrderingUnavailable',
+  flag: 'sourceResolutionUnavailable' | 'unverifiedEcosystemSuffix' | 'versionOrderingUnavailable',
 ): string | undefined {
-  const marks = rows.map((row) => row[flag] === true);
-  const ranges: string[] = [];
-  for (let index = 0; index < marks.length; index++) {
-    if (!marks[index]) continue;
-    const start = index;
-    while (marks[index + 1]) index++;
-    ranges.push(start === index ? String(start) : `${start}-${index}`);
+  const indices: number[] = [];
+  for (const [index, row] of rows.entries()) {
+    if (row[flag] === true) indices.push(index);
   }
-  return ranges.length === 0 ? undefined : ranges.join(',');
+  return indices.length === 0 ? undefined : formatIndexRanges(indices, ',');
 }
 
 function renderBatch(result: z.infer<typeof BatchOutput>): Array<{ type: 'text'; text: string }> {
@@ -376,14 +503,13 @@ function renderBatch(result: z.infer<typeof BatchOutput>): Array<{ type: 'text';
     'truncatedRows',
   ] as const)
     lines.push(`${key}: ${JSON.stringify(summary[key])}`);
-  if (summary.sourceResolutionUnavailableRowRanges !== undefined)
-    lines.push(
-      `sourceResolutionUnavailableRowRanges: ${summary.sourceResolutionUnavailableRowRanges}`,
-    );
-  if (summary.versionOrderingUnavailableRowRanges !== undefined)
-    lines.push(
-      `versionOrderingUnavailableRowRanges: ${summary.versionOrderingUnavailableRowRanges}`,
-    );
+  for (const key of [
+    'sourceResolutionUnavailableRowRanges',
+    'unverifiedEcosystemSuffixRowRanges',
+    'versionOrderingUnavailableRowRanges',
+  ] as const) {
+    if (summary[key] !== undefined) lines.push(`${key}: ${summary[key]}`);
+  }
 
   const vulnerable = result.results.filter((r) => r.vulnerable);
   if (vulnerable.length > 0) {
@@ -464,19 +590,21 @@ function renderBatch(result: z.infer<typeof BatchOutput>): Array<{ type: 'text';
   result.results.forEach((row, index) => {
     if (row.sourceNames !== undefined)
       lines.push(`Row ${index} queried Ubuntu names: ${row.sourceNames.map(esc).join(', ')}`);
-    if (row.sourceResolutionUnavailable) {
+    if (isInconclusive(row)) {
       const outcome =
         !row.vulnerable && row.error === null && !row.truncated ? ' No findings.' : '';
-      lines.push(
-        `Row ${index}: ${callerCode(row.name)} @ ${callerCode(row.version)} (${escapeMarkdownInline(row.ecosystem)}) — Ubuntu source resolution unavailable.${outcome} An empty result is inconclusive.`,
-      );
-    }
-    if (row.versionOrderingUnavailable) {
-      const outcome =
-        !row.vulnerable && row.error === null && !row.truncated ? ' No findings.' : '';
-      lines.push(
-        `Row ${index}: ${callerCode(row.name)} @ ${callerCode(row.version)} (${escapeMarkdownInline(row.ecosystem)}) —${outcome} ${VERSION_ORDERING_UNAVAILABLE}`,
-      );
+      const prefix = `Row ${index}: ${callerCode(row.name)} @ ${callerCode(row.version)} (${escapeMarkdownInline(row.ecosystem)}) —`;
+      if (row.sourceResolutionUnavailable) {
+        lines.push(
+          `${prefix} Ubuntu source resolution unavailable.${outcome} An empty result is inconclusive.`,
+        );
+      }
+      if (row.unverifiedEcosystemSuffix) {
+        lines.push(`${prefix}${outcome} ${UNVERIFIED_ECOSYSTEM_SUFFIX}`);
+      }
+      if (row.versionOrderingUnavailable) {
+        lines.push(`${prefix}${outcome} ${VERSION_ORDERING_UNAVAILABLE}`);
+      }
     }
     if (row.nextCursor !== undefined)
       lines.push(`Row ${index} → osv_query_package: ${cursorBlock(row.nextCursor).text}`);
@@ -489,7 +617,7 @@ function renderBatch(result: z.infer<typeof BatchOutput>): Array<{ type: 'text';
 export function createOsvQueryBatch(serveOverCap: boolean) {
   const maxSubmitted = serveOverCap ? BATCH_SUBMISSION_LIMIT : BATCH_PROCESS_LIMIT;
   return tool('osv_query_batch', {
-    description: `Query vulnerabilities for multiple packages in one call — the primary tool for dependency audits, SBOM scanning, and lockfile triage. Submit up to ${maxSubmitted} mixed {name, ecosystem, version} tuples and {purl, version?} identifiers, with exactly one embedded or separate version per PURL. The first ${BATCH_PROCESS_LIMIT} entries are processed. Follow summary.nextInputOffset to submit the remaining slice. Pass a row's nextCursor as cursor to osv_query_package with that row's identifier. Each entry in the response corresponds positionally to the input. Each finding includes CVE aliases for chaining to nist-nvd-mcp-server for CVSS scoring. Large replies retain the complete summary. For overflow, repeat the original packages array with page: overflow.page. Continue the same path with offset: page.nextOffset and revision: page.revision until nextOffset is null. Retrieve each entries[].deferred.path separately at offset zero without a revision. Do not pass the output page object as input. /results/17 selects original input row 17, even when earlier rows failed. Pages are fresh lookups and do not recompute the initial summary; restart a changed node without a revision. Transmission overflow and upstream truncated are separate; neither confirms clean.`,
+    description: `Query vulnerabilities for multiple packages in one call — the primary tool for dependency audits, SBOM scanning, and lockfile triage. Submit up to ${maxSubmitted} mixed {name, ecosystem, version} tuples and {purl, version?} identifiers, with exactly one embedded or separate version per PURL. Release-qualified Ubuntu tuples (including early releases, Pro, LTS, and named variants) and numeric Ubuntu PURLs resolve binary names to source packages; syntactically valid unverified Ubuntu variants still query OSV but mark coverage inconclusive. The first ${BATCH_PROCESS_LIMIT} entries are processed. Follow summary.nextInputOffset to submit the remaining slice. Pass a row's nextCursor as cursor to osv_query_package with that row's identifier. Each entry in the response corresponds positionally to the input. Each finding includes CVE aliases for chaining to nist-nvd-mcp-server for CVSS scoring. Large replies retain the complete summary. For overflow, repeat the original packages array with page: overflow.page. Continue the same path with offset: page.nextOffset and revision: page.revision until nextOffset is null. Retrieve each entries[].deferred.path separately at offset zero without a revision. Do not pass the output page object as input. /results/17 selects original input row 17, even when earlier rows failed. Pages are fresh lookups and do not recompute the initial summary; restart a changed node without a revision. Transmission overflow and upstream truncated are separate; neither confirms clean.`,
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
     input: z.object({
@@ -497,11 +625,13 @@ export function createOsvQueryBatch(serveOverCap: boolean) {
         'Repeat the original packages array with page: overflow.page first. Continue using path, offset: page.nextOffset and revision: page.revision. /results/17/... keeps original row index 17; start deferred children without a revision.',
       ),
       packages: z
-        .array(PackageInputSchema.describe('One package to audit.'))
+        .array(PackageInputSchema)
         .min(1)
         .max(maxSubmitted)
+        .superRefine(validateBatchRows)
+        .overwrite(stripBatchRowExtras)
         .describe(
-          'Packages to audit. Ubuntu:YY.MM tuples and numeric Ubuntu PURLs resolve binaries to source packages. Use a source name and release tuple for early releases such as Ubuntu:6.06:LTS and named variants such as Ubuntu:Pro:FIPS-updates:22.04:LTS. One entry per dependency. Positional: result[i] corresponds to packages[i].',
+          'Packages to audit. Release-qualified Ubuntu tuples (including early releases, Pro, LTS, and named variants) and numeric Ubuntu PURLs resolve binaries to source packages. One entry per dependency. Positional: result[i] corresponds to packages[i].',
         ),
     }),
     // OSV's own querybatch body names this list `queries`.
@@ -544,10 +674,12 @@ export function createOsvQueryBatch(serveOverCap: boolean) {
     async handler(input, ctx) {
       ctx.log.info('OSV batch query', { packageCount: input.packages.length });
       const submittedPackages = input.packages.length;
-      const packages = input.packages
+      const packages: PackageIdentifier[] = input.packages
         .slice(0, BATCH_PROCESS_LIMIT)
         .map((pkg) =>
-          'name' in pkg ? { name: pkg.name, ecosystem: pkg.ecosystem, version: pkg.version } : pkg,
+          pkg.purl !== undefined
+            ? { purl: pkg.purl, ...(pkg.version === undefined ? {} : { version: pkg.version }) }
+            : PackageTupleInput.parse(pkg),
         );
       const unprocessedCount = submittedPackages - packages.length;
       const nextInputOffset = unprocessedCount > 0 ? packages.length : null;
@@ -566,6 +698,9 @@ export function createOsvQueryBatch(serveOverCap: boolean) {
         ...(r.sourceResolutionUnavailable === undefined
           ? {}
           : { sourceResolutionUnavailable: r.sourceResolutionUnavailable }),
+        ...(r.unverifiedEcosystemSuffix === undefined
+          ? {}
+          : { unverifiedEcosystemSuffix: r.unverifiedEcosystemSuffix }),
         ...(r.versionOrderingUnavailable === undefined
           ? {}
           : { versionOrderingUnavailable: r.versionOrderingUnavailable }),
@@ -652,6 +787,7 @@ export function createOsvQueryBatch(serveOverCap: boolean) {
       const errorRows = results.flatMap((row, index) => (row.error !== null ? [index] : []));
       const truncatedRows = results.flatMap((row, index) => (row.truncated ? [index] : []));
       const unresolvedRanges = rowRanges(results, 'sourceResolutionUnavailable');
+      const unverifiedRanges = rowRanges(results, 'unverifiedEcosystemSuffix');
       const unorderedRanges = rowRanges(results, 'versionOrderingUnavailable');
       const vulnerableCount = vulnerableRows.length;
       const errorCount = errorRows.length;
@@ -681,6 +817,9 @@ export function createOsvQueryBatch(serveOverCap: boolean) {
         ...(unresolvedRanges === undefined
           ? {}
           : { sourceResolutionUnavailableRowRanges: unresolvedRanges }),
+        ...(unverifiedRanges === undefined
+          ? {}
+          : { unverifiedEcosystemSuffixRowRanges: unverifiedRanges }),
         ...(unorderedRanges === undefined
           ? {}
           : { versionOrderingUnavailableRowRanges: unorderedRanges }),

@@ -31,6 +31,8 @@ export interface ResolvedPackage {
   embeddedVersion?: boolean;
   name: string;
   purl?: string;
+  /** True when an Ubuntu tuple or package-wide PURL used a syntactically valid but unverified variant suffix. */
+  unverifiedEcosystemSuffix?: true;
   version: string;
   /** Absent when the effective coordinate must be sent as a tuple. */
   wirePurl?: string;
@@ -224,20 +226,24 @@ function alpineBranch(release: string): string {
  * The ecosystem a tuple names, with its base folded and recognized suffix aliases resolved. A suffix on
  * a base that takes none fails before any request, since OSV.dev answers it with no results.
  */
-function tupleEcosystem(value: string): string {
+function tupleEcosystem(value: string): { ecosystem: string; unverifiedEcosystemSuffix?: true } {
   const ecosystem = canonicalEcosystem(value);
   const separator = ecosystem.indexOf(':');
   const base = separator < 0 ? ecosystem : ecosystem.slice(0, separator);
   const suffix = separator < 0 ? undefined : ecosystem.slice(separator + 1);
-  if (base === 'Alpine') return `Alpine:${alpineBranch(suffix ?? '')}`;
-  if (suffix === undefined) return ecosystem;
+  if (base === 'Alpine') return { ecosystem: `Alpine:${alpineBranch(suffix ?? '')}` };
+  if (suffix === undefined) return { ecosystem };
   if (NO_SUFFIX_ECOSYSTEMS.has(base))
     throw validationError(
       `Ecosystem "${value}" is not valid: ${base} takes no suffix. Use "${base}".`,
       { reason: 'invalid_ecosystem' },
     );
-  if (base === 'Debian') return `Debian:${resolveDebianRelease(suffix, 'suffix')}`;
-  return `${base}:${tupleEcosystemSuffix(base, suffix)}`;
+  if (base === 'Debian') return { ecosystem: `Debian:${resolveDebianRelease(suffix, 'suffix')}` };
+  const resolved = tupleEcosystemSuffix(base, suffix);
+  return {
+    ecosystem: `${base}:${resolved.suffix}`,
+    ...(resolved.unverified ? { unverifiedEcosystemSuffix: true as const } : {}),
+  };
 }
 
 type PurlParts = ReturnType<typeof PackageURL.parseString>;
@@ -396,11 +402,16 @@ export function resolvePackage(input: PackageIdentifier | PackageWide): PackageL
 function resolveTuple(
   input: Omit<TupleIdentifier, 'version'> & { version: string | null },
 ): PackageLookup {
-  const ecosystem = tupleEcosystem(input.ecosystem);
+  const { ecosystem, unverifiedEcosystemSuffix } = tupleEcosystem(input.ecosystem);
   const version = input.version === null ? null : exactVersion(input.version, ecosystem);
   const name =
     ecosystem === 'Maven' || ecosystem.startsWith('Maven:') ? mavenName(input.name) : input.name;
-  return { name, ecosystem, version };
+  return {
+    name,
+    ecosystem,
+    version,
+    ...(unverifiedEcosystemSuffix ? { unverifiedEcosystemSuffix } : {}),
+  };
 }
 
 /** A padded PURL resolves exactly as its unpadded form, keeping the caller's PURL for echoes. */
@@ -456,7 +467,7 @@ function resolvePurl(input: { purl: string; version?: string | null | undefined 
   }
   if (ecosystem === 'Ubuntu' && distro) {
     const release = /^(?:ubuntu-)?([0-9]{1,2}\.[0-9]{2})(?:\.[0-9]+)?$/.exec(distro);
-    if (release && release[0] === distro && (version === null || release[1]?.length === 5)) {
+    if (release && release[0] === distro) {
       return {
         name,
         ecosystem: `Ubuntu:${release[1]}`,
@@ -466,7 +477,7 @@ function resolvePurl(input: { purl: string; version?: string | null | undefined 
       };
     }
     if (version === null) {
-      return { name, ecosystem: tupleEcosystem(`Ubuntu:${distro}`), version, purl: input.purl };
+      return { name, ...tupleEcosystem(`Ubuntu:${distro}`), version, purl: input.purl };
     }
   }
   if (ecosystem === 'Packagist' && parsed.qualifiers?.repository_url)
