@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.1](changelog/0.7.x/0.7.1.md) — 2026-12-26
+
+Fix Ubuntu suffix resolution, exact binary-to-source mapping on variants and pre-10 releases, and batch missing-version errors; add vulnerability_id and vulnId aliases.
+
 ## [0.7.0](changelog/0.7.x/0.7.0.md) — 2026-12-14 · ⚠️ Breaking
 
 Track advisories across package versions and see the source of each batch severity label. Package-wide queries return null for queryMeta.version.
