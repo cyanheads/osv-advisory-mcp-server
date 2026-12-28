@@ -1,6 +1,6 @@
 # osv-advisory-mcp-server - Directory Structure
 
-Generated on: 2026-12-15 00:38:06
+Generated on: 2026-12-28 20:20:00
 
 ```text
 osv-advisory-mcp-server/
@@ -140,7 +140,6 @@ osv-advisory-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   ├── scan-osv-export.py
 │   └── tree.ts
@@ -166,13 +165,18 @@ osv-advisory-mcp-server/
 │   │       ├── alias-groups.ts
 │   │       ├── continuation-fields.ts
 │   │       ├── inconclusive-result.ts
+│   │       ├── known-exploited-fields.ts
 │   │       ├── package-input.ts
 │   │       ├── render-escape.ts
 │   │       ├── response-pages.ts
 │   │       └── upstream-ids.ts
 │   ├── services/
+│   │   ├── deps-dev/
+│   │   │   ├── deps-dev-normalizer.ts
+│   │   │   └── deps-dev-service.ts
 │   │   └── osv-api/
 │   │       ├── affected-match.ts
+│   │       ├── cisa-kev.ts
 │   │       ├── ecosystem-catalog.ts
 │   │       ├── local-version-match.ts
 │   │       ├── osv-api-service.ts
@@ -188,7 +192,27 @@ osv-advisory-mcp-server/
 │   ├── config/
 │   │   └── server-config.test.ts
 │   ├── fixtures/
+│   │   ├── cisa-kev/
+│   │   │   └── cisa-kev-trimmed.json
+│   │   ├── deps-dev/
+│   │   │   ├── get-cargo-serde-1.0.210.json
+│   │   │   ├── get-cargo-serde-1.0.229.json
+│   │   │   ├── get-go-docker-incompatible.json
+│   │   │   ├── get-go-gin-v1.9.1.json
+│   │   │   ├── get-go-pseudo.json
+│   │   │   ├── get-maven-log4j-core-2.14.1.json
+│   │   │   ├── get-npm-inflight-1.0.6.json
+│   │   │   ├── get-NPM-lodash-4.17.21.json
+│   │   │   ├── get-npm-scoped-babel-core-7.24.0.json
+│   │   │   ├── get-nuget-Newtonsoft.Json-13.0.3.json
+│   │   │   ├── get-nuget-WindowsAzure.Storage-9.3.3.json
+│   │   │   ├── get-pypi-PyYAML-6.0.1.json
+│   │   │   ├── get-pypi-setuptools-72.0.0.json
+│   │   │   ├── get-pypi-torch-2.1.0.json
+│   │   │   ├── get-rubygems-grpc-1.54.0.json
+│   │   │   └── post-v3alpha-versionbatch.json
 │   │   └── osv/
+│   │       ├── CVE-2024-36971.json
 │   │       ├── CVE-2025-31115.json
 │   │       ├── CVE-2026-34743.json
 │   │       ├── DEBIAN-CVE-2024-3094.json
@@ -196,6 +220,7 @@ osv-advisory-mcp-server/
 │   │       ├── GHSA-29mw-wpgm-hmr9.json
 │   │       ├── GHSA-2jv5-9r88-3w3p.json
 │   │       ├── GHSA-46g3-37rh-v698.json
+│   │       ├── GHSA-4x49-vf9v-38px.json
 │   │       ├── GHSA-5xjx-3w67-w9x9.json
 │   │       ├── GHSA-6757-jp84-gxfx.json
 │   │       ├── GHSA-6f4g-xm8v-pgv6.json
@@ -206,18 +231,24 @@ osv-advisory-mcp-server/
 │   │       ├── GHSA-g699-3x6g-wm3g.json
 │   │       ├── GHSA-g85v-wf27-67xc.json
 │   │       ├── GHSA-jf3h-8jvx-vcrg.json
+│   │       ├── GHSA-jfh8-c2jp-5v3q.json
 │   │       ├── GHSA-mcph-m25j-8j63.json
 │   │       ├── GHSA-mrrh-fwg8-r2c3.json
 │   │       ├── GHSA-mxr3-8whj-j74r.json
 │   │       ├── GHSA-qmg3-hpqr-gqvc.json
+│   │       ├── GHSA-qw6h-vgh9-j6wx.json
 │   │       ├── GHSA-rm8w-w798-g545.json
 │   │       ├── GHSA-rp9w-3fw7-7cwq.json
+│   │       ├── GHSA-rv95-896h-c2vc.json
 │   │       ├── GHSA-vfv3-9w6v-23jp.json
 │   │       ├── GHSA-vxmw-7h4f-hqxh.json
 │   │       ├── GHSA-whr6-fgpq-fpv9.json
 │   │       ├── GHSA-xcf7-88g6-7xr8.json
 │   │       ├── GO-2022-0969.json
 │   │       ├── HSEC-2023-0001.json
+│   │       ├── MAL-2025-46974.json
+│   │       ├── MAL-2025-47141.json
+│   │       ├── MAL-2025-924.json
 │   │       ├── OESA-2023-1092.json
 │   │       ├── PYSEC-2022-190.json
 │   │       ├── PYSEC-2022-304.json
@@ -225,8 +256,10 @@ osv-advisory-mcp-server/
 │   │       ├── RUSTSEC-2020-0071.json
 │   │       ├── RUSTSEC-2021-0139.json
 │   │       ├── UBUNTU-CVE-2022-1271.json
+│   │       ├── UBUNTU-CVE-2023-4863.json
 │   │       ├── UBUNTU-CVE-2024-3094.json
 │   │       ├── UBUNTU-CVE-2025-31115.json
+│   │       ├── USN-5314-1.json
 │   │       └── V8-FRESHNESS.json
 │   ├── helpers/
 │   │   ├── argument-rejection.ts
@@ -239,6 +272,9 @@ osv-advisory-mcp-server/
 │   │   └── mcpb-runtime.test.ts
 │   ├── services/
 │   │   ├── affected-match.test.ts
+│   │   ├── cisa-kev.test.ts
+│   │   ├── deps-dev-normalizer.test.ts
+│   │   ├── deps-dev-service.test.ts
 │   │   ├── identifier-timing.test.ts
 │   │   ├── local-version-match.test.ts
 │   │   ├── osv-api-service.test.ts
@@ -258,11 +294,13 @@ osv-advisory-mcp-server/
 │       ├── osv-all-versions.test.ts
 │       ├── osv-continuation.test.ts
 │       ├── osv-get-vulnerability.tool.test.ts
+│       ├── osv-known-exploited.test.ts
 │       ├── osv-list-ecosystems.tool.test.ts
 │       ├── osv-native-batch.tool.test.ts
 │       ├── osv-query-batch.tool.test.ts
 │       ├── osv-query-commit.tool.test.ts
 │       ├── osv-query-package.tool.test.ts
+│       ├── osv-release-verification.test.ts
 │       ├── osv-ubuntu-resolution.test.ts
 │       ├── purl-query.test.ts
 │       ├── query-guidance.test.ts

@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.2](changelog/0.7.x/0.7.2.md) — 2026-12-28
+
+Add deps.dev release checks, inline CISA KEV flagging, batch maliciousRows, and 404 alias recovery; fix Ubuntu variant verification, Ubuntu PURL distro scoping, and RubyGems platform stripping.
+
 ## [0.7.1](changelog/0.7.x/0.7.1.md) — 2026-12-26
 
 Fix Ubuntu suffix resolution, exact binary-to-source mapping on variants and pre-10 releases, and batch missing-version errors; add vulnerability_id and vulnId aliases.
