@@ -2,9 +2,9 @@
 
 **Server:** osv-advisory-mcp-server
 **Version:** 0.7.1
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.6.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -210,12 +210,17 @@ src/
   config/
     server-config.ts                    # Server-specific env vars (Zod schema)
   services/
+    deps-dev/
+      deps-dev-normalizer.ts            # Bare-ecosystem normalization & canonical key mapping for deps.dev
+      deps-dev-service.ts               # Isolated deps.dev v3 GET / v3alpha versionbatch client & BoundedCache
     osv-api/
       osv-api-service.ts                # OSV query coordination and normalization
       osv-http.ts                       # OSV transport, deadlines, retries and rejection parsing
+      cisa-kev.ts                       # CISA KEV catalog client, BoundedCache, and CVE matcher
       affected-match.ts                 # Which affected[] entries match a queried package (fixedVersions, severity scope)
       local-version-match.ts            # SemVer range matching for ecosystems OSV cannot order (GitHub Actions)
-      package-identifier.ts             # PURL parsing and OSV package coordinates
+      package-identifier.ts             # PURL parsing, RubyGems platform stripping, and OSV package coordinates
+      tuple-ecosystem-suffix.ts         # Canonical tuple/PURL ecosystem suffixes & per-release Ubuntu variant checks
       ecosystem-catalog.ts              # Canonical ecosystem names and base-name case normalization
       query-cursor.ts                   # Opaque OSV continuation bound to the query and version scope
       ubuntu-source-resolution.ts       # Release-scoped Ubuntu binary-to-source resolution
@@ -229,7 +234,8 @@ src/
       continuation-fields.ts            # Shared schemas and rendering for OSV query continuation
       upstream-ids.ts                   # Shared schema for upstream advisory IDs
       alias-groups.ts                   # Alias-equivalence groups behind sameAs and distinctVulnCount
-      inconclusive-result.ts            # Lookup flags that keep an empty result from reading clean
+      inconclusive-result.ts            # Lookup flags and release-verification schema keeping empty results from reading clean
+      known-exploited-fields.ts         # Shared CISA KEV schemas, warnings, and rendering helpers
       definitions/
         osv-query-package.tool.ts       # osv_query_package — exact-version checks and package-wide advisories
         osv-query-batch.tool.ts         # osv_query_batch — batch dependency audit
@@ -318,7 +324,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `package.json` author, env-var parity, MCPB exclusions, plugins, and published skills (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree, one `@opentelemetry/api` version for the framework and the OTel SDK (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
@@ -400,7 +406,7 @@ import { getMyService } from '@/services/my-domain/my-service.js';
 ## Checklist
 
 - [ ] Zod schemas: all fields have `.describe()` and use JSON-Schema-serializable types. Input transforms list as the input type. Output transforms are unsupported.
-- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
+- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). Regex/length constraints: declare them plainly on a `readOnlyHint: true` tool, where the framework reads a refused `''` as unset; on a tool that writes, wrap the field in the `blankAsUnset` helper from `add-tool`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.enrich` for clean-result notices, and `ctx.signal` for cancellable upstream calls
 - [ ] Handlers throw on failure — error factories or plain `Error`, no try/catch
