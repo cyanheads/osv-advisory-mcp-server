@@ -57,7 +57,7 @@ Check a package version or Git commit against OSV.dev, track advisories across p
 - Each advisory carries CVE `aliases`, optional `upstream` IDs, `sameAs` IDs of the other advisories in the result for the same vulnerability, `severityLabel` with its `severitySource`, an optional RustSec `informational` kind (`unmaintained`, `unsound`, or `notice`), inline CISA KEV matches in `knownExploited` (`[{ cveId, dateAdded }]` across `id`, `aliases`, and `upstream`, never `related`; absence means absent from CISA KEV, not unexploited), the queried package's `fixedVersions`, `affectedRanges`, and `cweIds`. `knownExploitedCatalogUnavailable: true` is set without failing OSV results if the CISA KEV feed cannot be loaded (direct `.../knownExploited` field pages then fail with `ServiceUnavailable`). `queryMeta.vulnCount` counts every advisory; `queryMeta.distinctVulnCount` counts advisories that share an ID or alias once
 - On complete, initial, exact, 0-advisory lookups in bare `npm`, `PyPI`, `Maven`, `Go` (excluding `stdlib`/`toolchain`), `crates.io`, `NuGet`, and `RubyGems`, the tool also checks deps.dev and returns `release` (`status`, `publishedAt`, `deprecated`, `deprecatedReason`). `release.status === "not_found"` means the release is absent from deps.dev's public index (typo, unreleased, private, or unindexed) and marks the result inconclusive rather than clean; `deprecated: true` surfaces deprecated, yanked, or retracted releases; `unchecked` leaves OSV clean status intact
 - `truncated: true` indicates more OSV pages remain. Pass `nextCursor` as `cursor` with the same identifier and version scope to continue. Repeat that input cursor alongside `page` when retrieving fields from a resumed reply. Only a complete initial lookup with an exact version, verified ecosystem suffix, successful source resolution, available version ordering, and `release.status !== "not_found"` can confirm no known matches. An empty terminal resume only confirms exhaustion of the continuation
-- When upgrading from before 0.6.0, restart any Ubuntu PURL query with a numeric distro qualifier by omitting its old cursor. The new query scopes findings to the requested release
+- When upgrading from before 0.7.2 (or before 0.6.0 for numeric `distro` qualifiers), restart any Ubuntu PURL query with a `distro` qualifier by omitting its old cursor. The new query scopes findings to the requested release
 
 ---
 
@@ -183,7 +183,7 @@ When on, the server sends a summary to `https://telemetry.cyanheads.com/v1/repor
 
 ### Local development
 
-Requires [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
+Requires [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+).
 
 ```sh
 git clone https://github.com/cyanheads/osv-advisory-mcp-server.git
