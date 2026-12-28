@@ -8,7 +8,7 @@ import { osvQueryPackage } from '@/mcp-server/tools/definitions/osv-query-packag
 import { initOsvApiService } from '@/services/osv-api/osv-api-service.js';
 import { encodeQueryCursor } from '@/services/osv-api/query-cursor.js';
 import { contentText } from '../helpers/markdown.js';
-import { loadOsvRecord } from '../helpers/osv-fixtures.js';
+import { defaultCisaKevResponse, loadOsvRecord } from '../helpers/osv-fixtures.js';
 
 const lodash = { name: 'lodash', ecosystem: 'npm' };
 const action = { name: 'tj-actions/changed-files', ecosystem: 'GitHub Actions' };
@@ -242,7 +242,10 @@ it.each([
 it('returns all action advisories without version ordering and isolates both cursor directions', async () => {
   const ids = ['GHSA-mcph-m25j-8j63', 'GHSA-mrrh-fwg8-r2c3'];
   const vulns = ids.map(loadOsvRecord);
-  const fetch = vi.fn(async () => Response.json({ vulns, next_page_token: 'same' }));
+  const fetch = vi.fn(async (url: string | URL) => {
+    if (new URL(String(url)).hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+    return Response.json({ vulns, next_page_token: 'same' });
+  });
   vi.stubGlobal('fetch', fetch);
   const wide = await monitor(action);
   expect(wide.vulns?.map((v) => v.id)).toEqual(ids);
@@ -269,7 +272,9 @@ it('returns all action advisories without version ordering and isolates both cur
       expect(contentText(reply)).toContain('invalid_cursor');
     }
   }
-  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(
+    fetch.mock.calls.filter(([url]) => new URL(String(url)).hostname === 'api.osv.dev'),
+  ).toHaveLength(2);
 });
 
 it('keeps scope on resumed overflow, nested fields, advisory slices and exhaustion', async () => {
@@ -339,7 +344,9 @@ it('resumes Ubuntu source tokens before pending sources and rejects an exact pin
     cursor: first.nextCursor,
   });
   expect(contentText(mismatch)).toContain('invalid_cursor');
-  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(
+    fetch.mock.calls.filter(([url]) => new URL(String(url)).hostname === 'api.osv.dev'),
+  ).toHaveLength(2);
   const second = await monitor({ ...input, cursor: first.nextCursor });
   expect(second.text).toContain('OSV-first');
   expect(second.truncated).toBe(true);
@@ -398,13 +405,58 @@ it('propagates unverified Ubuntu variant warnings through all_versions tuple, PU
       unverifiedEcosystemSuffix: true,
     });
     expect(first.text).toContain('Ubuntu source resolution was unavailable');
-    expect(first.text).toContain('unverified variant stream');
+    expect(first.text).toContain('unverified variant or variant-release stream');
     for (const page of [{ path: '/vulns' }, { path: '/id', advisoryId: 'OSV-unverified' }]) {
       const next = await monitor({ ...input, cursor: first.nextCursor, page });
       expect(next.text).toContain('Ubuntu source resolution was unavailable');
-      expect(next.text).toContain('unverified variant stream');
+      expect(next.text).toContain('unverified variant or variant-release stream');
       expect(next.text).toContain('OSV-unverified');
     }
     expect(fetch).toHaveBeenCalledTimes(4);
   }
+});
+
+it('propagates unverifiedEcosystemSuffix for unpopulated Ubuntu variant-release pairs and case-insensitive numeric PURLs (#93, #94)', async () => {
+  for (const input of [
+    { name: 'libssl3', ecosystem: 'Ubuntu:Pro:FIPS:22.04' },
+    { purl: 'pkg:deb/ubuntu/libssl3?distro=Pro%3AFIPS%3A22.04' },
+  ]) {
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ results: [{ source_names: ['openssl'] }] }))
+      .mockResolvedValueOnce(Response.json({ next_page_token: 'more' }))
+      .mockResolvedValueOnce(Response.json({ results: [{ source_names: ['openssl'] }] }))
+      .mockResolvedValueOnce(Response.json({ vulns: [{ id: 'OSV-fips-unpop' }] }))
+      .mockResolvedValueOnce(Response.json({ results: [{ source_names: ['openssl'] }] }))
+      .mockResolvedValueOnce(Response.json({ id: 'OSV-fips-unpop' }));
+    vi.stubGlobal('fetch', fetch);
+    const first = await monitor(input);
+    expect(first.queryMeta).toMatchObject({
+      ecosystem: 'Ubuntu:Pro:FIPS:22.04:LTS',
+      sourceNames: ['openssl'],
+      unverifiedEcosystemSuffix: true,
+    });
+    expect(first.text).toContain('unverified variant or variant-release stream');
+    for (const page of [{ path: '/vulns' }, { path: '/id', advisoryId: 'OSV-fips-unpop' }]) {
+      const next = await monitor({ ...input, cursor: first.nextCursor, page });
+      expect(next.text).toContain('unverified variant or variant-release stream');
+      expect(next.text).toContain('OSV-fips-unpop');
+    }
+  }
+
+  const upperFetch = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ results: [{ source_names: ['openssl'] }] }))
+    .mockResolvedValueOnce(Response.json({}));
+  vi.stubGlobal('fetch', upperFetch);
+  const upper = await monitor({ purl: 'pkg:deb/ubuntu/libssl3?distro=UBUNTU-22.04' });
+  expect(upper.queryMeta).toMatchObject({
+    ecosystem: 'Ubuntu:22.04',
+    sourceNames: ['openssl'],
+  });
+  expect(upper.queryMeta).not.toHaveProperty('unverifiedEcosystemSuffix');
+  expect(upperFetch.mock.calls.map(([, init]) => JSON.parse(String(init.body)))).toEqual([
+    { ecosystem: 'Ubuntu:22.04', binary_names: ['libssl3'] },
+    { package: { name: 'openssl', ecosystem: 'Ubuntu:22.04' } },
+  ]);
 });

@@ -1,0 +1,30 @@
+{
+  "versionKey": { "system": "NPM", "name": "inflight", "version": "1.0.6" },
+  "publishedAt": "2016-10-13T03:53:29Z",
+  "isDefault": true,
+  "isDeprecated": true,
+  "deprecatedReason": "This module is not supported, and leaks memory. Do not use it. Check out lru-cache if you want a good and tested way to coalesce async requests by a key value, which is much more comprehensive and powerful.",
+  "licenses": ["ISC"],
+  "advisoryKeys": [],
+  "links": [
+    { "label": "HOMEPAGE", "url": "https://github.com/isaacs/inflight" },
+    { "label": "ISSUE_TRACKER", "url": "https://github.com/isaacs/inflight/issues" },
+    { "label": "ORIGIN", "url": "https://registry.npmjs.org/inflight/1.0.6" },
+    { "label": "SOURCE_REPO", "url": "git+https://github.com/npm/inflight.git" }
+  ],
+  "slsaProvenances": [],
+  "attestations": [],
+  "registries": ["https://registry.npmjs.org/"],
+  "relatedProjects": [
+    {
+      "projectKey": { "id": "github.com/isaacs/inflight" },
+      "relationProvenance": "UNVERIFIED_METADATA",
+      "relationType": "ISSUE_TRACKER"
+    },
+    {
+      "projectKey": { "id": "github.com/npm/inflight" },
+      "relationProvenance": "UNVERIFIED_METADATA",
+      "relationType": "SOURCE_REPO"
+    }
+  ]
+}

@@ -4,6 +4,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { osvQueryCommit } from '@/mcp-server/tools/definitions/osv-query-commit.tool.js';
+import { normalizeDepsDevKey } from '@/services/deps-dev/deps-dev-normalizer.js';
 import { resolvePackage } from '@/services/osv-api/package-identifier.js';
 
 describe('identifier timing', () => {
@@ -142,4 +143,282 @@ describe('identifier timing', () => {
       }
     }
   }, 60000);
+
+  it('bounds RubyGems platform-suffix and Ubuntu PURL distro scans across a 64-fold span', () => {
+    const measure = (run: () => void) => {
+      const start = process.threadCpuUsage();
+      for (let i = 0; i < 16; i++) run();
+      const { user, system } = process.threadCpuUsage(start);
+      return (user + system) / 16;
+    };
+    const cases: Array<(size: number) => () => void> = [
+      (size) => {
+        const input = { name: 'grpc', ecosystem: 'RubyGems', version: `1.${'0'.repeat(size)}` };
+        expect(resolvePackage(input).version).toBe(input.version);
+        return () => {
+          resolvePackage(input);
+        };
+      },
+      (size) => {
+        const input = {
+          name: 'grpc',
+          ecosystem: 'RubyGems',
+          version: `1.0.0${'-'.repeat(size)}`,
+        };
+        expect(resolvePackage(input).version).toBe(input.version);
+        return () => {
+          resolvePackage(input);
+        };
+      },
+      (size) => {
+        const input = {
+          name: 'grpc',
+          ecosystem: 'RubyGems',
+          version: `1.0.0${'-x86_64-linux'.repeat(Math.floor(size / 13))}-unknown`,
+        };
+        expect(resolvePackage(input).version).toBe(input.version);
+        return () => {
+          resolvePackage(input);
+        };
+      },
+      (size) => {
+        const baseVersion = `1.${'0'.repeat(size)}`;
+        const input = {
+          name: 'grpc',
+          ecosystem: 'RubyGems',
+          version: `${baseVersion}-x86_64-linux-gnu`,
+        };
+        expect(resolvePackage(input).version).toBe(baseVersion);
+        return () => {
+          resolvePackage(input);
+        };
+      },
+      (size) => {
+        const input = {
+          name: 'grpc',
+          ecosystem: 'RubyGems',
+          version: `1.0.0-${'a'.repeat(size)}`,
+        };
+        expect(resolvePackage(input).version).toBe(input.version);
+        return () => {
+          resolvePackage(input);
+        };
+      },
+      (size) => {
+        const input = {
+          name: 'grpc',
+          ecosystem: 'RubyGems',
+          version: `1.0.0-${'§1 x'.repeat(Math.floor(size / 4))}\ny`,
+        };
+        expect(resolvePackage(input).version).toBe(input.version);
+        return () => {
+          resolvePackage(input);
+        };
+      },
+      (size) => {
+        const input = {
+          name: 'grpc',
+          ecosystem: 'RubyGems',
+          version: `1.0.0-${'  \r\n'.repeat(Math.floor(size / 4))}x`,
+        };
+        expect(resolvePackage(input).version).toBe(input.version);
+        return () => {
+          resolvePackage(input);
+        };
+      },
+      (size) => {
+        const baseVersion = `1.${'0'.repeat(size)}`;
+        const input = { purl: `pkg:gem/grpc@${baseVersion}-x86_64-linux` };
+        expect(resolvePackage(input).version).toBe(baseVersion);
+        return () => {
+          resolvePackage(input);
+        };
+      },
+      (size) => {
+        const input = { purl: `pkg:deb/ubuntu/a@1?distro=${'a'.repeat(size)}` };
+        expect(() => resolvePackage(input)).toThrow(
+          expect.objectContaining({ data: { reason: 'invalid_ecosystem_suffix' } }),
+        );
+        return () => {
+          try {
+            resolvePackage(input);
+          } catch {
+            // Expected validation error.
+          }
+        };
+      },
+      (size) => {
+        const input = { purl: `pkg:deb/ubuntu/a@1?distro=UBUNTU-22.04.${'1'.repeat(size)}` };
+        expect(resolvePackage(input).ecosystem).toBe('Ubuntu:22.04');
+        return () => {
+          resolvePackage(input);
+        };
+      },
+      (size) => {
+        const input = {
+          purl: `pkg:deb/ubuntu/a@1?distro=${'ubuntu-'.repeat(Math.floor(size / 7))}`,
+        };
+        expect(() => resolvePackage(input)).toThrow(
+          expect.objectContaining({ data: { reason: 'invalid_ecosystem_suffix' } }),
+        );
+        return () => {
+          try {
+            resolvePackage(input);
+          } catch {
+            // Expected validation error.
+          }
+        };
+      },
+      (size) => {
+        const input = {
+          purl: `pkg:deb/ubuntu/a@1?distro=${encodeURIComponent(`${'§1 x'.repeat(Math.floor(size / 4))}\ny`)}`,
+        };
+        expect(() => resolvePackage(input)).toThrow(
+          expect.objectContaining({ data: { reason: 'invalid_ecosystem_suffix' } }),
+        );
+        return () => {
+          try {
+            resolvePackage(input);
+          } catch {
+            // Expected validation error.
+          }
+        };
+      },
+      (size) => {
+        const input = {
+          purl: `pkg:deb/ubuntu/a@1?distro=${encodeURIComponent(`x${'  \r\n'.repeat(Math.floor(size / 4))}y`)}`,
+        };
+        expect(() => resolvePackage(input)).toThrow(
+          expect.objectContaining({ data: { reason: 'invalid_ecosystem_suffix' } }),
+        );
+        return () => {
+          try {
+            resolvePackage(input);
+          } catch {
+            // Expected validation error.
+          }
+        };
+      },
+    ];
+    for (const build of cases) {
+      const base = build(5_000);
+      for (const size of [10_000, 20_000, 40_000, 80_000, 160_000, 320_000]) {
+        const sample = build(size);
+        let leastGrowth = Number.POSITIVE_INFINITY;
+        let leastCpu = Number.POSITIVE_INFINITY;
+        for (let trial = 0; trial < 5; trial++) {
+          const baseline = measure(base);
+          const cpu = measure(sample);
+          leastGrowth = Math.min(leastGrowth, cpu / baseline);
+          leastCpu = Math.min(leastCpu, cpu);
+        }
+        expect(leastGrowth).toBeLessThan(4 * (size / 5_000));
+        expect(leastCpu).toBeLessThan(50_000);
+      }
+    }
+  }, 0);
+
+  it('bounds deps.dev key canonicalization across a 64-fold span', () => {
+    const measure = (run: () => void) => {
+      const start = process.threadCpuUsage();
+      for (let i = 0; i < 16; i++) run();
+      const { user, system } = process.threadCpuUsage(start);
+      return (user + system) / 16;
+    };
+    const cases: Array<(size: number) => () => void> = [
+      (size) => {
+        const input = {
+          ecosystem: 'PyPI',
+          name: `a${'_.-'.repeat(Math.floor(size / 3))}b`,
+          version: '1.0.0',
+        };
+        expect(normalizeDepsDevKey(input)?.name).toBe('a-b');
+        return () => {
+          normalizeDepsDevKey(input);
+        };
+      },
+      (size) => {
+        const input = {
+          ecosystem: 'crates.io',
+          name: 'A_'.repeat(Math.floor(size / 2)),
+          version: '1.0.0',
+        };
+        expect(normalizeDepsDevKey(input)?.name.length).toBe(input.name.length);
+        return () => {
+          normalizeDepsDevKey(input);
+        };
+      },
+      (size) => {
+        const input = {
+          ecosystem: 'NuGet',
+          name: 'Newtonsoft.Json',
+          version: `${'0'.repeat(size)}1.0.0.0`,
+        };
+        expect(normalizeDepsDevKey(input)?.version).toBe('1.0.0');
+        return () => {
+          normalizeDepsDevKey(input);
+        };
+      },
+      (size) => {
+        const input = {
+          ecosystem: 'NuGet',
+          name: 'Newtonsoft.Json',
+          version: `1.0.0.0-${'A'.repeat(size)}+${'b'.repeat(size)}`,
+        };
+        expect(normalizeDepsDevKey(input)?.version).toBe(`1.0.0-${'a'.repeat(size)}`);
+        return () => {
+          normalizeDepsDevKey(input);
+        };
+      },
+      (size) => {
+        const input = {
+          ecosystem: 'NuGet',
+          name: 'Newtonsoft.Json',
+          version: `1.${'0.'.repeat(Math.floor(size / 2))}0`,
+        };
+        expect(normalizeDepsDevKey(input)?.version).toBe(input.version);
+        return () => {
+          normalizeDepsDevKey(input);
+        };
+      },
+      (size) => {
+        const input = {
+          ecosystem: 'NuGet',
+          name: 'Newtonsoft.Json',
+          version: `${'§1 x'.repeat(Math.floor(size / 4))}\ny`,
+        };
+        expect(normalizeDepsDevKey(input)?.version).toBe(input.version.trim());
+        return () => {
+          normalizeDepsDevKey(input);
+        };
+      },
+      (size) => {
+        const input = {
+          ecosystem: 'NuGet',
+          name: 'Newtonsoft.Json',
+          version: `1.0.0-${'  \r\n'.repeat(Math.floor(size / 4))}x`,
+        };
+        expect(normalizeDepsDevKey(input)?.version).toBe(input.version.toLowerCase());
+        return () => {
+          normalizeDepsDevKey(input);
+        };
+      },
+    ];
+    for (const build of cases) {
+      const base = build(5_000);
+      for (const size of [10_000, 20_000, 40_000, 80_000, 160_000, 320_000]) {
+        const sample = build(size);
+        let leastGrowth = Number.POSITIVE_INFINITY;
+        let leastCpu = Number.POSITIVE_INFINITY;
+        for (let trial = 0; trial < 5; trial++) {
+          const baseline = measure(base);
+          const cpu = measure(sample);
+          leastGrowth = Math.min(leastGrowth, cpu / baseline);
+          leastCpu = Math.min(leastCpu, cpu);
+        }
+        expect(leastGrowth).toBeLessThan(4 * (size / 5_000));
+        expect(leastCpu).toBeLessThan(50_000);
+      }
+    }
+  }, 0);
 });

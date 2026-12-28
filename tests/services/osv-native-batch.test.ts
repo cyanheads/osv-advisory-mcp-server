@@ -6,7 +6,7 @@ import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OsvApiService } from '@/services/osv-api/osv-api-service.js';
 import type { RawOsvVulnerability } from '@/services/osv-api/types.js';
-import { loadOsvRecord, stubOsvApi } from '../helpers/osv-fixtures.js';
+import { defaultCisaKevResponse, loadOsvRecord, stubOsvApi } from '../helpers/osv-fixtures.js';
 
 const packages = ['a', 'b'].map((name) => ({ name, ecosystem: 'npm', version: '1.0.0' }));
 const record = {
@@ -60,7 +60,11 @@ describe('batch characterization', () => {
         fixedVersions: ['5'],
       },
     ]);
-    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(
+      vi
+        .mocked(fetch)
+        .mock.calls.filter(([url]) => new URL(String(url)).hostname === 'api.osv.dev'),
+    ).toHaveLength(2);
   });
 });
 
@@ -128,7 +132,9 @@ describe('native batch', () => {
       nextCursor: expect.any(String),
       vulns: [{ id: 'shared' }],
     });
-    expect(fetch).toHaveBeenCalledTimes(4);
+    expect(
+      fetch.mock.calls.filter(([url]) => new URL(String(url)).hostname === 'api.osv.dev'),
+    ).toHaveLength(4);
   });
 
   it('marks queued fallback rows failed when the operation deadline expires', async () => {
@@ -162,7 +168,9 @@ describe('native batch', () => {
       { results: [{ vulns: [{ id: 'shared' }, { id: 'shared' }] }] },
     ];
     const fetch = vi.fn((url: string, init?: RequestInit) => {
-      if (new URL(url).pathname === '/v1/querybatch') {
+      const parsed = new URL(url);
+      if (parsed.hostname === 'www.cisa.gov') return Promise.resolve(defaultCisaKevResponse());
+      if (parsed.pathname === '/v1/querybatch') {
         bodies.push(JSON.parse(String(init?.body)));
         return Promise.resolve(Response.json(pages.shift()));
       }
@@ -190,7 +198,9 @@ describe('native batch', () => {
         queries: [{ package: { name: 'a', ecosystem: 'npm' }, version: '1.0.0', page_token: 'a2' }],
       },
     ]);
-    expect(fetch).toHaveBeenCalledTimes(4);
+    expect(
+      fetch.mock.calls.filter(([url]) => new URL(String(url)).hostname === 'api.osv.dev'),
+    ).toHaveLength(4);
   });
 
   it('caps token-only pages without calling an unfinished row clean', async () => {
@@ -240,7 +250,9 @@ describe('native batch', () => {
     'uses per-row recovery for untrustworthy index: %s',
     async (message) => {
       const fetch = vi.fn((url: string, init?: RequestInit) => {
-        if (new URL(url).pathname === '/v1/querybatch')
+        const parsed = new URL(url);
+        if (parsed.hostname === 'www.cisa.gov') return Promise.resolve(defaultCisaKevResponse());
+        if (parsed.pathname === '/v1/querybatch')
           return Promise.resolve(Response.json({ code: 3, message }, { status: 400 }));
         const query = JSON.parse(String(init?.body));
         return Promise.resolve(
@@ -256,7 +268,9 @@ describe('native batch', () => {
       );
       expect(rows[0]?.vulns[0]?.id).toBe('shared');
       expect(rows[1]?.error).toBe('Invalid ecosystem.');
-      expect(fetch).toHaveBeenCalledTimes(3);
+      expect(
+        fetch.mock.calls.filter(([url]) => new URL(String(url)).hostname === 'api.osv.dev'),
+      ).toHaveLength(3);
     },
   );
 
@@ -355,15 +369,17 @@ describe('native batch', () => {
     );
   });
   it('preflights once and GETs a shared advisory once, with no clean-row details', async () => {
-    const fetch = vi.fn((url: string) =>
-      Promise.resolve(
+    const fetch = vi.fn((url: string) => {
+      const parsed = new URL(url);
+      if (parsed.hostname === 'www.cisa.gov') return Promise.resolve(defaultCisaKevResponse());
+      return Promise.resolve(
         Response.json(
-          new URL(url).pathname === '/v1/querybatch'
+          parsed.pathname === '/v1/querybatch'
             ? { results: [{ vulns: [{ id: 'shared' }] }, { vulns: [{ id: 'shared' }] }, {}] }
             : record,
         ),
-      ),
-    );
+      );
+    });
     vi.stubGlobal('fetch', fetch);
     const rows = await new OsvApiService().queryBatch(
       [...packages, { name: 'clean', ecosystem: 'npm', version: '1.0.0' }],
@@ -371,8 +387,11 @@ describe('native batch', () => {
     );
     expect(rows.map((row) => row.error)).toEqual([null, null, null]);
     expect(rows.map((row) => row.vulns.length)).toEqual([1, 1, 0]);
-    expect(fetch).toHaveBeenCalledTimes(2);
-    expect(new URL(fetch.mock.calls[0]![0]).pathname).toBe('/v1/querybatch');
+    const osvCalls = fetch.mock.calls.filter(
+      ([url]) => new URL(String(url)).hostname === 'api.osv.dev',
+    );
+    expect(osvCalls).toHaveLength(2);
+    expect(new URL(osvCalls[0]![0]).pathname).toBe('/v1/querybatch');
   });
 
   it('propagates caller cancellation and stops queued work', async () => {
@@ -496,7 +515,9 @@ describe('GitHub Actions rows matched locally (#69)', () => {
     vi.stubGlobal(
       'fetch',
       vi.fn((url: string, init?: RequestInit) => {
-        const path = new URL(url).pathname;
+        const parsed = new URL(url);
+        if (parsed.hostname === 'www.cisa.gov') return Promise.resolve(defaultCisaKevResponse());
+        const path = parsed.pathname;
         if (path.startsWith('/v1/vulns/')) {
           const id = decodeURIComponent(path.slice('/v1/vulns/'.length));
           const body = options.detail?.(id) ?? known.find((candidate) => candidate.id === id);

@@ -23,7 +23,7 @@ export const PackageTupleInput = z.object({
     .trim()
     .regex(/\S/, 'Version must not be blank — provide the exact version string.')
     .describe(
-      'Exact installed version from the lockfile, never a range. npm/crates.io require three numeric components with optional prerelease/build metadata or leading v; = and == exact pins are normalized.',
+      'Exact installed version from the lockfile, never a range. npm/crates.io require three numeric components with optional prerelease/build metadata or leading v; = and == exact pins are normalized. Recognized RubyGems platform suffixes (such as -x86_64-linux) are stripped.',
     ),
 });
 

@@ -32,7 +32,6 @@ describe('OSV wire package coordinates', () => {
   it.each([
     ['pkg:deb/debian/a@1', 'Debian'],
     ['pkg:deb/ubuntu/a@1', 'Ubuntu'],
-    ['pkg:deb/ubuntu/a@1?distro=jammy', 'Ubuntu'],
     ['pkg:deb/debian/a@1?arch=source&distro=12', 'Debian:12'],
   ])('keeps the existing native PURL and matching coordinate for %s', (purl, ecosystem) => {
     const resolved = resolvePackage({ purl });
@@ -122,18 +121,135 @@ describe('OSV wire package coordinates', () => {
     });
   });
 
-  it.each(['ubuntu-22.04', '22.04', 'ubuntu-22.04.1'])(
+  it.each(['ubuntu-22.04', '22.04', 'ubuntu-22.04.1', 'UBUNTU-22.04', 'Ubuntu-22.04.1'])(
     'scopes the Ubuntu distro %s to its release tuple',
     (distro) => {
       const purl = `pkg:deb/ubuntu/openssl@3.0.2-0ubuntu1?distro=${distro}`;
       const resolved = resolvePackage({ purl });
       expect(resolved.purl).toBe(purl);
+      expect(resolved.wirePurl).toBeUndefined();
+      expect(resolved.embeddedVersion).toBe(true);
       expect(packageBody(resolved)).toEqual({
         package: { name: 'openssl', ecosystem: 'Ubuntu:22.04' },
         version: '3.0.2-0ubuntu1',
       });
+      const wide = resolvePackage({
+        purl: `pkg:deb/ubuntu/openssl?distro=${distro}`,
+        version: null,
+      });
+      expect(wide.ecosystem).toBe('Ubuntu:22.04');
+      expect(wide.wirePurl).toBeUndefined();
     },
   );
+
+  it.each([
+    ['jammy', 'Ubuntu:22.04:LTS', false],
+    ['ubuntu-jammy', 'Ubuntu:22.04:LTS', false],
+    ['JAMMY', 'Ubuntu:22.04:LTS', false],
+    ['focal', 'Ubuntu:20.04:LTS', false],
+    ['bionic', 'Ubuntu:18.04:LTS', false],
+    ['xenial', 'Ubuntu:16.04:LTS', false],
+    ['dapper', 'Ubuntu:6.06:LTS', false],
+    ['noble', 'Ubuntu:24.04:LTS', false],
+    ['oracular', 'Ubuntu:24.10', false],
+    ['Pro:FIPS-updates:22.04:LTS', 'Ubuntu:Pro:FIPS-updates:22.04:LTS', false],
+    ['Nvidia-BlueField:24.04:LTS', 'Ubuntu:Nvidia-BlueField:24.04:LTS', false],
+    ['Pro:FIPS:22.04:LTS', 'Ubuntu:Pro:FIPS:22.04:LTS', true],
+    ['ESM:16.04', 'Ubuntu:ESM:16.04', true],
+  ] as const)(
+    'scopes exact Ubuntu PURL distro %s to release tuple %s (#94, #93)',
+    (distro, ecosystem, unverified) => {
+      const encoded = encodeURIComponent(distro);
+      const embeddedPurl = `pkg:deb/ubuntu/libssl3@3.0.2-0ubuntu1?distro=${encoded}`;
+      const embedded = resolvePackage({ purl: embeddedPurl });
+      expect(embedded).toMatchObject({
+        name: 'libssl3',
+        ecosystem,
+        version: '3.0.2-0ubuntu1',
+        purl: embeddedPurl,
+        embeddedVersion: true,
+      });
+      expect(embedded.wirePurl).toBeUndefined();
+      if (unverified) expect(embedded.unverifiedEcosystemSuffix).toBe(true);
+      else expect(embedded).not.toHaveProperty('unverifiedEcosystemSuffix');
+      expect(packageBody(embedded)).toEqual({
+        package: { name: 'libssl3', ecosystem },
+        version: '3.0.2-0ubuntu1',
+      });
+
+      const separatePurl = `pkg:deb/ubuntu/libssl3?distro=${encoded}`;
+      const separate = resolvePackage({ purl: separatePurl, version: '3.0.2-0ubuntu1' });
+      expect(separate).toMatchObject({
+        name: 'libssl3',
+        ecosystem,
+        version: '3.0.2-0ubuntu1',
+        purl: separatePurl,
+        embeddedVersion: false,
+      });
+      expect(separate.wirePurl).toBeUndefined();
+    },
+  );
+
+  it.each([
+    'nonexistent',
+    'lts:22.04',
+    'jammy:extra',
+    'ubuntu-6.6',
+    'Pro:FIPS:jammy',
+    'Ubuntu:22.04:LTS',
+    'Ubuntu:22.04',
+    'Ubuntu:jammy',
+    'Ubuntu:Pro:FIPS:20.04:LTS',
+    'Pro:Ubuntu:22.04:LTS',
+    '24.10:LTS',
+    'Pro:24.10:LTS',
+    'Pro::22.04',
+    'Pro:FIPS-updates:24.10:LTS',
+  ])(
+    'rejects malformed exact Ubuntu PURL distro %s with non-looping qualifier phrasing (#94, #93)',
+    (distro) => {
+      let caught: unknown;
+      try {
+        resolvePackage({
+          purl: `pkg:deb/ubuntu/libssl3@3.0.2-0ubuntu1?distro=${encodeURIComponent(distro)}`,
+        });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toMatchObject({
+        message: expect.stringContaining(`Ubuntu PURL distro qualifier "${distro}"`),
+        data: { reason: 'invalid_ecosystem_suffix' },
+      });
+      const message = (caught as Error).message;
+      // Never instruct a PURL caller to pass `Use Ubuntu:...` verbatim (which loops into ?distro=Ubuntu:...).
+      expect(message).not.toContain('Use Ubuntu:');
+      expect(message).not.toContain('Ecosystem "Ubuntu:');
+      const qualifierHints = [...message.matchAll(/distro=([A-Za-z0-9:.-]+)/g)].map((m) => m[1]!);
+      for (const suggested of qualifierHints) {
+        const check = resolvePackage({
+          purl: `pkg:deb/ubuntu/libssl3@3.0.2-0ubuntu1?distro=${suggested}`,
+        });
+        expect(check).not.toHaveProperty('unverifiedEcosystemSuffix');
+      }
+    },
+  );
+
+  it('scopes padded exact Ubuntu codename PURL while echoing original PURL (#94)', () => {
+    const purl = 'pkg:deb/ubuntu/libssl3@3.0.2-0ubuntu1?distro=%20jammy';
+    const resolved = resolvePackage({ purl });
+    expect(resolved).toMatchObject({
+      name: 'libssl3',
+      ecosystem: 'Ubuntu:22.04:LTS',
+      version: '3.0.2-0ubuntu1',
+      purl,
+      embeddedVersion: true,
+    });
+    expect(resolved.wirePurl).toBeUndefined();
+    expect(packageBody(resolved)).toEqual({
+      package: { name: 'libssl3', ecosystem: 'Ubuntu:22.04:LTS' },
+      version: '3.0.2-0ubuntu1',
+    });
+  });
 
   it.each([
     ['ubuntu-6.06', 'Ubuntu:6.06'],
@@ -414,18 +530,22 @@ describe('tuple ecosystem suffixes', () => {
     ['Ubuntu:Pro:22.04', 'Ubuntu:Pro:22.04:LTS'],
     ['Ubuntu:Pro:FIPS:16.04', 'Ubuntu:Pro:FIPS:16.04:LTS'],
     ['Ubuntu:pro:fips:18.04', 'Ubuntu:Pro:FIPS:18.04:LTS'],
+    ['Ubuntu:Pro:FIPS:20.04', 'Ubuntu:Pro:FIPS:20.04:LTS'],
     ['Ubuntu:Pro:FIPS-updates:16.04', 'Ubuntu:Pro:FIPS-updates:16.04:LTS'],
     ['Ubuntu:pro:fips-updates:16.04', 'Ubuntu:Pro:FIPS-updates:16.04:LTS'],
+    ['Ubuntu:Pro:FIPS-updates:18.04', 'Ubuntu:Pro:FIPS-updates:18.04:LTS'],
+    ['Ubuntu:Pro:FIPS-updates:20.04', 'Ubuntu:Pro:FIPS-updates:20.04:LTS'],
+    ['Ubuntu:Pro:FIPS-updates:22.04', 'Ubuntu:Pro:FIPS-updates:22.04:LTS'],
+    ['Ubuntu:Pro:FIPS-updates:24.04', 'Ubuntu:Pro:FIPS-updates:24.04:LTS'],
     ['Ubuntu:Pro:FIPS-preview:22.04', 'Ubuntu:Pro:FIPS-preview:22.04:LTS'],
     ['Ubuntu:Pro:Realtime:22.04', 'Ubuntu:Pro:Realtime:22.04:LTS'],
     ['Ubuntu:pro:realtime:22.04:lts', 'Ubuntu:Pro:Realtime:22.04:LTS'],
+    ['Ubuntu:Pro:Realtime:24.04', 'Ubuntu:Pro:Realtime:24.04:LTS'],
+    ['Ubuntu:Nvidia-BlueField:22.04', 'Ubuntu:Nvidia-BlueField:22.04:LTS'],
     ['Ubuntu:Nvidia-BlueField:24.04', 'Ubuntu:Nvidia-BlueField:24.04:LTS'],
     ['Ubuntu:nvidia-bluefield:24.04', 'Ubuntu:Nvidia-BlueField:24.04:LTS'],
-    ['Ubuntu:Pro:FIPS-updates:24.10', 'Ubuntu:Pro:FIPS-updates:24.10'],
-    ['Ubuntu:Pro:FIPS-updates:44.04', 'Ubuntu:Pro:FIPS-updates:44.04'],
-    ['Ubuntu:Pro:FIPS-updates:44.04:LTS', 'Ubuntu:Pro:FIPS-updates:44.04:LTS'],
   ])(
-    'completes verified Ubuntu stream %s to %s without unverified flag (#88)',
+    'completes populated verified Ubuntu stream %s to %s without unverified flag (#88, #93)',
     (ecosystem, expected) => {
       const resolved = resolvePackage(tuple(ecosystem));
       expect(packageBody(resolved)).toEqual({
@@ -433,6 +553,43 @@ describe('tuple ecosystem suffixes', () => {
         version: '1',
       });
       expect(resolved).not.toHaveProperty('unverifiedEcosystemSuffix');
+    },
+  );
+
+  it.each([
+    ['Ubuntu:Pro:FIPS:14.04', 'Ubuntu:Pro:FIPS:14.04:LTS'],
+    ['Ubuntu:Pro:FIPS:22.04', 'Ubuntu:Pro:FIPS:22.04:LTS'],
+    ['Ubuntu:Pro:FIPS:22.04:LTS', 'Ubuntu:Pro:FIPS:22.04:LTS'],
+    ['Ubuntu:pro:fips:24.04', 'Ubuntu:Pro:FIPS:24.04:LTS'],
+    ['Ubuntu:Nvidia-BlueField:20.04', 'Ubuntu:Nvidia-BlueField:20.04:LTS'],
+    ['Ubuntu:nvidia-bluefield:20.04:lts', 'Ubuntu:Nvidia-BlueField:20.04:LTS'],
+    ['Ubuntu:Pro:FIPS-preview:20.04', 'Ubuntu:Pro:FIPS-preview:20.04:LTS'],
+    ['Ubuntu:Pro:FIPS-preview:24.04', 'Ubuntu:Pro:FIPS-preview:24.04:LTS'],
+    ['Ubuntu:Pro:Realtime:20.04', 'Ubuntu:Pro:Realtime:20.04:LTS'],
+    ['Ubuntu:Pro:FIPS-updates:14.04', 'Ubuntu:Pro:FIPS-updates:14.04:LTS'],
+    ['Ubuntu:Pro:FIPS-updates:24.10', 'Ubuntu:Pro:FIPS-updates:24.10'],
+    ['Ubuntu:Pro:FIPS-updates:26.04', 'Ubuntu:Pro:FIPS-updates:26.04:LTS'],
+    ['Ubuntu:Pro:FIPS-updates:44.04', 'Ubuntu:Pro:FIPS-updates:44.04'],
+    ['Ubuntu:Pro:FIPS-updates:44.04:LTS', 'Ubuntu:Pro:FIPS-updates:44.04:LTS'],
+  ])(
+    'normalizes unpopulated named Ubuntu variant pair %s to %s with unverified flag (#93)',
+    (ecosystem, expected) => {
+      const resolved = resolvePackage(tuple(ecosystem));
+      expect(packageBody(resolved)).toEqual({
+        package: { name: 'openssl', ecosystem: expected },
+        version: '1',
+      });
+      expect(resolved).toMatchObject({ unverifiedEcosystemSuffix: true });
+      const distro = ecosystem.slice('Ubuntu:'.length);
+      const purlWide = resolvePackage({
+        purl: `pkg:deb/ubuntu/openssl?distro=${encodeURIComponent(distro)}`,
+        version: null,
+      });
+      expect(purlWide).toMatchObject({ ecosystem: expected, unverifiedEcosystemSuffix: true });
+      const purlExact = resolvePackage({
+        purl: `pkg:deb/ubuntu/openssl@1?distro=${encodeURIComponent(distro)}`,
+      });
+      expect(purlExact).toMatchObject({ ecosystem: expected, unverifiedEcosystemSuffix: true });
     },
   );
 
@@ -464,24 +621,55 @@ describe('tuple ecosystem suffixes', () => {
     ['Ubuntu:LTS:22.04', 'Ubuntu:22.04:LTS'],
     ['Ubuntu:Pro:LTS:22.04', 'Ubuntu:Pro:22.04:LTS'],
     ['Ubuntu:Pro:Pro:22.04:LTS', 'Ubuntu:Pro:22.04:LTS'],
+    ['Ubuntu:Ubuntu:22.04:LTS', 'Ubuntu:22.04:LTS'],
+    ['Ubuntu:Ubuntu:22.04', 'Ubuntu:22.04'],
+    ['Ubuntu:Ubuntu:jammy', 'Ubuntu:22.04:LTS'],
+    ['Ubuntu:Pro:Ubuntu:22.04:LTS', 'Ubuntu:Pro:22.04:LTS'],
+    ['Ubuntu:Ubuntu:Pro:22.04:LTS', 'Ubuntu:Pro:22.04:LTS'],
+    ['Ubuntu:Ubuntu:Pro:FIPS:20.04:LTS', 'Ubuntu:Pro:FIPS:20.04:LTS'],
     ['Ubuntu:xenial:Pro', 'Ubuntu:Pro:16.04:LTS'],
     ['Ubuntu:22.04:LTS:extra', 'Ubuntu:22.04:LTS'],
     ['Ubuntu:22.04:extra', 'Ubuntu:22.04'],
     ['Ubuntu:Pro:22.04:LTS:extra', 'Ubuntu:Pro:22.04:LTS'],
     ['Ubuntu:Pro::22.04', 'Ubuntu:Pro:22.04:LTS'],
-    ['Ubuntu:Pro:FIPS:22.04:', 'Ubuntu:Pro:FIPS:22.04:LTS'],
+    ['Ubuntu:Pro:FIPS', 'Ubuntu:Pro:FIPS:20.04:LTS'],
+    ['Ubuntu:Pro:FIPS:jammy', 'Ubuntu:Pro:FIPS:20.04:LTS'],
+    ['Ubuntu:Pro:FIPS:focal', 'Ubuntu:Pro:FIPS:20.04:LTS'],
+    ['Ubuntu:Pro:FIPS:20.04:', 'Ubuntu:Pro:FIPS:20.04:LTS'],
+    ['Ubuntu:Pro:FIPS:22.04:', 'Ubuntu:Pro:FIPS:20.04:LTS'],
     ['Ubuntu:Pro:FIPS-updates', 'Ubuntu:Pro:FIPS-updates:22.04:LTS'],
-    ['Ubuntu:Pro:FIPS:22.4', 'Ubuntu:Pro:FIPS:22.04:LTS'],
-    ['Ubuntu:Pro:FIPS-updates:24.10:LTS', 'Ubuntu:Pro:FIPS-updates:24.10'],
-    ['Ubuntu:ESM:24.10:LTS', 'Ubuntu:ESM:24.10'],
-  ])('rejects malformed Ubuntu suffix %s naming %s (#88)', (ecosystem, canonical) => {
-    expect(() => resolvePackage(tuple(ecosystem))).toThrow(
-      expect.objectContaining({
+    ['Ubuntu:Pro:FIPS:22.4', 'Ubuntu:Pro:FIPS:20.04:LTS'],
+    ['Ubuntu:Pro:FIPS-preview:noble', 'Ubuntu:Pro:FIPS-preview:22.04:LTS'],
+    ['Ubuntu:Pro:Realtime:focal', 'Ubuntu:Pro:Realtime:22.04:LTS'],
+    ['Ubuntu:Nvidia-BlueField:focal', 'Ubuntu:Nvidia-BlueField:22.04:LTS'],
+    ['Ubuntu:Nvidia-BlueField:jammy', 'Ubuntu:Nvidia-BlueField:22.04:LTS'],
+    ['Ubuntu:Pro:FIPS-updates:24.10:LTS', 'Ubuntu:Pro:FIPS-updates:22.04:LTS'],
+    ['Ubuntu:Pro:FIPS-updates::24.10:LTS', 'Ubuntu:Pro:FIPS-updates:22.04:LTS'],
+    ['Ubuntu:ESM::16.04', 'Ubuntu:16.04'],
+    ['Ubuntu:ESM:24.10:LTS', 'Ubuntu:22.04:LTS'],
+  ])(
+    'rejects malformed Ubuntu suffix %s naming verified key %s (#88, #93)',
+    (ecosystem, canonical) => {
+      let caught: unknown;
+      try {
+        resolvePackage(tuple(ecosystem));
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toMatchObject({
         message: expect.stringContaining(canonical),
         data: { reason: 'invalid_ecosystem_suffix' },
-      }),
-    );
-  });
+      });
+      const guidance = (caught as Error).message.slice((caught as Error).message.indexOf('Use '));
+      const recommended = guidance.match(/Ubuntu:[A-Za-z0-9:.-]+/g) ?? [];
+      expect(recommended.length).toBeGreaterThan(0);
+      for (const key of recommended) {
+        const cleaned = key.replace(/\.$/, '');
+        const check = resolvePackage(tuple(cleaned));
+        expect(check).not.toHaveProperty('unverifiedEcosystemSuffix');
+      }
+    },
+  );
 
   it.each([
     ['Ubuntu:fictional-release', 'Ubuntu:22.04:LTS'],
@@ -847,6 +1035,11 @@ describe('exact installed versions', () => {
     ['RubyGems', '~> 6.1.0'],
     ['Maven', '[2.9.0,2.10)'],
     ['Maven', '(,1.0],[1.2,)'],
+    ['RubyGems', '~> 1.54.0-x86_64-linux'],
+    ['RubyGems', '>=1.54.0-x86_64-linux'],
+    ['RubyGems', '=1.54.0-java'],
+    ['RubyGems', '!=1.54.0-ruby'],
+    ['RubyGems', '<2.0.0-arm64-darwin'],
   ])('rejects %s constraint %s', (ecosystem, version) => {
     expect(() => resolvePackage({ name: 'example', ecosystem, version })).toThrow(
       expect.objectContaining({ data: expect.objectContaining({ reason: 'invalid_version' }) }),
@@ -880,6 +1073,23 @@ describe('exact installed versions', () => {
     ['PyPI', '1.0.post1'],
     ['Maven', '1.0-SNAPSHOT'],
     ['GIT', 'release/~nightly'],
+    ['RubyGems', '7.0.0-rc1'],
+    ['RubyGems', '7.0.0-rc3'],
+    ['RubyGems', '1.4.0-beta.1'],
+    ['RubyGems', '1.4.0-beta.2'],
+    ['RubyGems', '4.0.0-beta.2'],
+    ['RubyGems', '3.0.0-rc.1'],
+    ['RubyGems', '1.0.0-alpha.1'],
+    ['RubyGems', '1.0.0-pre'],
+    ['RubyGems', '1.0.0-dev'],
+    ['RubyGems', '1.0.0-1'],
+    ['RubyGems', '3.0.0-preview1'],
+    ['RubyGems', '1.2.3-p1'],
+    ['RubyGems', '1.0.0-javascript'],
+    ['RubyGems', 'x86_64-linux'],
+    ['RubyGems', 'foo-java'],
+    ['RubyGems', '1.0.0--java'],
+    ['RubyGems', '1.0.0-'],
   ])('preserves %s version %s', (ecosystem, version) => {
     const input = {
       name: ecosystem === 'Maven' ? 'example:example' : 'example',
@@ -891,6 +1101,132 @@ describe('exact installed versions', () => {
       package: { name: input.name, ecosystem },
       version,
     });
+  });
+
+  it('characterization: preserves RubyGems PURL platform qualifier and hyphenated prerelease PURLs verbatim', () => {
+    for (const [purl, version] of [
+      ['pkg:gem/grpc@1.54.0?platform=x86_64-linux', '1.54.0'],
+      ['pkg:gem/openc3@7.0.0-rc3', '7.0.0-rc3'],
+      ['pkg:gem/ember-source@1.4.0-beta.1', '1.4.0-beta.1'],
+    ] as const) {
+      const resolved = resolvePackage({ purl });
+      expect(resolved).toMatchObject({ ecosystem: 'RubyGems', version, purl });
+      expect(packageBody(resolved)).toEqual({ package: { purl } });
+    }
+  });
+
+  it.each([
+    ['1.54.0-x86_64-linux', '1.54.0'],
+    ['1.18.9-x86_64-linux-gnu', '1.18.9'],
+    ['1.18.9-x86_64-linux-musl', '1.18.9'],
+    ['1.18.9-x86_64-linux-uclibc', '1.18.9'],
+    ['1.18.9.rc1-x86_64-linux-gnu', '1.18.9.rc1'],
+    ['2.10.2-aarch64-linux-gnu', '2.10.2'],
+    ['2.10.2-aarch64-linux-musl', '2.10.2'],
+    ['2.10.2-arm64-linux-gnu', '2.10.2'],
+    ['2.10.2-arm-linux-gnueabihf', '2.10.2'],
+    ['2.10.2-arm-linux-musleabihf', '2.10.2'],
+    ['2.10.2-armv7l-linux-gnueabi', '2.10.2'],
+    ['2.10.2-aarch64-linux-android', '2.10.2'],
+    ['2.10.2-arm-linux-androideabi', '2.10.2'],
+    ['2.10.2-i686-linux-gnu', '2.10.2'],
+    ['2.10.2-i386-linux', '2.10.2'],
+    ['2.10.2-x86-linux-musl', '2.10.2'],
+    ['2.10.2-amd64-freebsd14', '2.10.2'],
+    ['2.10.2-x86-freebsd-9', '2.10.2'],
+    ['2.10.2-x86_64-openbsd7.4', '2.10.2'],
+    ['2.10.2-x86_64-openbsd-7.4', '2.10.2'],
+    ['2.10.2-x86_64-netbsdelf', '2.10.2'],
+    ['2.10.2-x86_64-solaris-2.11', '2.10.2'],
+    ['2.10.2-powerpc-aix7.2', '2.10.2'],
+    ['2.10.2-ppc64le-linux-gnu', '2.10.2'],
+    ['2.10.2-s390x-linux-gnu', '2.10.2'],
+    ['2.10.2-sparc64-solaris2.10', '2.10.2'],
+    ['2.10.2-riscv64-linux-gnu', '2.10.2'],
+    ['2.10.2-mips64el-linux-gnuabi64', '2.10.2'],
+    ['2.10.2-loongarch64-linux-gnu', '2.10.2'],
+    ['2.10.2-ia64-hpux11', '2.10.2'],
+    ['1.54.0-arm64-darwin', '1.54.0'],
+    ['1.54.0-arm64-darwin-21', '1.54.0'],
+    ['1.54.0-x86_64-darwin21', '1.54.0'],
+    ['1.54.0-x86_64-darwin-20', '1.54.0'],
+    ['1.54.0-universal-darwin-23', '1.54.0'],
+    ['1.54.0-x64-mingw-ucrt', '1.54.0'],
+    ['1.54.0-aarch64-mingw-ucrt', '1.54.0'],
+    ['1.54.0-x64-mingw32', '1.54.0'],
+    ['1.54.0-x86-mingw32', '1.54.0'],
+    ['1.54.0-x86-mswin32-60', '1.54.0'],
+    ['1.54.0-x64-mswin64_140', '1.54.0'],
+    ['1.54.0-i386-mswin32', '1.54.0'],
+    ['1.54.0-x86_64-cygwin', '1.54.0'],
+    ['1.54.0-wasm32-wasi', '1.54.0'],
+    ['1.54.0-wasm64-wasip1', '1.54.0'],
+    ['1.54.0-universal-java-11', '1.54.0'],
+    ['1.54.0-universal-dotnet4.0', '1.54.0'],
+    ['1.54.0-universal-jruby', '1.54.0'],
+    ['1.54.0-universal-truffleruby24', '1.54.0'],
+    ['1.54.0-universal-dalvik21', '1.54.0'],
+    ['1.54.0-universal-macruby0.12', '1.54.0'],
+    ['1.54.0-java', '1.54.0'],
+    ['1.54.0-jruby', '1.54.0'],
+    ['1.54.0-truffleruby', '1.54.0'],
+    ['1.54.0-ruby', '1.54.0'],
+    ['1.54.0-mswin32', '1.54.0'],
+    ['1.54.0-mswin32_60', '1.54.0'],
+    ['1.54.0-mswin64_140', '1.54.0'],
+    ['1.54.0-mingw32', '1.54.0'],
+    ['1.54.0-cygwin', '1.54.0'],
+    ['1.54.0-dalvik21', '1.54.0'],
+    ['1.54.0-dotnet4.0', '1.54.0'],
+    ['1.54.0-macruby0.12', '1.54.0'],
+    ['1.54.0-X86_64-LINUX-GNU', '1.54.0'],
+    ['1.54.0-Java', '1.54.0'],
+  ])('strips RubyGems platform suffix %s to %s (#95)', (version, expected) => {
+    for (const ecosystem of ['RubyGems', 'gem', 'rubygems']) {
+      const resolved = resolvePackage({ name: 'grpc', ecosystem, version });
+      expect(resolved).toMatchObject({ name: 'grpc', ecosystem: 'RubyGems', version: expected });
+      expect(packageBody(resolved)).toEqual({
+        package: { name: 'grpc', ecosystem: 'RubyGems' },
+        version: expected,
+      });
+    }
+  });
+
+  it('rewrites embedded RubyGems PURL versions while preserving case, qualifiers, padding, and separate versions (#95)', () => {
+    const embedded = resolvePackage({ purl: 'pkg:gem/grpc@1.54.0-x86_64-linux' });
+    expect(embedded).toMatchObject({
+      name: 'grpc',
+      ecosystem: 'RubyGems',
+      version: '1.54.0',
+      purl: 'pkg:gem/grpc@1.54.0-x86_64-linux',
+    });
+    expect(packageBody(embedded)).toEqual({ package: { purl: 'pkg:gem/grpc@1.54.0' } });
+
+    const mixedCase = resolvePackage({
+      purl: 'pkg:gem/RedCloth@4.3.2-x86_64-linux-gnu?foo=bar#sub',
+    });
+    expect(packageBody(mixedCase)).toEqual({
+      package: { purl: 'pkg:gem/RedCloth@4.3.2?foo=bar#sub' },
+    });
+
+    const padded = resolvePackage({ purl: 'pkg:gem/%20grpc@1.54.0-x86_64-linux' });
+    expect(padded.purl).toBe('pkg:gem/%20grpc@1.54.0-x86_64-linux');
+    expect(packageBody(padded)).toEqual({ package: { purl: 'pkg:gem/grpc@1.54.0' } });
+
+    const separate = resolvePackage({ purl: 'pkg:gem/grpc', version: '1.54.0-x86_64-linux' });
+    expect(packageBody(separate)).toEqual({
+      package: { purl: 'pkg:gem/grpc' },
+      version: '1.54.0',
+    });
+
+    // Non-RubyGems ecosystems never strip RubyGems platform suffixes.
+    expect(
+      resolvePackage({ name: 'example', ecosystem: 'PyPI', version: '1.54.0-x86_64-linux' })
+        .version,
+    ).toBe('1.54.0-x86_64-linux');
+    expect(
+      resolvePackage({ name: 'example', ecosystem: 'npm', version: '1.54.0-java' }).version,
+    ).toBe('1.54.0-java');
   });
 });
 

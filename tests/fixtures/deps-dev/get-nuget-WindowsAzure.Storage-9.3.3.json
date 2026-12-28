@@ -1,0 +1,23 @@
+{
+  "versionKey": { "system": "NUGET", "name": "windowsazure.storage", "version": "9.3.3" },
+  "publishedAt": "2018-11-27T00:08:28Z",
+  "isDefault": true,
+  "isDeprecated": true,
+  "deprecatedReason": "Legacy",
+  "licenses": ["non-standard"],
+  "advisoryKeys": [],
+  "links": [
+    { "label": "SOURCE_REPO", "url": "https://github.com/Azure/azure-storage-net.git" },
+    { "label": "HOMEPAGE", "url": "https://github.com/Azure/azure-storage-net" }
+  ],
+  "slsaProvenances": [],
+  "attestations": [],
+  "registries": ["https://api.nuget.org/v3/index.json"],
+  "relatedProjects": [
+    {
+      "projectKey": { "id": "github.com/azure/azure-storage-net" },
+      "relationProvenance": "UNVERIFIED_METADATA",
+      "relationType": "SOURCE_REPO"
+    }
+  ]
+}

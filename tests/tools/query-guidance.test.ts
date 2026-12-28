@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest';
 import {
   osvGetVulnerability,
   osvQueryBatch,
+  osvQueryCommit,
   osvQueryPackage,
 } from '@/mcp-server/tools/definitions/index.js';
 
@@ -27,9 +28,17 @@ describe('query guidance', () => {
     }
   });
 
-  it('preserves alias chaining to the available NVD capabilities', () => {
+  it('preserves alias chaining to the available NVD capabilities and inline CISA KEV on query tools', () => {
     for (const [tool, path] of [
       [osvGetVulnerability, 'properties.aliases.description'],
+      [osvQueryCommit, 'properties.vulns.items.properties.aliases.description'],
+    ] as const) {
+      expect(z.toJSONSchema(tool.output)).toHaveProperty(
+        path,
+        expect.stringMatching(/nist-nvd-mcp-server.*CVSS.*CISA KEV/),
+      );
+    }
+    for (const [tool, path] of [
       [osvQueryPackage, 'properties.vulns.items.properties.aliases.description'],
       [
         osvQueryBatch,
@@ -38,7 +47,7 @@ describe('query guidance', () => {
     ] as const) {
       expect(z.toJSONSchema(tool.output)).toHaveProperty(
         path,
-        expect.stringMatching(/nist-nvd-mcp-server.*CVSS.*CISA KEV/),
+        expect.stringMatching(/CISA KEV.*knownExploited.*nist-nvd-mcp-server.*CVSS/),
       );
     }
   });
@@ -72,5 +81,54 @@ describe('query guidance', () => {
       'properties.packages.description',
       expect.not.stringContaining('Use a source name and release tuple for early releases'),
     );
+  });
+
+  it('documents per-release Ubuntu verification, Ubuntu PURL distro scoping, and deps.dev release checks (#93, #94, #97)', () => {
+    expect(osvQueryPackage.description).toContain(
+      'complete :LTS for LTS releases, and named variants are verified per release',
+    );
+    expect(osvQueryPackage.description).not.toContain(
+      'complete :LTS for LTS releases and are verified per release',
+    );
+    expect(readFileSync('src/index.ts', 'utf8')).toContain(
+      'named Ubuntu variants are verified per release',
+    );
+    expect(osvQueryPackage.description).toContain('codename, or variant-stream');
+    expect(osvQueryPackage.description).toContain('deps.dev');
+    expect(
+      osvQueryPackage.errors?.find((e) => e.reason === 'invalid_ecosystem_suffix')?.when,
+    ).toContain('Ubuntu PURL distro qualifier');
+    expect(z.toJSONSchema(osvQueryPackage.output)).toHaveProperty(
+      'properties.vulns.description',
+      expect.stringContaining('verified ecosystem suffix'),
+    );
+    expect(z.toJSONSchema(osvQueryPackage.output)).toHaveProperty(
+      'properties.vulns.description',
+      expect.stringContaining('release.status !== "not_found"'),
+    );
+
+    expect(osvQueryBatch.description).toContain('codename, or variant stream');
+    expect(osvQueryBatch.description).toContain('deps.dev');
+    expect(osvQueryBatch.description).toContain('releaseNotFoundRowRanges');
+    expect(osvQueryBatch.description).toContain('deprecatedReleaseRowRanges');
+    expect(z.toJSONSchema(osvQueryBatch.input)).toHaveProperty(
+      'properties.packages.description',
+      expect.stringContaining('codename, or variant stream'),
+    );
+    expect(z.toJSONSchema(osvQueryBatch.output)).toHaveProperty(
+      'properties.summary.properties.unverifiedEcosystemSuffixRowRanges.description',
+      expect.stringContaining('unverified variant or variant-release stream'),
+    );
+  });
+
+  it('documents maliciousRows (#98) and inline CISA KEV flagging (#99) on package and batch tools', () => {
+    expect(osvQueryPackage.description).toContain('knownExploited');
+    expect(osvQueryPackage.description).toContain('knownExploitedCatalogUnavailable');
+    expect(osvQueryPackage.description).toMatch(/absence from CISA KEV does not mean unexploited/i);
+
+    expect(osvQueryBatch.description).toContain('summary.maliciousRows');
+    expect(osvQueryBatch.description).toContain('summary.knownExploitedRows');
+    expect(osvQueryBatch.description).toContain('knownExploitedCatalogUnavailable');
+    expect(osvQueryBatch.description).toMatch(/absence from CISA KEV does not mean unexploited/i);
   });
 });

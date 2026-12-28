@@ -6,10 +6,15 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { osvQueryBatch, osvQueryPackage } from '@/mcp-server/tools/definitions/index.js';
+import { initDepsDevService } from '@/services/deps-dev/deps-dev-service.js';
 import { initOsvApiService } from '@/services/osv-api/osv-api-service.js';
 import { resolvePackage } from '@/services/osv-api/package-identifier.js';
 import { contentText } from '../helpers/markdown.js';
-import { captureOsvQueries, loadOsvRecord } from '../helpers/osv-fixtures.js';
+import {
+  captureOsvQueries,
+  defaultDepsDevResponse,
+  loadOsvRecord,
+} from '../helpers/osv-fixtures.js';
 
 afterEach(() => vi.unstubAllGlobals());
 describe('PURL package queries', () => {
@@ -225,11 +230,16 @@ describe('PURL package queries', () => {
     vi.stubGlobal(
       'fetch',
       vi.fn((url: string, init?: RequestInit) => {
+        const parsed = new URL(url);
+        if (parsed.hostname === 'api.deps.dev') {
+          return Promise.resolve(defaultDepsDevResponse(parsed, init));
+        }
         const body = JSON.parse(String(init?.body));
-        return new URL(url).pathname === '/v1/querybatch' ? native(body) : single(body);
+        return parsed.pathname === '/v1/querybatch' ? native(body) : single(body);
       }),
     );
     initOsvApiService();
+    initDepsDevService();
     const packages = [
       { purl: 'broken' },
       { name: 'a', ecosystem: 'Unlisted-One', version: '1' },
@@ -322,6 +332,19 @@ describe('PURL package queries', () => {
       invalid: 'pkg:deb/ubuntu/openssl',
       guidance: 'exactly one version',
     },
+    {
+      purl: 'pkg:deb/ubuntu/openssl?distro=jammy',
+      otherPurl: 'pkg:deb/ubuntu/openssl?distro=bionic',
+      version: '3.0.2-0ubuntu1',
+      ecosystem: 'Ubuntu:22.04:LTS',
+      other: 'Ubuntu:18.04:LTS',
+      query: {
+        package: { name: 'openssl', ecosystem: 'Ubuntu:22.04:LTS' },
+        version: '3.0.2-0ubuntu1',
+      },
+      invalid: 'pkg:deb/ubuntu/openssl@3.0.2-0ubuntu1?distro=nonexistent',
+      guidance: 'Ubuntu:22.04:LTS',
+    },
   ])(
     'uses the $ecosystem coordinate across continuation and advisory field retrieval',
     async ({ purl, otherPurl, version, ecosystem, other, query, invalid, guidance }) => {
@@ -401,7 +424,7 @@ describe('PURL package queries', () => {
       expect(stale.structuredContent).toMatchObject({
         error: { data: { reason: 'invalid_cursor' } },
       });
-      expect(fetchMock).toHaveBeenCalledTimes(ecosystem === 'Ubuntu:22.04' ? 8 : 4);
+      expect(fetchMock).toHaveBeenCalledTimes(ecosystem.startsWith('Ubuntu:22.04') ? 8 : 4);
 
       const clean = captureOsvQueries([]);
       const cleanReply = await runToolContract(osvQueryPackage, input);
@@ -1053,5 +1076,222 @@ describe('padded PURL components (#67)', () => {
     expect(field.structuredContent).toMatchObject({
       page: { entries: [{ value: '0.9.8g-4ubuntu3.5' }] },
     });
+  });
+
+  it('strips RubyGems platform suffixes across tuples, aliases, PURLs, batch, scoping, and cursors (#95)', async () => {
+    const record = {
+      id: 'GHSA-496j-2rq6-j6cc',
+      summary: 'Excessive Iteration in gRPC',
+      severity: [{ type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H' }],
+      affected: [
+        {
+          package: { name: 'grpcio', ecosystem: 'PyPI' },
+          ranges: [{ type: 'ECOSYSTEM', events: [{ introduced: '1.54.0' }, { fixed: '9.9.9' }] }],
+        },
+        {
+          package: { name: 'grpc', ecosystem: 'RubyGems' },
+          ranges: [{ type: 'ECOSYSTEM', events: [{ introduced: '1.54.0' }, { fixed: '1.54.3' }] }],
+        },
+      ],
+    };
+    const bodies = captureOsvQueries([record]);
+    initOsvApiService();
+
+    const tupleInput = { name: 'grpc', ecosystem: 'RubyGems', version: '1.54.0-x86_64-linux' };
+    const aliasInput = { name: 'grpc', ecosystem: 'gem', version: '1.54.0-x86_64-linux-gnu' };
+    const embeddedPurl = { purl: 'pkg:gem/grpc@1.54.0-x86_64-linux' };
+    const paddedPurl = { purl: 'pkg:gem/%20grpc@1.54.0-x86_64-linux' };
+    const separatePurl = { purl: 'pkg:gem/grpc', version: '1.54.0-x86_64-linux' };
+    const platformQualPurl = { purl: 'pkg:gem/grpc@1.54.0?platform=x86_64-linux' };
+
+    for (const input of [
+      tupleInput,
+      aliasInput,
+      embeddedPurl,
+      paddedPurl,
+      separatePurl,
+      platformQualPurl,
+    ]) {
+      const reply = await runToolContract(osvQueryPackage, input);
+      expect(reply.isError).not.toBe(true);
+      expect(reply.structuredContent).toMatchObject({
+        queryMeta: {
+          package: 'grpc',
+          ecosystem: 'RubyGems',
+          version: '1.54.0',
+          vulnCount: 1,
+          ...('purl' in input ? { purl: input.purl } : {}),
+        },
+        vulns: [{ id: record.id, fixedVersions: ['1.54.3'], severityLabel: 'HIGH' }],
+      });
+      const text = contentText(reply);
+      expect(text).toContain('Fixed in 1.54.3');
+      expect(text).not.toContain('Fixed in 9.9.9');
+      if ('purl' in input) expect(text).toContain(input.purl);
+    }
+
+    const field = await runToolContract(osvQueryPackage, {
+      ...embeddedPurl,
+      page: { advisoryId: record.id, path: '/fixedVersions' },
+    });
+    expect(field.structuredContent).toMatchObject({
+      page: { entries: [{ value: '1.54.3' }] },
+    });
+    expect(contentText(field)).toContain('1.54.3');
+
+    const batch = await runToolContract(osvQueryBatch, {
+      packages: [
+        tupleInput,
+        embeddedPurl,
+        separatePurl,
+        platformQualPurl,
+        { name: 'openc3', ecosystem: 'RubyGems', version: '7.0.0-rc3' },
+        { name: 'grpc', ecosystem: 'RubyGems', version: '~> 1.54.0-x86_64-linux' },
+      ],
+    });
+    expect(osvQueryBatch.output.parse(batch.structuredContent)).toMatchObject({
+      summary: { vulnerableCount: 5, errorRows: [5], cleanCount: 0 },
+      results: [
+        { name: 'grpc', ecosystem: 'RubyGems', version: '1.54.0', error: null, vulnCount: 1 },
+        {
+          purl: embeddedPurl.purl,
+          ecosystem: 'RubyGems',
+          version: '1.54.0',
+          error: null,
+          vulnCount: 1,
+        },
+        {
+          purl: separatePurl.purl,
+          ecosystem: 'RubyGems',
+          version: '1.54.0',
+          error: null,
+          vulnCount: 1,
+        },
+        {
+          purl: platformQualPurl.purl,
+          ecosystem: 'RubyGems',
+          version: '1.54.0',
+          error: null,
+          vulnCount: 1,
+        },
+        { name: 'openc3', ecosystem: 'RubyGems', version: '7.0.0-rc3', error: null, vulnCount: 1 },
+        { name: 'grpc', error: expect.stringContaining('lockfile') },
+      ],
+    });
+
+    expect(bodies).toEqual([
+      { package: { name: 'grpc', ecosystem: 'RubyGems' }, version: '1.54.0' },
+      { package: { name: 'grpc', ecosystem: 'RubyGems' }, version: '1.54.0' },
+      { package: { purl: 'pkg:gem/grpc@1.54.0' } },
+      { package: { purl: 'pkg:gem/grpc@1.54.0' } },
+      { package: { purl: 'pkg:gem/grpc' }, version: '1.54.0' },
+      { package: { purl: 'pkg:gem/grpc@1.54.0?platform=x86_64-linux' } },
+      { package: { name: 'grpc', ecosystem: 'RubyGems' }, version: '1.54.0' },
+      { package: { purl: 'pkg:gem/grpc@1.54.0' } },
+      { package: { purl: 'pkg:gem/grpc' }, version: '1.54.0' },
+      { package: { purl: 'pkg:gem/grpc@1.54.0?platform=x86_64-linux' } },
+      { package: { name: 'openc3', ecosystem: 'RubyGems' }, version: '7.0.0-rc3' },
+    ]);
+
+    // Continuation cursor binds to the normalized wire query and rejects mismatched versions.
+    initOsvApiService({ maxQueryPages: 1 });
+    const cursorBodies: unknown[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((_url: unknown, init: RequestInit) => {
+        const body = JSON.parse(String(init.body)) as { page_token?: string };
+        cursorBodies.push(body);
+        return Promise.resolve(
+          Response.json(body.page_token ? { vulns: [record] } : { next_page_token: 'next' }),
+        );
+      }),
+    );
+    const first = await runToolContract(osvQueryPackage, embeddedPurl);
+    const cursor = osvQueryPackage.output.parse(first.structuredContent).nextCursor!;
+    expect(cursor).toEqual(expect.any(String));
+    const resumed = await runToolContract(osvQueryPackage, { ...embeddedPurl, cursor });
+    expect(resumed.structuredContent).toMatchObject({
+      queryMeta: { purl: embeddedPurl.purl, version: '1.54.0', vulnCount: 1 },
+      vulns: [{ id: record.id, fixedVersions: ['1.54.3'] }],
+    });
+    const stale = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:gem/grpc@1.55.0-x86_64-linux',
+      cursor,
+    });
+    expect(stale.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_cursor' } },
+    });
+    expect(cursorBodies).toEqual([
+      { package: { purl: 'pkg:gem/grpc@1.54.0' } },
+      { package: { purl: 'pkg:gem/grpc@1.54.0' }, page_token: 'next' },
+    ]);
+  });
+
+  it('rejects Ubuntu:Ubuntu:* tuples and phrases Ubuntu PURL distro errors for qualifiers across exact, all_versions, and batch (#93, #94)', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    initOsvApiService();
+
+    // 1. Direct tuple Ubuntu:Ubuntu:22.04:LTS rejects with canonical tuple guidance
+    const tupleReply = await runToolContract(osvQueryPackage, {
+      name: 'libssl3',
+      ecosystem: 'Ubuntu:Ubuntu:22.04:LTS',
+      version: '3.0.2-0ubuntu1',
+    });
+    expect(tupleReply.isError).toBe(true);
+    expect(tupleReply.structuredContent).toMatchObject({
+      error: {
+        message:
+          'Ecosystem "Ubuntu:Ubuntu:22.04:LTS" does not name one release or variant. Use Ubuntu:22.04:LTS.',
+        data: { reason: 'invalid_ecosystem_suffix' },
+      },
+    });
+    expect(contentText(tupleReply)).toContain('Use Ubuntu:22.04:LTS.');
+
+    // 2. Exact PURL with ?distro=nonexistent and ?distro=Ubuntu:22.04:LTS use qualifier phrasing
+    for (const [purl, expectedSub] of [
+      [
+        'pkg:deb/ubuntu/libssl3@3.0.2-0ubuntu1?distro=nonexistent',
+        'ubuntu-22.04, jammy, or 22.04:LTS',
+      ],
+      ['pkg:deb/ubuntu/libssl3@3.0.2-0ubuntu1?distro=Ubuntu:22.04:LTS', 'distro=22.04:LTS'],
+    ] as const) {
+      const reply = await runToolContract(osvQueryPackage, { purl });
+      expect(reply.isError).toBe(true);
+      expect(reply.structuredContent).toMatchObject({
+        error: {
+          message: expect.stringContaining('Ubuntu PURL distro qualifier'),
+          data: { reason: 'invalid_ecosystem_suffix' },
+        },
+      });
+      const text = contentText(reply);
+      expect(text).toContain(expectedSub);
+      expect(text).not.toContain('Use Ubuntu:');
+      expect(text).not.toContain('Ecosystem "Ubuntu:');
+    }
+
+    // 3. all_versions PURL also uses qualifier phrasing
+    const wideReply = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:deb/ubuntu/libssl3?distro=Ubuntu:22.04:LTS',
+      all_versions: true,
+    });
+    expect(wideReply.isError).toBe(true);
+    expect(contentText(wideReply)).toContain('distro=22.04:LTS');
+    expect(contentText(wideReply)).not.toContain('Use Ubuntu:');
+
+    // 4. Batch rows use qualifier phrasing for PURLs and tuple phrasing for tuples
+    const batch = await runToolContract(osvQueryBatch, {
+      packages: [
+        { purl: 'pkg:deb/ubuntu/libssl3@3.0.2-0ubuntu1?distro=Ubuntu:22.04:LTS' },
+        { name: 'libssl3', ecosystem: 'Ubuntu:Ubuntu:22.04:LTS', version: '3.0.2-0ubuntu1' },
+      ],
+    });
+    const batchOut = osvQueryBatch.output.parse(batch.structuredContent);
+    expect(batchOut.summary).toMatchObject({ errorCount: 2, errorRows: [0, 1] });
+    expect(batchOut.results?.[0]?.error).toContain('Ubuntu PURL distro qualifier');
+    expect(batchOut.results?.[0]?.error).toContain('distro=22.04:LTS');
+    expect(batchOut.results?.[0]?.error).not.toContain('Use Ubuntu:');
+    expect(batchOut.results?.[1]?.error).toContain('Use Ubuntu:22.04:LTS.');
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

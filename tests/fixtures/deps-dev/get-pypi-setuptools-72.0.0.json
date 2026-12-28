@@ -1,0 +1,30 @@
+{
+  "versionKey": { "system": "PYPI", "name": "setuptools", "version": "72.0.0" },
+  "publishedAt": "2024-07-29T02:05:33Z",
+  "isDefault": false,
+  "isDeprecated": true,
+  "deprecatedReason": "https://github.com/pypa/setuptools/issues/4518",
+  "licenses": ["MIT"],
+  "advisoryKeys": [
+    { "id": "GHSA-5rjg-fvgr-3xxf" },
+    { "id": "GHSA-h35f-9h28-mq5c" },
+    { "id": "GHSA-xmj3-9gf7-h52w" },
+    { "id": "PYSEC-2025-49" },
+    { "id": "PYSEC-2026-3447" }
+  ],
+  "links": [
+    { "label": "DOCUMENTATION", "url": "https://setuptools.pypa.io/" },
+    { "label": "SOURCE_REPO", "url": "https://github.com/pypa/setuptools" }
+  ],
+  "slsaProvenances": [],
+  "attestations": [],
+  "registries": ["https://pypi.org/simple"],
+  "relatedProjects": [
+    {
+      "projectKey": { "id": "github.com/pypa/setuptools" },
+      "relationProvenance": "UNVERIFIED_METADATA",
+      "relationType": "SOURCE_REPO"
+    }
+  ],
+  "projectStatus": { "status": "active", "reason": "" }
+}

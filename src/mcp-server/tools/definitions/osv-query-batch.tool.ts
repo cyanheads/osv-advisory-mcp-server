@@ -17,6 +17,7 @@ import {
   escapeAdvisoryInline,
   renderAdvisoryIds,
 } from '@/mcp-server/tools/render-escape.js';
+import { getDepsDevService } from '@/services/deps-dev/deps-dev-service.js';
 import {
   type BatchPageOperation,
   getOsvApiService,
@@ -26,12 +27,23 @@ import type { PackageIdentifier } from '@/services/osv-api/package-identifier.js
 import { type AliasIdentity, aliasGroups } from '../alias-groups.js';
 import { cursorBlock, NextCursor } from '../continuation-fields.js';
 import {
+  formatReleaseDetails,
   isInconclusive,
+  RELEASE_NOT_FOUND,
+  type ReleaseVerification,
+  ReleaseVerificationSchema,
   UNVERIFIED_ECOSYSTEM_SUFFIX,
   UnverifiedEcosystemSuffixField,
   VERSION_ORDERING_UNAVAILABLE,
   VersionOrderingUnavailableField,
 } from '../inconclusive-result.js';
+import {
+  assertVulnsKnownExploitedAvailable,
+  formatKnownExploited,
+  KNOWN_EXPLOITED_CATALOG_UNAVAILABLE,
+  KnownExploitedCatalogUnavailableField,
+  KnownExploitedField,
+} from '../known-exploited-fields.js';
 import { PackagePurlInput, PackageTupleInput } from '../package-input.js';
 import {
   boundResponse,
@@ -238,7 +250,7 @@ const BatchVulnSchema = z.object({
   aliases: z
     .array(z.string().describe('A CVE ID or other alias.'))
     .describe(
-      'CVE IDs and other aliases. Accepted by nist-nvd-mcp-server for CVSS scores and CISA KEV status.',
+      'CVE IDs and other aliases. CISA KEV matches are surfaced inline in knownExploited; pass CVE IDs to nist-nvd-mcp-server for CVSS scores and full NVD metadata.',
     ),
   upstream: UpstreamIds,
   severityLabel: z
@@ -254,6 +266,7 @@ const BatchVulnSchema = z.object({
     .describe(
       'RustSec informational kind ("unmaintained", "unsound" or "notice") when every affected entry for this row\'s package publishes the same database_specific.informational value. Marks a warning rather than an ordinary vulnerability; an unmaintained crate is replaced rather than upgraded. Absent on ordinary vulnerabilities and on advisories from other databases, including a GHSA advisory for the same notice.',
     ),
+  knownExploited: KnownExploitedField,
   fixedVersions: z
     .array(z.string().describe('A version that fixes the vulnerability for this package.'))
     .describe(
@@ -311,6 +324,7 @@ const PerPackageResultSchema = z.object({
   vulns: z
     .array(BatchVulnSchema.describe('One vulnerability found for this package.'))
     .describe('Vulnerabilities found. Empty array when clean or on error.'),
+  release: ReleaseVerificationSchema.optional(),
 });
 
 /**
@@ -365,7 +379,7 @@ const BatchFullOutput = z.object({
       cleanCount: z
         .number()
         .describe(
-          'Packages checked completely with no vulnerabilities, including Ubuntu source resolution and version ordering when applicable.',
+          'Packages checked completely with no vulnerabilities, including Ubuntu source resolution, verified ecosystem suffix, version ordering, and deps.dev release verification when applicable.',
         ),
       truncatedCount: z
         .number()
@@ -376,10 +390,20 @@ const BatchFullOutput = z.object({
       vulnerableRows: z
         .array(z.number().int().describe('Zero-based original input index.'))
         .describe('Ascending indices of vulnerable rows; may overlap truncatedRows.'),
+      maliciousRows: z
+        .array(z.number().int().describe('Zero-based original input index.'))
+        .describe(
+          'Ascending indices of vulnerable rows with at least one MAL- malicious-package finding (OpenSSF Malicious Packages); a subset of vulnerableRows, may overlap truncatedRows and inconclusive rows. An empty list does not clear truncated, errored, or inconclusive rows.',
+        ),
+      knownExploitedRows: z
+        .array(z.number().int().describe('Zero-based original input index.'))
+        .describe(
+          'Ascending indices of vulnerable rows with at least one finding matching the CISA Known Exploited Vulnerabilities catalog; a subset of vulnerableRows, may overlap truncatedRows and inconclusive rows. An empty list does not clear truncated, errored, or inconclusive rows, and absence from CISA KEV does not mean a vulnerability is unexploited.',
+        ),
       informationalOnlyRows: z
         .array(z.number().int().describe('Zero-based original input index.'))
         .describe(
-          'Ascending indices of vulnerable rows whose every finding carries informational, checked completely: no upstream truncation, and Ubuntu source resolution and version ordering available when applicable. A subset of vulnerableRows; these rows still count in vulnerableCount.',
+          'Ascending indices of vulnerable rows whose every finding carries informational and none starts with MAL-, checked completely: no upstream truncation, and Ubuntu source resolution, verified ecosystem suffix, and version ordering available when applicable. A subset of vulnerableRows; these rows still count in vulnerableCount.',
         ),
       errorRows: z
         .array(z.number().int().describe('Zero-based original input index.'))
@@ -399,13 +423,25 @@ const BatchFullOutput = z.object({
         .string()
         .optional()
         .describe(
-          'Zero-based original rows whose Ubuntu ecosystem suffix uses an unverified variant stream, in the same format. These rows are never counted clean. Retrieve details at /results/<index>.',
+          'Zero-based original rows whose Ubuntu ecosystem suffix uses an unverified variant or variant-release stream, in the same format. These rows are never counted clean. Retrieve details at /results/<index>.',
         ),
       versionOrderingUnavailableRowRanges: z
         .string()
         .optional()
         .describe(
           'Zero-based original rows whose version could not be compared with an advisory range, in the same format. These rows are never counted clean. Retrieve details at /results/<index>.',
+        ),
+      releaseNotFoundRowRanges: z
+        .string()
+        .optional()
+        .describe(
+          "Zero-based original rows whose 0-advisory release was not found in deps.dev's public index, in the same format. These rows are never counted clean. Retrieve details at /results/<index>.",
+        ),
+      deprecatedReleaseRowRanges: z
+        .string()
+        .optional()
+        .describe(
+          'Zero-based original rows whose 0-advisory release is marked deprecated, yanked, or retracted in deps.dev, in the same format. Retrieve details at /results/<index>.',
         ),
       totalVulns: z
         .number()
@@ -421,18 +457,33 @@ const BatchFullOutput = z.object({
         .string()
         .nullable()
         .describe(
-          'Highest severity label seen across all findings, or null if no severity data available.',
+          'Highest severity label seen across all findings, or null if no severity data available. MAL- malicious-package records carry no severity, so inspect maliciousRows separately.',
         ),
+      knownExploitedCatalogUnavailable: KnownExploitedCatalogUnavailableField,
     })
     .describe('Aggregate statistics across the full batch.'),
 });
 const BatchOutput = BatchFullOutput.partial().extend({
   ...RetrievalOutput.shape,
   nextCursor: RowNextCursor,
+  knownExploitedCatalogUnavailable: KnownExploitedCatalogUnavailableField,
 });
 
 function isConfirmedClean(row: z.infer<typeof PerPackageResultSchema>): boolean {
   return !row.vulnerable && row.error === null && !row.truncated && !isInconclusive(row);
+}
+
+/** A processed row with at least one OpenSSF Malicious Packages (`MAL-`) finding. */
+function isMaliciousRow(row: z.infer<typeof PerPackageResultSchema>): boolean {
+  return row.error === null && row.vulns.some((vuln) => vuln.id.startsWith('MAL-'));
+}
+
+/** A processed row with at least one CISA KEV finding. */
+function isKnownExploitedRow(row: z.infer<typeof PerPackageResultSchema>): boolean {
+  return (
+    row.error === null &&
+    row.vulns.some((vuln) => vuln.knownExploited !== undefined && vuln.knownExploited.length > 0)
+  );
 }
 
 /** A complete vulnerable row whose every finding is a RustSec informational advisory. */
@@ -442,18 +493,18 @@ function isInformationalOnly(row: z.infer<typeof PerPackageResultSchema>): boole
     row.error === null &&
     !row.truncated &&
     !isInconclusive(row) &&
-    row.vulns.every((vuln) => vuln.informational !== undefined)
+    row.vulns.every((vuln) => vuln.informational !== undefined && !vuln.id.startsWith('MAL-'))
   );
 }
 
-/** Zero-based rows carrying `flag`, as comma-separated indices and inclusive ranges. */
+/** Zero-based rows matching `predicate`, as comma-separated indices and inclusive ranges. */
 function rowRanges(
   rows: Array<z.infer<typeof PerPackageResultSchema>>,
-  flag: 'sourceResolutionUnavailable' | 'unverifiedEcosystemSuffix' | 'versionOrderingUnavailable',
+  predicate: (row: z.infer<typeof PerPackageResultSchema>) => boolean,
 ): string | undefined {
   const indices: number[] = [];
   for (const [index, row] of rows.entries()) {
-    if (row[flag] === true) indices.push(index);
+    if (predicate(row)) indices.push(index);
   }
   return indices.length === 0 ? undefined : formatIndexRanges(indices, ',');
 }
@@ -463,12 +514,18 @@ function renderBatch(result: z.infer<typeof BatchOutput>): Array<{ type: 'text';
     /^\/results\/\d+\/(name|ecosystem|version|purl)$/.test(path),
   );
   if (result.nextCursor !== undefined) retrieval.unshift(cursorBlock(result.nextCursor));
+  if (result.knownExploitedCatalogUnavailable)
+    retrieval.unshift({ type: 'text', text: KNOWN_EXPLOITED_CATALOG_UNAVAILABLE });
   if (result.results === undefined) {
-    if (result.summary)
+    if (result.summary) {
+      const summaryText = result.summary.knownExploitedCatalogUnavailable
+        ? `## OSV Batch Scan Summary\n${JSON.stringify(result.summary)}\n\n${KNOWN_EXPLOITED_CATALOG_UNAVAILABLE}`
+        : `## OSV Batch Scan Summary\n${JSON.stringify(result.summary)}`;
       retrieval.unshift({
         type: 'text',
-        text: `## OSV Batch Scan Summary\n${JSON.stringify(result.summary)}`,
+        text: summaryText,
       });
+    }
     return retrieval;
   }
   const lines: string[] = [];
@@ -494,10 +551,18 @@ function renderBatch(result: z.infer<typeof BatchOutput>): Array<{ type: 'text';
   lines.push(`| Errors | ${summary.errorCount} |`);
   lines.push(`| Total vulns | ${summary.totalVulns} |`);
   lines.push(`| Total distinct vulns | ${summary.totalDistinctVulns} |`);
+  if (summary.maliciousRows.length > 0) {
+    lines.push(`| Malicious rows | ${JSON.stringify(summary.maliciousRows)} |`);
+  }
+  if (summary.knownExploitedRows.length > 0) {
+    lines.push(`| Known exploited rows | ${JSON.stringify(summary.knownExploitedRows)} |`);
+  }
   lines.push(`| Worst severity | ${summary.worstSeverity ?? 'N/A'} |`);
   if (summary.inputRemainder !== undefined) lines.push('', summary.inputRemainder, '');
   for (const key of [
     'vulnerableRows',
+    'maliciousRows',
+    'knownExploitedRows',
     'informationalOnlyRows',
     'errorRows',
     'truncatedRows',
@@ -507,9 +572,12 @@ function renderBatch(result: z.infer<typeof BatchOutput>): Array<{ type: 'text';
     'sourceResolutionUnavailableRowRanges',
     'unverifiedEcosystemSuffixRowRanges',
     'versionOrderingUnavailableRowRanges',
+    'releaseNotFoundRowRanges',
+    'deprecatedReleaseRowRanges',
   ] as const) {
     if (summary[key] !== undefined) lines.push(`${key}: ${summary[key]}`);
   }
+  if (summary.knownExploitedCatalogUnavailable) lines.push(KNOWN_EXPLOITED_CATALOG_UNAVAILABLE);
 
   const vulnerable = result.results.filter((r) => r.vulnerable);
   if (vulnerable.length > 0) {
@@ -538,6 +606,9 @@ function renderBatch(result: z.infer<typeof BatchOutput>): Array<{ type: 'text';
         }
         if (vuln.sameAs !== undefined) {
           lines.push(`  ${renderAdvisoryIds('Same as', vuln.sameAs).replaceAll('\n', '\n  ')}`);
+        }
+        if (vuln.knownExploited !== undefined) {
+          lines.push(`  Known exploited (CISA KEV): ${formatKnownExploited(vuln.knownExploited)}`);
         }
         const source = vuln.severitySource;
         lines.push(
@@ -570,8 +641,9 @@ function renderBatch(result: z.infer<typeof BatchOutput>): Array<{ type: 'text';
   if (clean.length > 0) {
     lines.push(`\n## Clean Packages\n`);
     for (const pkg of clean) {
+      const depTag = pkg.release?.deprecated ? ' (deprecated)' : '';
       lines.push(
-        `- ${callerCode(pkg.name)} @ ${callerCode(pkg.version)} (${escapeMarkdownInline(pkg.ecosystem)}) — clean`,
+        `- ${callerCode(pkg.name)} @ ${callerCode(pkg.version)} (${escapeMarkdownInline(pkg.ecosystem)}) — clean${depTag}`,
       );
     }
   }
@@ -590,6 +662,9 @@ function renderBatch(result: z.infer<typeof BatchOutput>): Array<{ type: 'text';
   result.results.forEach((row, index) => {
     if (row.sourceNames !== undefined)
       lines.push(`Row ${index} queried Ubuntu names: ${row.sourceNames.map(esc).join(', ')}`);
+    if (row.release !== undefined) {
+      lines.push(`Row ${index} release: ${formatReleaseDetails(row.release)}`);
+    }
     if (isInconclusive(row)) {
       const outcome =
         !row.vulnerable && row.error === null && !row.truncated ? ' No findings.' : '';
@@ -605,6 +680,9 @@ function renderBatch(result: z.infer<typeof BatchOutput>): Array<{ type: 'text';
       if (row.versionOrderingUnavailable) {
         lines.push(`${prefix}${outcome} ${VERSION_ORDERING_UNAVAILABLE}`);
       }
+      if (row.release?.status === 'not_found') {
+        lines.push(`${prefix}${outcome} ${RELEASE_NOT_FOUND}`);
+      }
     }
     if (row.nextCursor !== undefined)
       lines.push(`Row ${index} → osv_query_package: ${cursorBlock(row.nextCursor).text}`);
@@ -617,7 +695,7 @@ function renderBatch(result: z.infer<typeof BatchOutput>): Array<{ type: 'text';
 export function createOsvQueryBatch(serveOverCap: boolean) {
   const maxSubmitted = serveOverCap ? BATCH_SUBMISSION_LIMIT : BATCH_PROCESS_LIMIT;
   return tool('osv_query_batch', {
-    description: `Query vulnerabilities for multiple packages in one call — the primary tool for dependency audits, SBOM scanning, and lockfile triage. Submit up to ${maxSubmitted} mixed {name, ecosystem, version} tuples and {purl, version?} identifiers, with exactly one embedded or separate version per PURL. Release-qualified Ubuntu tuples (including early releases, Pro, LTS, and named variants) and numeric Ubuntu PURLs resolve binary names to source packages; syntactically valid unverified Ubuntu variants still query OSV but mark coverage inconclusive. The first ${BATCH_PROCESS_LIMIT} entries are processed. Follow summary.nextInputOffset to submit the remaining slice. Pass a row's nextCursor as cursor to osv_query_package with that row's identifier. Each entry in the response corresponds positionally to the input. Each finding includes CVE aliases for chaining to nist-nvd-mcp-server for CVSS scoring. Large replies retain the complete summary. For overflow, repeat the original packages array with page: overflow.page. Continue the same path with offset: page.nextOffset and revision: page.revision until nextOffset is null. Retrieve each entries[].deferred.path separately at offset zero without a revision. Do not pass the output page object as input. /results/17 selects original input row 17, even when earlier rows failed. Pages are fresh lookups and do not recompute the initial summary; restart a changed node without a revision. Transmission overflow and upstream truncated are separate; neither confirms clean.`,
+    description: `Query vulnerabilities for multiple packages in one call — the primary tool for dependency audits, SBOM scanning, and lockfile triage. Submit up to ${maxSubmitted} mixed {name, ecosystem, version} tuples and {purl, version?} identifiers, with exactly one embedded or separate version per PURL. Release-qualified Ubuntu tuples (including early releases, Pro, LTS, and named variants) and Ubuntu PURLs with a distro qualifier (numeric, codename, or variant stream) resolve binary names to source packages; syntactically valid unverified variants or unpopulated variant-release streams still query OSV but mark coverage inconclusive. Complete 0-advisory non-errored rows in bare npm, PyPI, Maven, Go (excluding stdlib/toolchain), crates.io, NuGet, or RubyGems also include deps.dev release verification (release, summary.releaseNotFoundRowRanges, summary.deprecatedReleaseRowRanges); release.status "not_found" excludes a row from cleanCount. The first ${BATCH_PROCESS_LIMIT} entries are processed. Follow summary.nextInputOffset to submit the remaining slice. Pass a row's nextCursor as cursor to osv_query_package with that row's identifier. Each entry in the response corresponds positionally to the input. Summary highlights rows with MAL- malicious-package findings in summary.maliciousRows (MAL- records carry no severity — remove the package and treat the host as compromised rather than upgrade) and rows with CISA Known Exploited Vulnerabilities matches in summary.knownExploitedRows (per-finding knownExploited across id, aliases, and upstream; absence from CISA KEV does not mean unexploited; knownExploitedCatalogUnavailable is set without failing OSV results if the catalog could not be loaded). Each finding also includes CVE aliases for chaining to nist-nvd-mcp-server for CVSS scoring and full NVD metadata. Large replies retain the complete summary. For overflow, repeat the original packages array with page: overflow.page. Continue the same path with offset: page.nextOffset and revision: page.revision until nextOffset is null. Retrieve each entries[].deferred.path separately at offset zero without a revision. Do not pass the output page object as input. /results/17 selects original input row 17, even when earlier rows failed. Pages are fresh lookups and do not recompute the initial summary; restart a changed node without a revision. Transmission overflow and upstream truncated are separate; neither confirms clean.`,
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
     input: z.object({
@@ -631,7 +709,7 @@ export function createOsvQueryBatch(serveOverCap: boolean) {
         .superRefine(validateBatchRows)
         .overwrite(stripBatchRowExtras)
         .describe(
-          'Packages to audit. Release-qualified Ubuntu tuples (including early releases, Pro, LTS, and named variants) and numeric Ubuntu PURLs resolve binaries to source packages. One entry per dependency. Positional: result[i] corresponds to packages[i].',
+          'Packages to audit. Release-qualified Ubuntu tuples (including early releases, Pro, LTS, and named variants) and Ubuntu PURLs with a distro qualifier (numeric, codename, or variant stream) resolve binaries to source packages. One entry per dependency. Positional: result[i] corresponds to packages[i].',
         ),
     }),
     // OSV's own querybatch body names this list `queries`.
@@ -689,7 +767,11 @@ export function createOsvQueryBatch(serveOverCap: boolean) {
           : `Submit packages.slice(${nextInputOffset}) in a new call and add ${nextInputOffset} to its row indices.`;
 
       const service = getOsvApiService();
-      const project = (r: Awaited<ReturnType<typeof service.queryBatch>>[number]) => ({
+      const depsDev = getDepsDevService();
+      type RawBatchRow = Awaited<ReturnType<typeof service.queryBatch>>[number];
+      const isReleaseEligible = (r: RawBatchRow) =>
+        r.error === null && !r.truncated && r.vulns.length === 0;
+      const project = (r: RawBatchRow, release?: ReleaseVerification) => ({
         name: r.name,
         ecosystem: r.ecosystem,
         version: r.version,
@@ -710,6 +792,7 @@ export function createOsvQueryBatch(serveOverCap: boolean) {
         error: r.error,
         vulnCount: r.vulns.length,
         ...groupRowFindings(r.vulns),
+        ...(release === undefined ? {} : { release }),
       });
       const fetchRow = async (index: number, operation?: BatchPageOperation) => {
         const pkg = packages[index];
@@ -721,19 +804,36 @@ export function createOsvQueryBatch(serveOverCap: boolean) {
         if (!row) throw serviceUnavailable('OSV batch service omitted its requested row.');
         return row;
       };
+      const verifyRowRelease = (row: RawBatchRow) =>
+        isReleaseEligible(row)
+          ? depsDev.verifyRelease(
+              { ecosystem: row.ecosystem, name: row.name, version: row.version },
+              ctx,
+            )
+          : undefined;
       if (input.page?.path === '/results') {
         const operation: BatchPageOperation = {
           deadline: startQueryDeadline(ctx),
           advisoryLookups: new Map(),
         };
+        const rowUnavailable: boolean[] = [];
         try {
           return await pageRows(
             packages.length,
             input.page,
             nodeRevision(input.packages),
-            async (index) => project(await fetchRow(index, operation)),
+            async (index) => {
+              const rawRow = await fetchRow(index, operation);
+              rowUnavailable.push(rawRow.knownExploitedCatalogUnavailable === true);
+              const release = await verifyRowRelease(rawRow);
+              return project(rawRow, release);
+            },
             measureBatch,
             operation.deadline.expired,
+            (includedCount) =>
+              rowUnavailable.slice(0, includedCount).some(Boolean)
+                ? { knownExploitedCatalogUnavailable: true as const }
+                : {},
           );
         } finally {
           operation.deadline.stop();
@@ -764,9 +864,20 @@ export function createOsvQueryBatch(serveOverCap: boolean) {
         const result = await fetchRow(index);
         const path = match[2] ?? '';
         if (result.lookupFailure && withheldByFailure(path)) throw result.lookupFailure;
-        const row = project(result);
+        assertVulnsKnownExploitedAvailable(
+          path,
+          result.vulns,
+          result.knownExploitedCatalogUnavailable,
+        );
+        const release = await verifyRowRelease(result);
+        const row = project(result, release);
         const node = resolvePointer(row, path);
-        const retained = row.nextCursor === undefined ? {} : { nextCursor: row.nextCursor };
+        const retained = {
+          ...(row.nextCursor === undefined ? {} : { nextCursor: row.nextCursor }),
+          ...(result.knownExploitedCatalogUnavailable
+            ? { knownExploitedCatalogUnavailable: true as const }
+            : {}),
+        };
         return pageValue(node, input.page, measureBatch, retained);
       }
       if (input.page)
@@ -779,16 +890,49 @@ export function createOsvQueryBatch(serveOverCap: boolean) {
         ctx.log.info('OSV batch processing a prefix', { submittedPackages, unprocessedCount });
       }
       const rawResults = await service.queryBatch(packages, ctx);
+      const eligible = rawResults.flatMap((row, index) =>
+        isReleaseEligible(row) ? [{ index, row }] : [],
+      );
+      const releases = new Map<number, ReleaseVerification>();
+      if (eligible.length > 0) {
+        const verified = await depsDev.verifyBatch(
+          eligible.map(({ row }) => ({
+            ecosystem: row.ecosystem,
+            name: row.name,
+            version: row.version,
+          })),
+          ctx,
+        );
+        for (const [position, { index }] of eligible.entries()) {
+          const release = verified[position];
+          if (release !== undefined) releases.set(index, release);
+        }
+      }
 
       // Build typed result rows
-      const results = rawResults.map(project);
+      const results = rawResults.map((row, index) => project(row, releases.get(index)));
 
       const vulnerableRows = results.flatMap((row, index) => (row.vulnerable ? [index] : []));
+      const maliciousRows = results.flatMap((row, index) => (isMaliciousRow(row) ? [index] : []));
+      const knownExploitedRows = results.flatMap((row, index) =>
+        isKnownExploitedRow(row) ? [index] : [],
+      );
+      const knownExploitedCatalogUnavailable = rawResults.some(
+        (row) => row.knownExploitedCatalogUnavailable === true,
+      );
       const errorRows = results.flatMap((row, index) => (row.error !== null ? [index] : []));
       const truncatedRows = results.flatMap((row, index) => (row.truncated ? [index] : []));
-      const unresolvedRanges = rowRanges(results, 'sourceResolutionUnavailable');
-      const unverifiedRanges = rowRanges(results, 'unverifiedEcosystemSuffix');
-      const unorderedRanges = rowRanges(results, 'versionOrderingUnavailable');
+      const unresolvedRanges = rowRanges(
+        results,
+        (row) => row.sourceResolutionUnavailable === true,
+      );
+      const unverifiedRanges = rowRanges(results, (row) => row.unverifiedEcosystemSuffix === true);
+      const unorderedRanges = rowRanges(results, (row) => row.versionOrderingUnavailable === true);
+      const releaseNotFoundRanges = rowRanges(
+        results,
+        (row) => row.release?.status === 'not_found',
+      );
+      const deprecatedReleaseRanges = rowRanges(results, (row) => row.release?.deprecated === true);
       const vulnerableCount = vulnerableRows.length;
       const errorCount = errorRows.length;
       const truncatedCount = truncatedRows.length;
@@ -809,6 +953,8 @@ export function createOsvQueryBatch(serveOverCap: boolean) {
         truncatedCount,
         errorCount,
         vulnerableRows,
+        maliciousRows,
+        knownExploitedRows,
         informationalOnlyRows: results.flatMap((row, index) =>
           isInformationalOnly(row) ? [index] : [],
         ),
@@ -823,9 +969,18 @@ export function createOsvQueryBatch(serveOverCap: boolean) {
         ...(unorderedRanges === undefined
           ? {}
           : { versionOrderingUnavailableRowRanges: unorderedRanges }),
+        ...(releaseNotFoundRanges === undefined
+          ? {}
+          : { releaseNotFoundRowRanges: releaseNotFoundRanges }),
+        ...(deprecatedReleaseRanges === undefined
+          ? {}
+          : { deprecatedReleaseRowRanges: deprecatedReleaseRanges }),
         totalVulns,
         totalDistinctVulns,
         worstSeverity: worst,
+        ...(knownExploitedCatalogUnavailable
+          ? { knownExploitedCatalogUnavailable: true as const }
+          : {}),
       };
 
       ctx.log.info('OSV batch complete', {

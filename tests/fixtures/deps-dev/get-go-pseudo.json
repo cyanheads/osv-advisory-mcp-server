@@ -1,0 +1,18 @@
+{
+  "versionKey": {
+    "system": "GO",
+    "name": "golang.org/x/sys",
+    "version": "v0.0.0-20220715151400-c0bba94af5f8"
+  },
+  "publishedAt": "2022-07-15T15:14:00Z",
+  "isDefault": false,
+  "isDeprecated": false,
+  "deprecatedReason": "",
+  "licenses": ["BSD-3-Clause"],
+  "advisoryKeys": [{ "id": "GO-2026-5024" }],
+  "links": [{ "label": "SOURCE_REPO", "url": "https://go.googlesource.com/sys" }],
+  "slsaProvenances": [],
+  "attestations": [],
+  "registries": [],
+  "relatedProjects": []
+}

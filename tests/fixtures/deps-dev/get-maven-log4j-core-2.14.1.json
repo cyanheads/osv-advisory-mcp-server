@@ -1,0 +1,37 @@
+{
+  "versionKey": {
+    "system": "MAVEN",
+    "name": "org.apache.logging.log4j:log4j-core",
+    "version": "2.14.1"
+  },
+  "publishedAt": "2021-03-07T05:12:31Z",
+  "isDefault": false,
+  "isDeprecated": false,
+  "deprecatedReason": "",
+  "licenses": ["Apache-2.0"],
+  "advisoryKeys": [
+    { "id": "GHSA-3pxv-7cmr-fjr4" },
+    { "id": "GHSA-6hg6-v5c8-fphq" },
+    { "id": "GHSA-7rjr-3q55-vv33" },
+    { "id": "GHSA-8489-44mv-ggj8" },
+    { "id": "GHSA-h383-gmxw-35v2" },
+    { "id": "GHSA-jfh8-c2jp-5v3q" },
+    { "id": "GHSA-p6xc-xr62-6r2g" },
+    { "id": "GHSA-vc5p-v9hr-52mj" }
+  ],
+  "links": [
+    { "label": "SOURCE_REPO", "url": "https://gitbox.apache.org/repos/asf?p=logging-log4j2.git" },
+    { "label": "ISSUE_TRACKER", "url": "https://issues.apache.org/jira/browse/LOG4J2" },
+    { "label": "HOMEPAGE", "url": "https://logging.apache.org/log4j/2.x/" }
+  ],
+  "slsaProvenances": [],
+  "attestations": [],
+  "registries": ["https://repo.maven.apache.org/maven2/"],
+  "relatedProjects": [
+    {
+      "projectKey": { "id": "" },
+      "relationProvenance": "UNVERIFIED_METADATA",
+      "relationType": "ISSUE_TRACKER"
+    }
+  ]
+}

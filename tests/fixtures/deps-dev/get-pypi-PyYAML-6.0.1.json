@@ -1,0 +1,30 @@
+{
+  "versionKey": { "system": "PYPI", "name": "pyyaml", "version": "6.0.1" },
+  "publishedAt": "2023-08-28T18:43:28Z",
+  "isDefault": false,
+  "isDeprecated": false,
+  "deprecatedReason": "",
+  "licenses": ["MIT"],
+  "advisoryKeys": [],
+  "links": [
+    { "label": "ISSUE_TRACKER", "url": "https://github.com/yaml/pyyaml/issues" },
+    { "label": "DOCUMENTATION", "url": "https://pyyaml.org/wiki/PyYAMLDocumentation" },
+    { "label": "SOURCE_REPO", "url": "https://github.com/yaml/pyyaml" }
+  ],
+  "slsaProvenances": [],
+  "attestations": [],
+  "registries": ["https://pypi.org/simple"],
+  "relatedProjects": [
+    {
+      "projectKey": { "id": "github.com/yaml/pyyaml" },
+      "relationProvenance": "UNVERIFIED_METADATA",
+      "relationType": "ISSUE_TRACKER"
+    },
+    {
+      "projectKey": { "id": "github.com/yaml/pyyaml" },
+      "relationProvenance": "UNVERIFIED_METADATA",
+      "relationType": "SOURCE_REPO"
+    }
+  ],
+  "projectStatus": { "status": "active", "reason": "" }
+}

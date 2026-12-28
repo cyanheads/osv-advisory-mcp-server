@@ -485,7 +485,7 @@ it('flags unverified Ubuntu variants inconclusive on both tools and keeps verifi
     },
   });
   expect(single.structuredContent).not.toHaveProperty('notice');
-  expect(contentText(single)).toContain('unverified variant stream');
+  expect(contentText(single)).toContain('unverified variant or variant-release stream');
   expect(contentText(single)).not.toContain('No known vulnerabilities');
 
   const verifiedSingle = await runToolContract(osvQueryPackage, verified);
@@ -511,7 +511,7 @@ it('flags unverified Ubuntu variants inconclusive on both tools and keeps verifi
     },
   });
   expect(contentText(batch)).toContain('unverifiedEcosystemSuffixRowRanges: 0');
-  expect(contentText(batch)).toContain('unverified variant stream');
+  expect(contentText(batch)).toContain('unverified variant or variant-release stream');
   expect(contentText(batch)).not.toMatch(/Ubuntu:ESM:16\.04\) — clean/);
   expect(contentText(batch)).toContain('(Ubuntu:Nvidia-BlueField:24.04:LTS) — clean');
 });
@@ -710,7 +710,7 @@ it('handles unverified Ubuntu variants in combination with mapping failure, find
     },
   });
   expect(contentText(combined)).toContain('Ubuntu source resolution was unavailable');
-  expect(contentText(combined)).toContain('unverified variant stream');
+  expect(contentText(combined)).toContain('unverified variant or variant-release stream');
   expect(contentText(combined)).toContain(advisory.id);
 
   const advisoryPage = await runToolContract(osvQueryPackage, {
@@ -719,10 +719,10 @@ it('handles unverified Ubuntu variants in combination with mapping failure, find
   });
   expect(advisoryPage.structuredContent).toMatchObject({
     page: { text: advisory.summary },
-    notice: expect.stringContaining('unverified variant stream'),
+    notice: expect.stringContaining('unverified variant or variant-release stream'),
   });
   expect(contentText(advisoryPage)).toContain('Ubuntu source resolution was unavailable');
-  expect(contentText(advisoryPage)).toContain('unverified variant stream');
+  expect(contentText(advisoryPage)).toContain('unverified variant or variant-release stream');
 
   // Mixed batch: malformed suffix error row, unverified row whose advisory hydration fails, verified clean row.
   const batchFetch = vi.fn(async (url: string, init?: RequestInit) => {
@@ -789,4 +789,323 @@ it('handles unverified Ubuntu variants in combination with mapping failure, find
       },
     },
   });
+});
+
+it('flags unpopulated named Ubuntu variant-release pairs inconclusive and keeps error hints populated (#93)', async () => {
+  initOsvApiService();
+  const fipsUnpop = {
+    name: 'openssl',
+    ecosystem: 'Ubuntu:Pro:FIPS:22.04:LTS',
+    version: '3.0.2-0ubuntu1.10+Fips1',
+  };
+  const bluefieldUnpop = {
+    name: 'linux-bluefield',
+    ecosystem: 'Ubuntu:Nvidia-BlueField:20.04',
+    version: '5.4.0-1023.26',
+  };
+  const fipsPopulated = {
+    name: 'openssl',
+    ecosystem: 'Ubuntu:Pro:FIPS-updates:22.04:LTS',
+    version: '3.0.2-0ubuntu1.10+Fips1',
+  };
+
+  const noIoFetch = vi.fn();
+  vi.stubGlobal('fetch', noIoFetch);
+  for (const [badEcosystem, expectedHint, forbiddenHint] of [
+    ['Ubuntu:Pro:FIPS:jammy', 'Ubuntu:Pro:FIPS:20.04:LTS', 'Ubuntu:Pro:FIPS:22.04:LTS'],
+    ['Ubuntu:Pro:FIPS', 'Ubuntu:Pro:FIPS:20.04:LTS', 'Ubuntu:Pro:FIPS:22.04:LTS'],
+    ['Ubuntu:Pro:FIPS:22.04:', 'Ubuntu:Pro:FIPS:20.04:LTS', 'Ubuntu:Pro:FIPS:22.04:LTS'],
+    [
+      'Ubuntu:Pro:FIPS-updates:24.10:LTS',
+      'Ubuntu:Pro:FIPS-updates:22.04:LTS',
+      'Ubuntu:Pro:FIPS-updates:24.10',
+    ],
+  ] as const) {
+    const err = await runToolContract(osvQueryPackage, {
+      name: 'openssl',
+      ecosystem: badEcosystem,
+      version: '3.0.2-0ubuntu1.10+Fips1',
+    });
+    expect(err.isError).toBe(true);
+    expect(err.structuredContent).toMatchObject({
+      error: {
+        message: expect.stringContaining(expectedHint),
+        data: { reason: 'invalid_ecosystem_suffix' },
+      },
+    });
+    const text = contentText(err);
+    const guidance = text.slice(text.indexOf('Use '));
+    expect(guidance).toContain(expectedHint);
+    expect(guidance).not.toContain(forbiddenHint);
+  }
+  expect(noIoFetch).not.toHaveBeenCalled();
+
+  const advisory = {
+    id: 'UBUNTU-UNPOP-BIG',
+    summary: 'x'.repeat(24_000),
+  };
+  const infoAdvisory = {
+    id: 'UBUNTU-UNPOP-INFO',
+    summary: 'Informational advisory',
+    affected: [
+      {
+        package: { name: 'linux-bluefield', ecosystem: 'Ubuntu:Nvidia-BlueField:20.04:LTS' },
+        database_specific: { informational: 'unmaintained' },
+      },
+    ],
+  };
+  const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+    const path = new URL(url).pathname;
+    if (path === `/v1/vulns/${advisory.id}`) return Response.json(advisory);
+    if (path === `/v1/vulns/${infoAdvisory.id}`) return Response.json(infoAdvisory);
+    const body = JSON.parse(String(init?.body));
+    if (path === '/v1experimental/ubuntu/binary-to-source') {
+      return Response.json({ results: body.binary_names.map(() => ({})) });
+    }
+    if (path === '/v1/query') {
+      return Response.json(
+        body.package.ecosystem === 'Ubuntu:Nvidia-BlueField:20.04:LTS' ? { vulns: [advisory] } : {},
+      );
+    }
+    if (path === '/v1/querybatch') {
+      return Response.json({
+        results: body.queries.map((q: { package: { ecosystem: string } }) =>
+          q.package.ecosystem === 'Ubuntu:Nvidia-BlueField:20.04:LTS'
+            ? { vulns: [{ id: infoAdvisory.id }] }
+            : {},
+        ),
+      });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  });
+  vi.stubGlobal('fetch', fetch);
+
+  const single = await runToolContract(osvQueryPackage, fipsUnpop);
+  expect(single.structuredContent).toMatchObject({
+    vulns: [],
+    queryMeta: {
+      ecosystem: 'Ubuntu:Pro:FIPS:22.04:LTS',
+      unverifiedEcosystemSuffix: true,
+      vulnCount: 0,
+    },
+  });
+  expect(single.structuredContent).not.toHaveProperty('notice');
+  expect(contentText(single)).toContain('unverified variant or variant-release stream');
+  expect(contentText(single)).not.toContain('No known vulnerabilities');
+
+  const overflow = await runToolContract(osvQueryPackage, bluefieldUnpop);
+  expect(overflow.structuredContent).toMatchObject({
+    preview: {
+      queryMeta: {
+        ecosystem: 'Ubuntu:Nvidia-BlueField:20.04:LTS',
+        unverifiedEcosystemSuffix: true,
+        vulnCount: 1,
+      },
+    },
+  });
+  expect(contentText(overflow)).toContain('"unverifiedEcosystemSuffix":true');
+
+  const field = await runToolContract(osvQueryPackage, {
+    ...bluefieldUnpop,
+    page: { path: '/queryMeta/unverifiedEcosystemSuffix' },
+  });
+  expect(field.structuredContent).toMatchObject({
+    page: { type: 'scalar', entries: [{ key: '', value: true }] },
+  });
+
+  const advisoryPage = await runToolContract(osvQueryPackage, {
+    ...bluefieldUnpop,
+    page: { advisoryId: advisory.id, path: '/id' },
+  });
+  expect(advisoryPage.structuredContent).toMatchObject({
+    page: { text: advisory.id },
+    notice: expect.stringContaining('unverified variant or variant-release stream'),
+  });
+  expect(contentText(advisoryPage)).toContain('unverified variant or variant-release stream');
+
+  const batch = await runToolContract(osvQueryBatch, {
+    packages: [fipsUnpop, bluefieldUnpop, fipsPopulated],
+  });
+  expect(batch.structuredContent).toMatchObject({
+    results: [
+      { ecosystem: 'Ubuntu:Pro:FIPS:22.04:LTS', unverifiedEcosystemSuffix: true, vulnCount: 0 },
+      {
+        ecosystem: 'Ubuntu:Nvidia-BlueField:20.04:LTS',
+        unverifiedEcosystemSuffix: true,
+        vulnCount: 1,
+      },
+      { ecosystem: 'Ubuntu:Pro:FIPS-updates:22.04:LTS', vulnCount: 0 },
+    ],
+    summary: {
+      cleanCount: 1,
+      informationalOnlyRows: [],
+      unverifiedEcosystemSuffixRowRanges: '0-1',
+    },
+  });
+  expect(contentText(batch)).toContain('unverifiedEcosystemSuffixRowRanges: 0-1');
+  expect(contentText(batch)).not.toMatch(/Ubuntu:Pro:FIPS:22\.04:LTS\) — clean/);
+  expect(contentText(batch)).toContain('(Ubuntu:Pro:FIPS-updates:22.04:LTS) — clean');
+});
+
+it('scopes and maps exact Ubuntu PURL codename, stream, padded, and uppercase numeric distros (#94)', async () => {
+  initOsvApiService();
+  const record = {
+    id: 'UBUNTU-CVE-2022-1292',
+    affected: [
+      {
+        package: { name: 'openssl', ecosystem: 'Ubuntu:20.04:LTS' },
+        severity: [{ type: 'Ubuntu', score: 'low' }],
+        ranges: [
+          { type: 'ECOSYSTEM', events: [{ introduced: '0' }, { fixed: '1.1.1f-1ubuntu2.13' }] },
+        ],
+      },
+      {
+        package: { name: 'openssl', ecosystem: 'Ubuntu:22.04:LTS' },
+        severity: [{ type: 'Ubuntu', score: 'high' }],
+        ranges: [
+          { type: 'ECOSYSTEM', events: [{ introduced: '0' }, { fixed: '3.0.2-0ubuntu1.2' }] },
+        ],
+      },
+    ],
+  };
+  const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+    const path = new URL(url).pathname;
+    if (path === `/v1/vulns/${record.id}`) return Response.json(record);
+    const body = JSON.parse(String(init?.body));
+    if (path === '/v1experimental/ubuntu/binary-to-source') {
+      return Response.json({
+        results: body.binary_names.map((name: string) =>
+          name === 'libssl3' ? { source_names: ['openssl'] } : {},
+        ),
+      });
+    }
+    if (path === '/v1/query') {
+      return Response.json(
+        body.package.ecosystem === 'Ubuntu:22.04:LTS' || body.package.ecosystem === 'Ubuntu:22.04'
+          ? { vulns: [record] }
+          : {},
+      );
+    }
+    if (path === '/v1/querybatch') {
+      return Response.json({
+        results: body.queries.map((q: { package: { ecosystem: string } }) =>
+          q.package.ecosystem === 'Ubuntu:22.04:LTS' || q.package.ecosystem === 'Ubuntu:22.04'
+            ? { vulns: [{ id: record.id }] }
+            : {},
+        ),
+      });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  });
+  vi.stubGlobal('fetch', fetch);
+
+  const jammyPurl = 'pkg:deb/ubuntu/libssl3@3.0.2-0ubuntu1?distro=jammy';
+  const jammy = await runToolContract(osvQueryPackage, { purl: jammyPurl });
+  expect(jammy.structuredContent).toMatchObject({
+    queryMeta: {
+      package: 'libssl3',
+      ecosystem: 'Ubuntu:22.04:LTS',
+      purl: jammyPurl,
+      sourceNames: ['openssl'],
+      vulnCount: 1,
+    },
+    vulns: [
+      {
+        id: record.id,
+        fixedVersions: ['3.0.2-0ubuntu1.2'],
+        severityLabel: 'HIGH',
+      },
+    ],
+  });
+  expect(contentText(jammy)).toContain('Ubuntu:22.04:LTS');
+  expect(contentText(jammy)).toContain('Fixed in 3.0.2-0ubuntu1.2');
+  expect(contentText(jammy)).not.toContain('Fixed in 1.1.1f-1ubuntu2.13');
+
+  const upperNumPurl = 'pkg:deb/ubuntu/libssl3@3.0.2-0ubuntu1?distro=UBUNTU-22.04';
+  const upperNum = await runToolContract(osvQueryPackage, { purl: upperNumPurl });
+  expect(upperNum.structuredContent).toMatchObject({
+    queryMeta: {
+      package: 'libssl3',
+      ecosystem: 'Ubuntu:22.04',
+      purl: upperNumPurl,
+      sourceNames: ['openssl'],
+      vulnCount: 1,
+    },
+  });
+
+  const unpopStreamPurl = 'pkg:deb/ubuntu/libssl3@3.0.2-0ubuntu1?distro=Pro%3AFIPS%3A22.04%3ALTS';
+  const unpopStream = await runToolContract(osvQueryPackage, { purl: unpopStreamPurl });
+  expect(unpopStream.structuredContent).toMatchObject({
+    vulns: [],
+    queryMeta: {
+      package: 'libssl3',
+      ecosystem: 'Ubuntu:Pro:FIPS:22.04:LTS',
+      purl: unpopStreamPurl,
+      sourceNames: ['openssl'],
+      unverifiedEcosystemSuffix: true,
+    },
+  });
+  expect(unpopStream.structuredContent).not.toHaveProperty('notice');
+  expect(contentText(unpopStream)).toContain('unverified variant or variant-release stream');
+
+  const paddedPurl = 'pkg:deb/ubuntu/libssl3@3.0.2-0ubuntu1?distro=%20jammy';
+  const badPurl = 'pkg:deb/ubuntu/libssl3@3.0.2-0ubuntu1?distro=nonexistent';
+  const batch = await runToolContract(osvQueryBatch, {
+    packages: [{ purl: paddedPurl }, { purl: unpopStreamPurl }, { purl: badPurl }],
+  });
+  expect(batch.structuredContent).toMatchObject({
+    results: [
+      {
+        purl: paddedPurl,
+        ecosystem: 'Ubuntu:22.04:LTS',
+        sourceNames: ['openssl'],
+        vulnCount: 1,
+        error: null,
+      },
+      {
+        purl: unpopStreamPurl,
+        ecosystem: 'Ubuntu:Pro:FIPS:22.04:LTS',
+        sourceNames: ['openssl'],
+        unverifiedEcosystemSuffix: true,
+        vulnCount: 0,
+        error: null,
+      },
+      {
+        purl: badPurl,
+        error: expect.stringContaining('Ubuntu:22.04:LTS'),
+      },
+    ],
+    summary: {
+      vulnerableCount: 1,
+      cleanCount: 0,
+      errorRows: [2],
+      unverifiedEcosystemSuffixRowRanges: '1',
+    },
+  });
+});
+
+it.each([
+  { purl: 'pkg:deb/ubuntu/libssl3@3.0.2-0ubuntu1?distro=jammy' },
+  { purl: 'pkg:deb/ubuntu/libssl3?distro=jammy', version: '3.0.2-0ubuntu1' },
+  { purl: 'pkg:deb/ubuntu/openssl@3.0.2-0ubuntu1?distro=UBUNTU-22.04' },
+  { purl: 'pkg:deb/ubuntu/openssl?distro=UBUNTU-22.04', version: '3.0.2-0ubuntu1' },
+])('gives restart guidance for pre-fix exact Ubuntu PURL cursor ($purl) (#94)', async (input) => {
+  initOsvApiService();
+  const fetch = vi.fn();
+  vi.stubGlobal('fetch', fetch);
+  const oldBody = {
+    package: { purl: input.purl },
+    ...(input.version === undefined ? {} : { version: input.version }),
+  };
+  const cursor = encodeQueryCursor(oldBody, 'legacy-page');
+  const hint =
+    'Omit cursor and repeat the original Ubuntu PURL query to start over with the requested release.';
+  for (const page of [undefined, { advisoryId: 'UBUNTU-test', path: '/fixedVersions' }]) {
+    const response = await runToolContract(osvQueryPackage, { ...input, cursor, page });
+    expect(response.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_cursor', recovery: { hint } } },
+    });
+    expect(contentText(response)).toContain(hint);
+  }
+  expect(fetch).not.toHaveBeenCalled();
 });

@@ -18,12 +18,18 @@ async function fullHandler(...args: Parameters<typeof osvQueryPackage.handler>) 
 }
 
 import { VERSION_ORDERING_UNAVAILABLE } from '@/mcp-server/tools/inconclusive-result.js';
+import * as depsDevModule from '@/services/deps-dev/deps-dev-service.js';
 import type { OsvPackageVulnerability } from '@/services/osv-api/osv-api-service.js';
 import * as osvApiModule from '@/services/osv-api/osv-api-service.js';
 import type { RawOsvVulnerability } from '@/services/osv-api/types.js';
 import { expectSingleArgumentIssue } from '../helpers/argument-rejection.js';
 import { contentText, countFrameClosers, scanMarkdown } from '../helpers/markdown.js';
-import { captureOsvQueries, loadOsvRecord, stubOsvApi } from '../helpers/osv-fixtures.js';
+import {
+  captureOsvQueries,
+  createFoundDepsDevMock,
+  loadOsvRecord,
+  stubOsvApi,
+} from '../helpers/osv-fixtures.js';
 
 const SAMPLE_VULN: OsvPackageVulnerability = {
   id: 'GHSA-29mw-wpgm-hmr9',
@@ -88,6 +94,9 @@ describe('osvQueryPackage', () => {
   beforeEach(() => {
     vi.spyOn(osvApiModule, 'getOsvApiService').mockReturnValue(
       mockService as unknown as ReturnType<typeof osvApiModule.getOsvApiService>,
+    );
+    vi.spyOn(depsDevModule, 'getDepsDevService').mockReturnValue(
+      createFoundDepsDevMock() as unknown as ReturnType<typeof depsDevModule.getDepsDevService>,
     );
     mockService.queryPackage.mockReset();
   });
@@ -675,6 +684,7 @@ describe('osvQueryPackage over a real service and stubbed OSV HTTP', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     osvApiModule.initOsvApiService({ timeoutMs: 5000 });
+    depsDevModule.initDepsDevService();
   });
 
   it('retrieves one selected advisory GET with package-scoped fixes and severity', async () => {
@@ -732,8 +742,11 @@ describe('osvQueryPackage over a real service and stubbed OSV HTTP', () => {
       { packageName: 'other' },
       { packageName: '', repo: 'https://example.test/repo' },
     ]);
-    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
-    expect(String(vi.mocked(fetch).mock.calls[0]![0])).toContain('/v1/vulns/');
+    const osvCalls = vi
+      .mocked(fetch)
+      .mock.calls.filter(([url]) => new URL(String(url)).hostname === 'api.osv.dev');
+    expect(osvCalls).toHaveLength(1);
+    expect(String(osvCalls[0]![0])).toContain('/v1/vulns/');
     expect(contentText(reply)).toContain('fixedVersions');
   });
 
@@ -1341,9 +1354,12 @@ describe('osvQueryPackage over a real service and stubbed OSV HTTP', () => {
         path: '/fixedVersions',
         entries: [{ key: '0', value: '4.17.21' }],
       });
-      expect(vi.mocked(fetch).mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
-        `/v1/vulns/${record.id}`,
-      ]);
+      expect(
+        vi
+          .mocked(fetch)
+          .mock.calls.filter(([url]) => new URL(String(url)).hostname === 'api.osv.dev')
+          .map(([url]) => new URL(String(url)).pathname),
+      ).toEqual([`/v1/vulns/${record.id}`]);
     });
 
     it('fails ServiceUnavailable on both surfaces when OSV serves another advisory for the ID', async () => {
@@ -1602,7 +1618,11 @@ describe('osvQueryPackage alias-equivalent advisories (#71)', () => {
     expect(keys).toContain('aliases');
     expect(keys).not.toContain('sameAs');
     expect(contentText(reply)).not.toContain('sameAs');
-    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+    expect(
+      vi
+        .mocked(fetch)
+        .mock.calls.filter(([url]) => new URL(String(url)).hostname === 'api.osv.dev'),
+    ).toHaveLength(1);
     expect(z.toJSONSchema(osvQueryPackage.output)).toHaveProperty(
       'properties.vulns.items.properties.sameAs.description',
       expect.stringContaining('page.advisoryId'),

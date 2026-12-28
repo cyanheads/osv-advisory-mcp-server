@@ -1,0 +1,33 @@
+{
+  "versionKey": { "system": "NPM", "name": "@babel/core", "version": "7.24.0" },
+  "publishedAt": "2024-02-28T11:47:48Z",
+  "isDefault": false,
+  "isDeprecated": false,
+  "deprecatedReason": "",
+  "licenses": ["MIT"],
+  "advisoryKeys": [{ "id": "GHSA-4x5r-pxfx-6jf8" }],
+  "links": [
+    { "label": "HOMEPAGE", "url": "https://babel.dev/docs/en/next/babel-core" },
+    {
+      "label": "ISSUE_TRACKER",
+      "url": "https://github.com/babel/babel/issues?utf8=%E2%9C%93&q=is%3Aissue+label%3A%22pkg%3A%20core%22+is%3Aopen"
+    },
+    { "label": "ORIGIN", "url": "https://registry.npmjs.org/@babel%2Fcore/7.24.0" },
+    { "label": "SOURCE_REPO", "url": "https://github.com/babel/babel.git" }
+  ],
+  "slsaProvenances": [],
+  "attestations": [],
+  "registries": ["https://registry.npmjs.org/"],
+  "relatedProjects": [
+    {
+      "projectKey": { "id": "github.com/babel/babel" },
+      "relationProvenance": "UNVERIFIED_METADATA",
+      "relationType": "ISSUE_TRACKER"
+    },
+    {
+      "projectKey": { "id": "github.com/babel/babel" },
+      "relationProvenance": "UNVERIFIED_METADATA",
+      "relationType": "SOURCE_REPO"
+    }
+  ]
+}

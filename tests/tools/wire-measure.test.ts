@@ -50,7 +50,7 @@ describe('wireMeasure', () => {
     'round-trips coordinate code literals and line breaks for %j',
     (value) => {
       const parsed = scanMarkdown(`Coordinate: ${callerCode(value)} end`);
-      expect(parsed.literalText).toBe(`Coordinate: ${value.replace(/\r\n?/g, '\n')} end`);
+      expect(parsed.literalText).toBe(`Coordinate: ${value} end`);
       expect(parsed.links).toEqual([]);
       expect(parsed.html).toEqual([]);
     },

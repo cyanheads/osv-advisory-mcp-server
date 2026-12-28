@@ -1,0 +1,22 @@
+{
+  "versionKey": { "system": "RUBYGEMS", "name": "grpc", "version": "1.54.0" },
+  "publishedAt": "2023-04-18T17:48:28Z",
+  "isDefault": false,
+  "isDeprecated": false,
+  "deprecatedReason": "",
+  "licenses": ["Apache-2.0"],
+  "advisoryKeys": [
+    { "id": "GHSA-496j-2rq6-j6cc" },
+    { "id": "GHSA-9hxf-ppjv-w6rq" },
+    { "id": "GHSA-cfgp-2977-2fmm" },
+    { "id": "GHSA-p25m-jpj4-qcrr" }
+  ],
+  "links": [
+    { "label": "HOMEPAGE", "url": "https://github.com/google/grpc/tree/master/src/ruby" },
+    { "label": "DOCUMENTATION", "url": "https://www.rubydoc.info/gems/grpc/1.54.0" }
+  ],
+  "slsaProvenances": [],
+  "attestations": [],
+  "registries": ["https://rubygems.org/"],
+  "relatedProjects": []
+}

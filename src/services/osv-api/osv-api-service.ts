@@ -9,12 +9,19 @@ import { McpError, serviceUnavailable, timeout } from '@cyanheads/mcp-ts-core/er
 import { DEFAULT_REQUEST_TIMEOUT_MS } from '@/config/server-config.js';
 import { matchesQueriedPackage, type PackageQuery } from './affected-match.js';
 import {
+  CisaKevClient,
+  hasCveCandidates,
+  type KevCatalogResult,
+  matchKnownExploited,
+} from './cisa-kev.js';
+import {
   type LocalVersionMatch,
   matchVersionLocally,
   needsLocalVersionMatch,
 } from './local-version-match.js';
 import { getJson, postJson } from './osv-http.js';
 import {
+  legacyWirePurl,
   type PackageIdentifier,
   type PackageLookup,
   packageBody,
@@ -33,6 +40,7 @@ import {
 import { deriveSeverity } from './severity.js';
 import {
   type BatchVulnBrief,
+  type KnownExploitedMatch,
   type OsvAffectedRange,
   type OsvPackageVulnerability,
   type OsvRangeEvent,
@@ -56,7 +64,7 @@ import {
 function decodePackageContinuation(pkg: PackageLookup, cursor: string): PackageContinuation {
   const legacyUbuntuBody =
     pkg.purl !== undefined && pkg.wirePurl === undefined && ubuntuMappingRelease(pkg)
-      ? packageBody({ ...pkg, wirePurl: pkg.purl })
+      ? packageBody({ ...pkg, wirePurl: legacyWirePurl(pkg.purl, pkg.version === null) })
       : undefined;
   return decodePackageCursor(packageBody(pkg), cursor, legacyUbuntuBody);
 }
@@ -82,6 +90,43 @@ function matchLocally(pkg: PackageLookup, records: RawOsvVulnerability[], comple
 /** The result flag for a local match that left an advisory undecided. */
 function orderingUnavailable(match: LocalVersionMatch | undefined) {
   return match?.versionOrderingUnavailable ? { versionOrderingUnavailable: true as const } : {};
+}
+
+/** Result of looking up a single advisory by ID via {@link OsvApiService.getVulnerability}. */
+export type VulnerabilityLookupResult =
+  { found: true; vulnerability: OsvVulnerability } | { found: false; aliases: string[] };
+
+/** Exact prefix emitted by OSV's `GetVulnById` when an unknown ID maps to aliases. */
+export const NOT_FOUND_ALIAS_PREFIX = 'Vulnerability not found, but the following aliases were: ';
+
+const NotFoundBodySchema = z.object({
+  code: z.literal(5).optional(),
+  message: z.string(),
+});
+
+function isAsciiWhitespace(code: number): boolean {
+  return code === 0x20 || (code >= 0x09 && code <= 0x0d);
+}
+
+/**
+ * Extract deduplicated, non-empty alias IDs in upstream order from OSV's HTTP 404 body.
+ * Returns `[]` for plain 404s, non-5 gRPC status codes, unrecognized messages, or empty tails.
+ */
+export function parseNotFoundAliases(data: unknown): string[] {
+  const parsed = NotFoundBodySchema.safeParse(data);
+  if (!parsed.success) return [];
+  const { message } = parsed.data;
+  if (!message.startsWith(NOT_FOUND_ALIAS_PREFIX)) return [];
+  const aliases = new Set<string>();
+  let i = NOT_FOUND_ALIAS_PREFIX.length;
+  const len = message.length;
+  while (i < len) {
+    while (i < len && isAsciiWhitespace(message.charCodeAt(i))) i++;
+    const start = i;
+    while (i < len && !isAsciiWhitespace(message.charCodeAt(i))) i++;
+    if (i > start) aliases.add(message.slice(start, i));
+  }
+  return [...aliases];
 }
 
 /** Recovery for a package query whose ecosystem OSV does not recognize. */
@@ -130,6 +175,7 @@ type AdvisoryLookup =
 export interface BatchPageOperation {
   advisoryLookups: Map<string, AdvisoryLookup>;
   deadline: QueryDeadline;
+  kevCatalog?: KevCatalogResult;
 }
 
 /** Start the total query budget separately from caller cancellation. The owner stops its timer. */
@@ -406,6 +452,7 @@ function toBrief(vuln: OsvPackageVulnerability): BatchVulnBrief {
     severityLabel: vuln.severityLabel,
     severitySource: vuln.severitySource,
     ...(vuln.informational === undefined ? {} : { informational: vuln.informational }),
+    ...(vuln.knownExploited === undefined ? {} : { knownExploited: vuln.knownExploited }),
     fixedVersions: vuln.fixedVersions,
   };
 }
@@ -467,6 +514,8 @@ function parseQueryPage(data: unknown): {
 export interface OsvApiServiceOptions {
   /** Maximum concurrent outbound batch requests. Defaults to {@link DEFAULT_BATCH_CONCURRENCY}. */
   batchConcurrency?: number;
+  /** Per-fetch timeout for CISA KEV catalog requests in milliseconds. Defaults to 8000. */
+  kevTimeoutMs?: number;
   /** Maximum OSV result pages followed per package in either query path. Defaults to {@link DEFAULT_MAX_QUERY_PAGES}. */
   maxQueryPages?: number;
   /** HTTP request timeout in milliseconds. Defaults to {@link DEFAULT_REQUEST_TIMEOUT_MS}. */
@@ -477,11 +526,31 @@ export class OsvApiService {
   private readonly timeoutMs: number;
   private readonly batchConcurrency: number;
   private readonly maxQueryPages: number;
+  private readonly cisaKev: CisaKevClient;
 
   constructor(options: OsvApiServiceOptions = {}) {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.batchConcurrency = options.batchConcurrency ?? DEFAULT_BATCH_CONCURRENCY;
     this.maxQueryPages = options.maxQueryPages ?? DEFAULT_MAX_QUERY_PAGES;
+    this.cisaKev = new CisaKevClient(
+      options.kevTimeoutMs === undefined ? undefined : { timeoutMs: options.kevTimeoutMs },
+    );
+  }
+
+  private async enrichPackageVulnsWithKev(
+    vulns: OsvPackageVulnerability[],
+    ctx: Context,
+    skipFetch = false,
+  ): Promise<{ vulns: OsvPackageVulnerability[]; knownExploitedCatalogUnavailable?: true }> {
+    if (!hasCveCandidates(vulns)) return { vulns };
+    const catalog = await this.cisaKev.getCatalog(ctx, { skipFetch });
+    if (!catalog.available) return { vulns, knownExploitedCatalogUnavailable: true };
+    return {
+      vulns: vulns.map((vuln) => {
+        const knownExploited = matchKnownExploited(vuln, catalog.entries);
+        return knownExploited === undefined ? vuln : { ...vuln, knownExploited };
+      }),
+    };
   }
 
   /** Query a full Git commit, retaining record-wide severity and source ranges. */
@@ -492,13 +561,14 @@ export class OsvApiService {
   ): Promise<QueryFindings<OsvVulnerability> | { invalid: true; message: string }> {
     const identity = { commit: commit.toLowerCase() };
     const token = cursor === undefined ? undefined : decodeQueryCursor(identity, cursor);
-    return await this.queryPages(
-      { commit },
-      (record) => normalizeVuln(record),
-      ctx,
-      token,
-      identity,
-    );
+    const result = await this.fetchQueryPages({ commit }, ctx, token);
+    if ('invalid' in result) return result;
+    const { vulns, nextToken } = result;
+    return {
+      vulns: vulns.map((record) => normalizeVuln(record)),
+      truncated: nextToken !== undefined,
+      ...(nextToken === undefined ? {} : { nextCursor: encodeQueryCursor(identity, nextToken) }),
+    };
   }
 
   /**
@@ -518,6 +588,7 @@ export class OsvApiService {
     | (QueryFindings<OsvPackageVulnerability> &
         Partial<UbuntuSourceResolution> & {
           invalid: false;
+          knownExploitedCatalogUnavailable?: true;
           unverifiedEcosystemSuffix?: true;
           versionOrderingUnavailable?: true;
         })
@@ -532,19 +603,26 @@ export class OsvApiService {
     if (continuation?.version === 2) throw invalidCursor();
     const query: PackageQuery = { name, ecosystem };
     // Bind the cursor to the requested pin even when local filtering omits it on the wire.
-    const result = await this.queryPages(
-      wireQueryBody(pkg),
-      (record) => record,
-      ctx,
-      continuation?.token,
-      body,
+    const fetched = await this.fetchQueryPages(wireQueryBody(pkg), ctx, continuation?.token);
+    if ('invalid' in fetched) return fetched;
+    const truncated = fetched.nextToken !== undefined;
+    const local = matchLocally(pkg, fetched.vulns, !truncated);
+    const normalized = (local?.records ?? fetched.vulns).map((record) =>
+      normalizePackageVuln(record, query),
     );
-    if ('invalid' in result) return result;
-    const local = matchLocally(pkg, result.vulns, !result.truncated);
+    const { vulns, knownExploitedCatalogUnavailable } = await this.enrichPackageVulnsWithKev(
+      normalized,
+      ctx,
+      fetched.deadlineExpired,
+    );
     return {
-      ...result,
-      vulns: (local?.records ?? result.vulns).map((record) => normalizePackageVuln(record, query)),
+      vulns,
+      truncated,
+      ...(fetched.nextToken === undefined
+        ? {}
+        : { nextCursor: encodeQueryCursor(body, fetched.nextToken) }),
       invalid: false,
+      ...(knownExploitedCatalogUnavailable ? { knownExploitedCatalogUnavailable } : {}),
       ...(pkg.unverifiedEcosystemSuffix ? { unverifiedEcosystemSuffix: true as const } : {}),
       ...orderingUnavailable(local),
     };
@@ -598,14 +676,15 @@ export class OsvApiService {
     const deadline = startQueryDeadline(ctx);
     const records = new Map<string, RawOsvVulnerability>();
     const originalBody = packageBody(pkg);
+    let sourceNames: string[];
+    let sourceResolutionUnavailable: true | undefined;
+    let sources: SourceCheckpoint[];
+    let deadlineExpired = false;
     try {
-      const { sourceNames, sourceResolutionUnavailable } = await this.ubuntuPackageResolution(
-        pkg,
-        deadline.ctx,
-        continuation,
-      );
-      const sources: SourceCheckpoint[] =
-        continuation?.sources ?? sourceNames.map((name) => ({ name }));
+      const resolution = await this.ubuntuPackageResolution(pkg, deadline.ctx, continuation);
+      sourceNames = resolution.sourceNames;
+      sourceResolutionUnavailable = resolution.sourceResolutionUnavailable;
+      sources = continuation?.sources ?? sourceNames.map((name) => ({ name }));
       let completed = false;
       const pageBudget = { remaining: this.maxQueryPages };
       for (const source of sources) {
@@ -617,14 +696,7 @@ export class OsvApiService {
           version: pkg.version,
         });
         try {
-          const result = await this.fetchQueryPages(
-            body,
-            (record) => record,
-            ctx,
-            source.token,
-            deadline,
-            pageBudget,
-          );
+          const result = await this.fetchQueryPages(body, ctx, source.token, deadline, pageBudget);
           if ('invalid' in result) return result;
           for (const record of result.vulns) records.set(record.id, record);
           source.token = result.nextToken ?? null;
@@ -635,20 +707,7 @@ export class OsvApiService {
           break;
         }
       }
-      const truncated = sources.some(({ token }) => token !== null);
-      return {
-        invalid: false as const,
-        vulns: [...records.values()].map((record) =>
-          normalizePackageVuln(record, pkg, sourceNames),
-        ),
-        truncated,
-        sourceNames,
-        ...(sourceResolutionUnavailable ? { sourceResolutionUnavailable } : {}),
-        ...(pkg.unverifiedEcosystemSuffix ? { unverifiedEcosystemSuffix: true as const } : {}),
-        ...(truncated
-          ? { nextCursor: encodeSourceCursor(originalBody, sources, sourceResolutionUnavailable) }
-          : {}),
-      };
+      deadlineExpired = deadline.expired();
     } catch (error) {
       ctx.signal.throwIfAborted();
       if (deadline.expired()) throw timeout(deadline.reason.message, {}, { cause: error });
@@ -656,36 +715,42 @@ export class OsvApiService {
     } finally {
       deadline.stop();
     }
-  }
-
-  private async queryPages<T>(
-    body: object,
-    normalize: (record: RawOsvVulnerability) => T,
-    ctx: Context,
-    token?: string,
-    identity = body,
-  ): Promise<QueryFindings<T> | { invalid: true; message: string }> {
-    const result = await this.fetchQueryPages(body, normalize, ctx, token);
-    if ('invalid' in result) return result;
-    const { vulns, nextToken } = result;
+    const truncated = sources.some(({ token }) => token !== null);
+    const normalized = [...records.values()].map((record) =>
+      normalizePackageVuln(record, pkg, sourceNames),
+    );
+    const { vulns, knownExploitedCatalogUnavailable } = await this.enrichPackageVulnsWithKev(
+      normalized,
+      ctx,
+      deadlineExpired,
+    );
     return {
+      invalid: false as const,
       vulns,
-      truncated: nextToken !== undefined,
-      ...(nextToken === undefined ? {} : { nextCursor: encodeQueryCursor(identity, nextToken) }),
+      truncated,
+      sourceNames,
+      ...(knownExploitedCatalogUnavailable ? { knownExploitedCatalogUnavailable } : {}),
+      ...(sourceResolutionUnavailable ? { sourceResolutionUnavailable } : {}),
+      ...(pkg.unverifiedEcosystemSuffix ? { unverifiedEcosystemSuffix: true as const } : {}),
+      ...(truncated
+        ? { nextCursor: encodeSourceCursor(originalBody, sources, sourceResolutionUnavailable) }
+        : {}),
     };
   }
 
-  private async fetchQueryPages<T>(
+  private async fetchQueryPages(
     body: object,
-    normalize: (record: RawOsvVulnerability) => T,
     ctx: Context,
     token?: string,
     operationDeadline?: QueryDeadline,
     pageBudget = { remaining: this.maxQueryPages },
-  ): Promise<{ vulns: T[]; nextToken: string | undefined } | { invalid: true; message: string }> {
+  ): Promise<
+    | { vulns: RawOsvVulnerability[]; nextToken: string | undefined; deadlineExpired: boolean }
+    | { invalid: true; message: string }
+  > {
     let pageToken = token;
     const deadline = operationDeadline ?? startQueryDeadline(ctx);
-    const vulns: T[] = [];
+    const vulns: RawOsvVulnerability[] = [];
     let completed = 0;
     try {
       for (; pageBudget.remaining > 0; completed++) {
@@ -700,7 +765,7 @@ export class OsvApiService {
           return { invalid: true, message: data.message };
         }
         const { records, nextToken } = parseQueryPage(data);
-        for (const record of records) vulns.push(normalize(record));
+        vulns.push(...records);
         pageBudget.remaining--;
         pageToken = nextToken;
         if (!pageToken) break;
@@ -712,21 +777,23 @@ export class OsvApiService {
     } finally {
       if (operationDeadline === undefined) deadline.stop();
     }
-    return { vulns, nextToken: pageToken };
+    return { vulns, nextToken: pageToken, deadlineExpired: deadline.expired() };
   }
 
   /**
    * Fetch the full record for a single OSV vulnerability ID.
-   * Returns null when the ID does not exist (HTTP 404); throws when OSV serves no record for it.
+   * Returns `{ found: false, aliases }` on HTTP 404 (naming any alias IDs OSV
+   * reported in the 404 payload); throws when OSV serves no record for a 200 response.
    */
-  async getVulnerability(id: string, ctx: Context): Promise<OsvVulnerability | null> {
+  async getVulnerability(id: string, ctx: Context): Promise<VulnerabilityLookupResult> {
     const { status, data } = await getJson(
       `/v1/vulns/${encodeURIComponent(id)}`,
       this.timeoutMs,
       ctx,
+      { readNotFoundBody: true },
     );
-    if (status === 404) return null;
-    return normalizeVuln(requestedAdvisory(id, status, data));
+    if (status === 404) return { found: false, aliases: parseNotFoundAliases(data) };
+    return { found: true, vulnerability: normalizeVuln(requestedAdvisory(id, status, data)) };
   }
 
   /** Fetch one advisory and retain the original package matcher for fixes and severity. */
@@ -735,12 +802,20 @@ export class OsvApiService {
     query: PackageLookup,
     ctx: Context,
     cursor?: string,
-  ): Promise<{ advisory: OsvPackageVulnerability | null } & Partial<UbuntuSourceResolution>> {
+  ): Promise<
+    {
+      advisory: OsvPackageVulnerability | null;
+      knownExploitedCatalogUnavailable?: true;
+    } & Partial<UbuntuSourceResolution>
+  > {
     const continuation =
       cursor === undefined ? undefined : decodePackageContinuation(query, cursor);
     const deadline = startQueryDeadline(ctx);
+    let resolution: UbuntuSourceResolution | undefined;
+    let normalized: OsvPackageVulnerability | null = null;
+    let deadlineExpired = false;
     try {
-      const resolution =
+      resolution =
         continuation?.version === 2
           ? await this.ubuntuPackageResolution(query, deadline.ctx, continuation)
           : continuation === undefined && ubuntuMappingRelease(query)
@@ -752,14 +827,12 @@ export class OsvApiService {
         deadline.ctx,
       );
       if (status === 404) return { advisory: null };
-      return {
-        advisory: normalizePackageVuln(
-          requestedAdvisory(id, status, data),
-          query,
-          resolution?.sourceNames,
-        ),
-        ...resolution,
-      };
+      normalized = normalizePackageVuln(
+        requestedAdvisory(id, status, data),
+        query,
+        resolution?.sourceNames,
+      );
+      deadlineExpired = deadline.expired();
     } catch (error) {
       ctx.signal.throwIfAborted();
       if (deadline.expired()) throw timeout(deadline.reason.message, {}, { cause: error });
@@ -767,6 +840,16 @@ export class OsvApiService {
     } finally {
       deadline.stop();
     }
+    const { vulns, knownExploitedCatalogUnavailable } = await this.enrichPackageVulnsWithKev(
+      [normalized],
+      ctx,
+      deadlineExpired,
+    );
+    return {
+      advisory: vulns[0] ?? normalized,
+      ...resolution,
+      ...(knownExploitedCatalogUnavailable ? { knownExploitedCatalogUnavailable } : {}),
+    };
   }
 
   /**
@@ -786,6 +869,7 @@ export class OsvApiService {
         version: string;
         purl?: string;
         error: string | null;
+        knownExploitedCatalogUnavailable?: true;
         lookupFailure?: McpError;
         unverifiedEcosystemSuffix?: true;
         versionOrderingUnavailable?: true;
@@ -1015,7 +1099,7 @@ export class OsvApiService {
       }
       await fallback(reread);
       checkCancelled();
-      return rows.map(({ pkg, targets: rowTargets, mapping, failure }) => {
+      const builtRows = rows.map(({ pkg, targets: rowTargets, mapping, failure }) => {
         if (failure) return failedRow(pkg, failure, false);
         const truncated = rowTargets.some((target) => Boolean(latestToken(target)));
         const ids = new Set<string>();
@@ -1068,6 +1152,33 @@ export class OsvApiService {
           ...orderingUnavailable(local),
         };
       });
+
+      const needsKev = builtRows.some((row) => row.error === null && hasCveCandidates(row.vulns));
+      if (!needsKev) return builtRows;
+
+      let kevCatalog = operation?.kevCatalog;
+      if (kevCatalog === undefined) {
+        kevCatalog = await this.cisaKev.getCatalog(ctx, { skipFetch: deadline.expired() });
+        if (operation !== undefined) operation.kevCatalog = kevCatalog;
+      }
+      if (!kevCatalog.available) {
+        return builtRows.map((row) =>
+          row.error === null && hasCveCandidates(row.vulns)
+            ? { ...row, knownExploitedCatalogUnavailable: true as const }
+            : row,
+        );
+      }
+      const catalogEntries = kevCatalog.entries;
+      return builtRows.map((row) => {
+        if (row.error !== null || !hasCveCandidates(row.vulns)) return row;
+        return {
+          ...row,
+          vulns: row.vulns.map((vuln) => {
+            const knownExploited = matchKnownExploited(vuln, catalogEntries);
+            return knownExploited === undefined ? vuln : { ...vuln, knownExploited };
+          }),
+        };
+      });
     } finally {
       if (operation === undefined) deadline.stop();
     }
@@ -1093,6 +1204,7 @@ export function getOsvApiService(): OsvApiService {
 
 export type {
   BatchVulnBrief,
+  KnownExploitedMatch,
   OsvAffectedRange,
   OsvPackageVulnerability,
   OsvRangeEvent,

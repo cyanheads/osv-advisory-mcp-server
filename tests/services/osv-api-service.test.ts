@@ -7,10 +7,14 @@ import { readdirSync } from 'node:fs';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { OsvApiService } from '@/services/osv-api/osv-api-service.js';
+import {
+  NOT_FOUND_ALIAS_PREFIX,
+  OsvApiService,
+  parseNotFoundAliases,
+} from '@/services/osv-api/osv-api-service.js';
 import { resolvePackage } from '@/services/osv-api/package-identifier.js';
 import type { RawOsvVulnerability } from '@/services/osv-api/types.js';
-import { loadOsvRecord, stubOsvApi } from '../helpers/osv-fixtures.js';
+import { defaultCisaKevResponse, loadOsvRecord, stubOsvApi } from '../helpers/osv-fixtures.js';
 
 // ---------------------------------------------------------------------------
 // Fixture responses
@@ -70,7 +74,10 @@ function mockFetch(
   responses: Array<{ status: number; body: unknown; headers?: Record<string, string> }>,
 ) {
   let callIndex = 0;
-  return vi.fn().mockImplementation(() => {
+  return vi.fn().mockImplementation((url?: string | URL) => {
+    if (url !== undefined && new URL(String(url)).hostname === 'www.cisa.gov') {
+      return Promise.resolve(defaultCisaKevResponse());
+    }
     const res = responses[callIndex++];
     if (!res) throw new Error('Unexpected fetch call');
     return Promise.resolve(jsonResponse(res.status, res.body, res.headers));
@@ -144,19 +151,116 @@ describe('OsvApiService', () => {
       const ctx = createMockContext();
       const result = await service.getVulnerability('GHSA-29mw-wpgm-hmr9', ctx);
 
-      expect(result).not.toBeNull();
-      expect(result!.id).toBe('GHSA-29mw-wpgm-hmr9');
-      expect(result!.aliases).toEqual(['CVE-2020-28500']);
+      expect(result.found).toBe(true);
+      if (!result.found) return;
+      expect(result.vulnerability.id).toBe('GHSA-29mw-wpgm-hmr9');
+      expect(result.vulnerability.aliases).toEqual(['CVE-2020-28500']);
     });
 
-    it('returns null for HTTP 404 (vuln not found)', async () => {
+    it('returns found: false with empty aliases for a plain HTTP 404', async () => {
       const fetch = mockFetch([{ status: 404, body: VULN_NOT_FOUND_RESPONSE }]);
       vi.stubGlobal('fetch', fetch);
       const ctx = createMockContext();
       const result = await service.getVulnerability('GHSA-xxxx-xxxx-xxxx', ctx);
-      expect(result).toBeNull();
+      expect(result).toEqual({ found: false, aliases: [] });
       expect(fetch).toHaveBeenCalledTimes(1);
     });
+
+    it('extracts deduplicated alias IDs in upstream order from a 404 alias body', async () => {
+      const fetch = mockFetch([
+        {
+          status: 404,
+          body: {
+            code: 5,
+            message: `${NOT_FOUND_ALIAS_PREFIX}BIT-dotnet-2026-42899  BIT-dotnet-sdk-2026-42899 BIT-dotnet-2026-42899 GHSA-9v76-4qcc-frgh `,
+          },
+        },
+        {
+          status: 404,
+          body: {
+            message: `${NOT_FOUND_ALIAS_PREFIX}MAL-2025-47141`,
+          },
+        },
+      ]);
+      vi.stubGlobal('fetch', fetch);
+      await expect(
+        service.getVulnerability('CVE-2026-42899', createMockContext()),
+      ).resolves.toEqual({
+        found: false,
+        aliases: ['BIT-dotnet-2026-42899', 'BIT-dotnet-sdk-2026-42899', 'GHSA-9v76-4qcc-frgh'],
+      });
+      await expect(
+        service.getVulnerability('GHSA-qjqf-7j6f-82c4', createMockContext()),
+      ).resolves.toEqual({
+        found: false,
+        aliases: ['MAL-2025-47141'],
+      });
+      expect(fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      ['null', null],
+      ['array', []],
+      ['string', 'not found'],
+      ['missing message', { code: 5 }],
+      ['numeric message', { code: 5, message: 123 }],
+      ['non-5 code', { code: 3, message: `${NOT_FOUND_ALIAS_PREFIX}GHSA-1` }],
+      ['string code', { code: '5', message: `${NOT_FOUND_ALIAS_PREFIX}GHSA-1` }],
+      ['plain message', { code: 5, message: 'Vulnerability not found' }],
+      ['missing trailing space on prefix', { code: 5, message: NOT_FOUND_ALIAS_PREFIX.trimEnd() }],
+      ['empty alias tail', { code: 5, message: NOT_FOUND_ALIAS_PREFIX }],
+      ['whitespace-only alias tail', { code: 5, message: `${NOT_FOUND_ALIAS_PREFIX} \t\r\n ` }],
+    ])('ignores 404 alias body with %s', (_label, payload) => {
+      expect(parseNotFoundAliases(payload)).toEqual([]);
+    });
+
+    it('preserves prototype-named tokens safely and splits ASCII whitespace', () => {
+      expect(
+        parseNotFoundAliases({
+          code: 5,
+          message: `${NOT_FOUND_ALIAS_PREFIX}__proto__\tconstructor\r\ntoString __proto__`,
+        }),
+      ).toEqual(['__proto__', 'constructor', 'toString']);
+    });
+
+    it('parses 404 alias payloads linearly across a 64-fold input span', () => {
+      const shapes = [
+        (size: number) => `${NOT_FOUND_ALIAS_PREFIX}${'CVE-'.repeat(size / 4)}`,
+        (size: number) => `${NOT_FOUND_ALIAS_PREFIX}${'['.repeat(size)}`,
+        (size: number) => `${NOT_FOUND_ALIAS_PREFIX}${' '.repeat(size)}GHSA-1`,
+        (size: number) => `${NOT_FOUND_ALIAS_PREFIX}${' \t '.repeat(Math.floor(size / 3))}`,
+        (size: number) =>
+          `${NOT_FOUND_ALIAS_PREFIX}${'CVE-1 GHSA-2 '.repeat(Math.floor(size / 13))}`,
+        (size: number) => `${NOT_FOUND_ALIAS_PREFIX}${'1-'.repeat(size / 2)}`,
+        (size: number) => `${NOT_FOUND_ALIAS_PREFIX}${'§1 x'.repeat(size)}\ny`,
+        (size: number) => `${NOT_FOUND_ALIAS_PREFIX}${'  \r\n'.repeat(size)}`,
+      ];
+      const measure = (run: () => void) => {
+        const start = process.threadCpuUsage();
+        for (let i = 0; i < 8; i++) run();
+        const { user, system } = process.threadCpuUsage(start);
+        return (user + system) / 8;
+      };
+      for (const build of shapes) {
+        const run = (size: number) => {
+          const payload = { code: 5, message: build(size) };
+          return () => {
+            parseNotFoundAliases(payload);
+          };
+        };
+        const base = run(5_000);
+        for (const size of [10_000, 20_000, 40_000, 80_000, 160_000, 320_000]) {
+          const sample = run(size);
+          let leastGrowth = Number.POSITIVE_INFINITY;
+          for (let trial = 0; trial < 5; trial++) {
+            const baseline = measure(base);
+            const cpu = measure(sample);
+            if (baseline > 0) leastGrowth = Math.min(leastGrowth, cpu / baseline);
+          }
+          expect(leastGrowth).toBeLessThan(4 * (size / 5_000));
+        }
+      }
+    }, 0);
   });
 
   describe('framework HTTP handling', () => {
@@ -171,7 +275,7 @@ describe('OsvApiService', () => {
       await expect(
         service.queryPackage('lodash', 'npm', '4.17.1', createMockContext()),
       ).rejects.toMatchObject({
-        data: expect.objectContaining({ retryAfter: '0', retryAttempts: 3, status: 503 }),
+        data: expect.objectContaining({ retryAfter: 0, retryAttempts: 3, status: 503 }),
       });
       expect(fetch).toHaveBeenCalledTimes(3);
     });
@@ -272,7 +376,11 @@ describe('OsvApiService', () => {
       vi.stubGlobal(
         'fetch',
         vi.fn().mockImplementation((url: string, init: RequestInit) => {
-          if (new URL(url).pathname === '/v1/querybatch') {
+          const parsed = new URL(url);
+          if (parsed.hostname === 'www.cisa.gov') {
+            return Promise.resolve(defaultCisaKevResponse());
+          }
+          if (parsed.pathname === '/v1/querybatch') {
             const queries = JSON.parse(String(init.body)).queries as Array<{
               package: { name: string };
             }>;
@@ -284,7 +392,7 @@ describe('OsvApiService', () => {
               }),
             );
           }
-          const idx = Number(new URL(url).pathname.split('/').at(-1)!.slice(1));
+          const idx = Number(parsed.pathname.split('/').at(-1)!.slice(1));
           return new Promise((resolve) =>
             setTimeout(
               () => resolve(jsonResponse(200, { ...VULN_DETAIL_RESPONSE, id: `p${idx}` })),
@@ -584,13 +692,16 @@ describe('OsvApiService', () => {
       vi.stubGlobal('fetch', mockFetch([{ status: 200, body: withdrawnResponse }]));
       let ctx = createMockContext();
       const withdrawn = await service.getVulnerability('CVE-2024-0968', ctx);
-      expect(withdrawn!.withdrawn).toBe('2024-05-15T05:33:02.244296Z');
+      expect(withdrawn.found && withdrawn.vulnerability.withdrawn).toBe(
+        '2024-05-15T05:33:02.244296Z',
+      );
 
       // An active advisory (no withdrawn field) must not carry the field.
       vi.stubGlobal('fetch', mockFetch([{ status: 200, body: VULN_DETAIL_RESPONSE }]));
       ctx = createMockContext();
       const active = await service.getVulnerability('GHSA-29mw-wpgm-hmr9', ctx);
-      expect(active!.withdrawn).toBeUndefined();
+      expect(active.found).toBe(true);
+      if (active.found) expect(active.vulnerability.withdrawn).toBeUndefined();
     });
   });
 
@@ -675,9 +786,11 @@ describe('OsvApiService', () => {
 
     it('does not attach fixedVersions to a record fetched by ID', async () => {
       stubOsvApi({ vuln: loadOsvRecord('UBUNTU-CVE-2022-1271') });
-      const vuln = await service.getVulnerability('UBUNTU-CVE-2022-1271', createMockContext());
-      expect(vuln).not.toHaveProperty('fixedVersions');
-      expect(vuln!.affected).toHaveLength(10);
+      const lookup = await service.getVulnerability('UBUNTU-CVE-2022-1271', createMockContext());
+      expect(lookup.found).toBe(true);
+      if (!lookup.found) return;
+      expect(lookup.vulnerability).not.toHaveProperty('fixedVersions');
+      expect(lookup.vulnerability.affected).toHaveLength(10);
     });
   });
 
@@ -685,9 +798,15 @@ describe('OsvApiService', () => {
     it('passes record-level severity entries through verbatim, Ubuntu priorities included', async () => {
       const record = loadOsvRecord('UBUNTU-CVE-2024-3094');
       stubOsvApi({ vuln: record });
-      const vuln = await service.getVulnerability('UBUNTU-CVE-2024-3094', createMockContext());
-      expect(vuln!.severity).toEqual(record.severity);
-      expect(vuln!.severity.map((s) => s.type)).toEqual(['CVSS_V3', 'CVSS_V3', 'Ubuntu']);
+      const lookup = await service.getVulnerability('UBUNTU-CVE-2024-3094', createMockContext());
+      expect(lookup.found).toBe(true);
+      if (!lookup.found) return;
+      expect(lookup.vulnerability.severity).toEqual(record.severity);
+      expect(lookup.vulnerability.severity.map((s) => s.type)).toEqual([
+        'CVSS_V3',
+        'CVSS_V3',
+        'Ubuntu',
+      ]);
     });
 
     it.each([
@@ -697,8 +816,8 @@ describe('OsvApiService', () => {
       ['low', 'LOW'],
     ])('labels database_specific.severity %s as %s in any case', async (published, label) => {
       stubOsvApi({ vuln: { id: 'X-1', database_specific: { severity: published } } });
-      const vuln = await service.getVulnerability('X-1', createMockContext());
-      expect(vuln!.severityLabel).toBe(label);
+      const lookup = await service.getVulnerability('X-1', createMockContext());
+      expect(lookup.found && lookup.vulnerability.severityLabel).toBe(label);
     });
   });
 
@@ -706,9 +825,9 @@ describe('OsvApiService', () => {
     /** Fetch one record by ID through the real service. */
     async function getRecord(record: RawOsvVulnerability) {
       stubOsvApi({ vuln: record });
-      const vuln = await service.getVulnerability(record.id ?? '', createMockContext());
-      if (!vuln) throw new Error('expected a record');
-      return vuln;
+      const lookup = await service.getVulnerability(record.id ?? '', createMockContext());
+      if (!lookup.found) throw new Error('expected a record');
+      return lookup.vulnerability;
     }
 
     /** Query one record as `name` in `ecosystem` through the real service. */
@@ -1290,7 +1409,9 @@ describe('OsvApiService', () => {
     it.each(FIXTURE_IDS)('keeps every field of %s that normalization reads', async (id) => {
       const record = loadOsvRecord(id);
       stubOsvApi({ vuln: record });
-      const vuln = (await service.getVulnerability(id, createMockContext()))!;
+      const lookup = await service.getVulnerability(id, createMockContext());
+      if (!lookup.found) throw new Error(`expected ${id}`);
+      const vuln = lookup.vulnerability;
       expect(vuln).toMatchObject({
         id,
         summary: record.summary ?? '',
@@ -1299,7 +1420,7 @@ describe('OsvApiService', () => {
         published: record.published ?? '',
         modified: record.modified ?? '',
         schemaVersion: record.schema_version ?? '',
-        severity: record.severity ?? [],
+        severity: (record.severity ?? []).map(({ type, score }) => ({ type, score })),
         cweIds: (record.database_specific as { cwe_ids?: string[] } | undefined)?.cwe_ids ?? [],
         references: record.references ?? [],
       });
@@ -1346,7 +1467,9 @@ describe('OsvApiService', () => {
         'fetch',
         vi.fn(() => Promise.resolve(Response.json(record))),
       );
-      const vuln = (await service.getVulnerability('GHSA-x', createMockContext()))!;
+      const lookup = await service.getVulnerability('GHSA-x', createMockContext());
+      if (!lookup.found) throw new Error('expected GHSA-x');
+      const vuln = lookup.vulnerability;
       expect(vuln).toMatchObject({ cweIds: [], severityLabel: 'MODERATE' });
       expect(vuln.severitySource).toMatchObject({ type: 'CVSS_V3' });
     });
@@ -1377,7 +1500,9 @@ describe('OsvApiService', () => {
             'fetch',
             vi.fn(() => Promise.resolve(Response.json(record(fields)))),
           );
-          const vuln = (await service.getVulnerability('GHSA-x', createMockContext()))!;
+          const lookup = await service.getVulnerability('GHSA-x', createMockContext());
+          if (!lookup.found) throw new Error('expected GHSA-x');
+          const vuln = lookup.vulnerability;
           expect(vuln).toMatchObject({
             id: 'GHSA-x',
             severityLabel: 'MODERATE',
@@ -1415,8 +1540,9 @@ describe('OsvApiService', () => {
         'fetch',
         vi.fn(() => Promise.resolve(new Response(body, { status: 200 }))),
       );
-      const vuln = (await service.getVulnerability('GHSA-x', createMockContext()))!;
-      const [entry] = vuln.affected;
+      const lookup = await service.getVulnerability('GHSA-x', createMockContext());
+      if (!lookup.found) throw new Error('expected GHSA-x');
+      const [entry] = lookup.vulnerability.affected;
       expect(Object.hasOwn(entry!.ecosystem_specific as object, '__proto__')).toBe(true);
       expect(JSON.stringify(entry!.ecosystem_specific)).toBe(
         '{"__proto__":{"polluted":true},"k":1}',
@@ -1430,7 +1556,10 @@ describe('OsvApiService', () => {
       /** Fetch `id` through `method`; the advisory, or null on a 404. */
       async function fetchAdvisory(id: string) {
         const ctx = createMockContext();
-        if (method === 'getVulnerability') return service.getVulnerability(id, ctx);
+        if (method === 'getVulnerability') {
+          const result = await service.getVulnerability(id, ctx);
+          return result.found ? result.vulnerability : null;
+        }
         const query = { name: 'lodash', ecosystem: 'npm', version: '4.17.1' };
         return (await service.getPackageVulnerability(id, query, ctx)).advisory;
       }
@@ -1550,9 +1679,9 @@ describe('OsvApiService record-level database_specific and credits (#72)', () =>
       'fetch',
       vi.fn(() => Promise.resolve(Response.json({ id: 'GHSA-x', severity: [CVSS], ...fields }))),
     );
-    const vuln = await new OsvApiService().getVulnerability('GHSA-x', createMockContext());
-    if (!vuln) throw new Error('GHSA-x was not served.');
-    return vuln;
+    const lookup = await new OsvApiService().getVulnerability('GHSA-x', createMockContext());
+    if (!lookup.found) throw new Error('GHSA-x was not served.');
+    return lookup.vulnerability;
   }
 
   it.each([
@@ -1699,8 +1828,11 @@ describe('OsvApiService free-form metadata key order (#73)', () => {
       vi.fn(() => Promise.resolve(Response.json(served.shift()))),
     );
     const service = new OsvApiService();
-    const first = (await service.getVulnerability('GHSA-x', createMockContext()))!;
-    const second = (await service.getVulnerability('GHSA-x', createMockContext()))!;
+    const firstLookup = await service.getVulnerability('GHSA-x', createMockContext());
+    const secondLookup = await service.getVulnerability('GHSA-x', createMockContext());
+    if (!firstLookup.found || !secondLookup.found) throw new Error('expected GHSA-x');
+    const first = firstLookup.vulnerability;
+    const second = secondLookup.vulnerability;
     expect(JSON.stringify(second)).toBe(JSON.stringify(first));
     const [entry] = first.affected;
     expect(JSON.stringify(entry!.ecosystem_specific)).toBe(
@@ -1722,7 +1854,9 @@ describe('OsvApiService free-form metadata key order (#73)', () => {
       'fetch',
       vi.fn(() => Promise.resolve(new Response(body, { status: 200 }))),
     );
-    const vuln = (await new OsvApiService().getVulnerability('GHSA-x', createMockContext()))!;
+    const lookup = await new OsvApiService().getVulnerability('GHSA-x', createMockContext());
+    if (!lookup.found) throw new Error('expected GHSA-x');
+    const vuln = lookup.vulnerability;
     const [entry] = vuln.affected;
     const range = entry!.ranges[0]!;
     expect(JSON.stringify(entry!.ecosystem_specific)).toBe('{"__proto__":{"a":1,"b":2},"k":1}');
@@ -1877,7 +2011,9 @@ describe('GitHub Actions versions matched locally (#69)', () => {
     vi.stubGlobal(
       'fetch',
       vi.fn((url: string, init?: RequestInit) => {
-        const path = new URL(url).pathname;
+        const parsed = new URL(url);
+        if (parsed.hostname === 'www.cisa.gov') return Promise.resolve(defaultCisaKevResponse());
+        const path = parsed.pathname;
         if (path.startsWith('/v1/vulns/'))
           return Promise.resolve(
             Response.json(records.find(({ id }) => path === `/v1/vulns/${id}`)),
@@ -2177,8 +2313,11 @@ describe('OsvApiService RUSTSEC informational kind (#70)', () => {
       createMockContext(),
     );
     expect(advisory!.informational).toBe('unmaintained');
-    const record = await service.getVulnerability('RUSTSEC-2021-0139', createMockContext());
+    const lookup = await service.getVulnerability('RUSTSEC-2021-0139', createMockContext());
+    expect(lookup.found).toBe(true);
+    if (!lookup.found) return;
+    const record = lookup.vulnerability;
     expect(record).not.toHaveProperty('informational');
-    expect(record!.affected[0]!.database_specific).toMatchObject({ informational: 'unmaintained' });
+    expect(record.affected[0]!.database_specific).toMatchObject({ informational: 'unmaintained' });
   });
 });

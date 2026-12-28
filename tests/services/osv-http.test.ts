@@ -8,6 +8,7 @@ import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testi
 import { afterEach, expect, it, vi } from 'vitest';
 import { osvQueryPackage } from '@/mcp-server/tools/definitions/osv-query-package.tool.js';
 import { initOsvApiService, OsvApiService } from '@/services/osv-api/osv-api-service.js';
+import { getJson } from '@/services/osv-api/osv-http.js';
 import { contentText } from '../helpers/markdown.js';
 
 const pkg = { name: 'lodash', ecosystem: 'npm', version: '4.17.15' };
@@ -118,9 +119,9 @@ it('keeps unexpected status data without the redirect path, query, or response b
 it('uses the advisory 404 status even with an empty body', async () => {
   const fetch = vi.fn(() => Promise.resolve(new Response(null, { status: 404 })));
   vi.stubGlobal('fetch', fetch);
-  await expect(
-    new OsvApiService().getVulnerability('OSV-1', createMockContext()),
-  ).resolves.toBeNull();
+  await expect(new OsvApiService().getVulnerability('OSV-1', createMockContext())).resolves.toEqual(
+    { found: false, aliases: [] },
+  );
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 
@@ -212,5 +213,253 @@ it('never retries a 400 whose body stalls until the attempt deadline', async () 
   });
   await vi.advanceTimersByTimeAsync(5000);
   await assertion;
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it('cancels 404 bodies without reading them for getPackageVulnerability and queryBatch hydration', async () => {
+  const pkgBody = { pulls: 0, cancelled: false };
+  const batchBody = { pulls: 0, cancelled: false };
+  const makeUnread404 = (state: { pulls: number; cancelled: boolean }) =>
+    new Response(
+      new ReadableStream(
+        {
+          pull() {
+            state.pulls++;
+          },
+          cancel() {
+            state.cancelled = true;
+          },
+        },
+        { highWaterMark: 0 },
+      ),
+      { status: 404 },
+    );
+  const fetch = vi.fn((url: string | URL) => {
+    const path = new URL(String(url)).pathname;
+    if (path === '/v1/querybatch') {
+      return Promise.resolve(Response.json({ results: [{ vulns: [{ id: 'GHSA-gone' }] }] }));
+    }
+    if (path === '/v1/vulns/GHSA-pkg-gone') return Promise.resolve(makeUnread404(pkgBody));
+    if (path === '/v1/vulns/GHSA-gone') return Promise.resolve(makeUnread404(batchBody));
+    return Promise.reject(new Error(`Unexpected request: ${path}`));
+  });
+  vi.stubGlobal('fetch', fetch);
+
+  const service = new OsvApiService();
+  const pkgResult = await service.getPackageVulnerability(
+    'GHSA-pkg-gone',
+    { name: 'lodash', ecosystem: 'npm', version: '4.17.15' },
+    createMockContext(),
+  );
+  expect(pkgResult.advisory).toBeNull();
+  expect(pkgBody).toEqual({ pulls: 0, cancelled: true });
+
+  const [row] = await service.queryBatch([pkg], createMockContext());
+  expect(row!.vulns).toEqual([]);
+  expect(row!.error).toBeTruthy();
+  expect(batchBody).toEqual({ pulls: 0, cancelled: true });
+});
+
+it('enforces the 16 KiB cap on opt-in 404 body reads and cancels oversized streams early', async () => {
+  const prefix =
+    '{"code":5,"message":"Vulnerability not found, but the following aliases were: GHSA-1"}';
+  const exactPad = ' '.repeat(16 * 1024 - Buffer.byteLength(prefix));
+  const exactBody = `${prefix.slice(0, -1)}${exactPad}}`;
+  expect(Buffer.byteLength(exactBody)).toBe(16 * 1024);
+
+  const overBody = `${prefix.slice(0, -1)}${exactPad} }`;
+  expect(Buffer.byteLength(overBody)).toBe(16 * 1024 + 1);
+
+  let multiChunkPulls = 0;
+  let multiChunkCancelled = false;
+  const multiChunkStream = () =>
+    new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          multiChunkPulls++;
+          if (multiChunkPulls <= 4) {
+            controller.enqueue(new Uint8Array(10 * 1024).fill(0x20));
+          } else {
+            controller.close();
+          }
+        },
+        cancel() {
+          multiChunkCancelled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+
+  const fetch = vi
+    .fn()
+    .mockResolvedValueOnce(new Response(exactBody, { status: 404 }))
+    .mockResolvedValueOnce(new Response(overBody, { status: 404 }))
+    .mockResolvedValueOnce(new Response(multiChunkStream(), { status: 404 }));
+  vi.stubGlobal('fetch', fetch);
+
+  const exact = await getJson('/v1/vulns/CVE-exact', 5000, createMockContext(), {
+    readNotFoundBody: true,
+  });
+  expect(exact).toEqual({
+    status: 404,
+    data: {
+      code: 5,
+      message: 'Vulnerability not found, but the following aliases were: GHSA-1',
+    },
+  });
+
+  const over = await getJson('/v1/vulns/CVE-over', 5000, createMockContext(), {
+    readNotFoundBody: true,
+  });
+  expect(over).toEqual({ status: 404, data: null });
+
+  const streamed = await getJson('/v1/vulns/CVE-stream', 5000, createMockContext(), {
+    readNotFoundBody: true,
+  });
+  expect(streamed).toEqual({ status: 404, data: null });
+  expect(multiChunkCancelled).toBe(true);
+  expect(multiChunkPulls).toBe(2);
+  expect(fetch).toHaveBeenCalledTimes(3);
+});
+
+it('caps stalled 404 body reads to the shorter of 2000ms and the attempt timeout without retrying or throwing Timeout', async () => {
+  vi.useFakeTimers();
+  let firstCancelled = false;
+  let secondCancelled = false;
+  let thirdErrored = false;
+  const fetch = vi.fn((_url: string | URL, init?: RequestInit) => {
+    const call = fetch.mock.calls.length;
+    if (call === 1) {
+      return Promise.resolve(
+        new Response(
+          new ReadableStream(
+            {
+              start() {},
+              cancel() {
+                firstCancelled = true;
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+          { status: 404 },
+        ),
+      );
+    }
+    if (call === 2) {
+      return new Promise<Response>((resolve) => {
+        setTimeout(() => {
+          resolve(
+            new Response(
+              new ReadableStream(
+                {
+                  start() {},
+                  cancel() {
+                    secondCancelled = true;
+                  },
+                },
+                { highWaterMark: 0 },
+              ),
+              { status: 404 },
+            ),
+          );
+        }, 4500);
+      });
+    }
+    return Promise.resolve(
+      new Response(
+        new ReadableStream(
+          {
+            start(controller) {
+              init?.signal?.addEventListener('abort', () => {
+                thirdErrored = true;
+                controller.error(init.signal?.reason);
+              });
+            },
+          },
+          { highWaterMark: 0 },
+        ),
+        { status: 404 },
+      ),
+    );
+  });
+  vi.stubGlobal('fetch', fetch);
+
+  // 2000ms read cap fires well before the 5000ms attempt timeout.
+  const longTimeout = getJson('/v1/vulns/CVE-slow', 5000, createMockContext(), {
+    readNotFoundBody: true,
+  });
+  await vi.advanceTimersByTimeAsync(2000);
+  await expect(longTimeout).resolves.toEqual({ status: 404, data: null });
+  expect(firstCancelled).toBe(true);
+  expect(fetch).toHaveBeenCalledTimes(1);
+
+  // Remaining attempt budget (500ms after a 4500ms header wait) fires before the 2000ms read cap.
+  const lateHeaders = getJson('/v1/vulns/CVE-late', 5000, createMockContext(), {
+    readNotFoundBody: true,
+  });
+  await vi.advanceTimersByTimeAsync(5000);
+  await expect(lateHeaders).resolves.toEqual({ status: 404, data: null });
+  expect(secondCancelled).toBe(true);
+  expect(fetch).toHaveBeenCalledTimes(2);
+
+  // Attempt abort that errors the underlying stream degrades to plain 404 instead of Timeout.
+  const shortTimeout = getJson('/v1/vulns/CVE-short', 100, createMockContext(), {
+    readNotFoundBody: true,
+  });
+  await vi.advanceTimersByTimeAsync(100);
+  await expect(shortTimeout).resolves.toEqual({ status: 404, data: null });
+  expect(thirdErrored).toBe(true);
+  expect(fetch).toHaveBeenCalledTimes(3);
+});
+
+it('propagates caller cancellation immediately mid-404-body-read', async () => {
+  const controller = new AbortController();
+  let upstreamSignal: AbortSignal | undefined;
+  let cancelled = false;
+  let pulls = 0;
+  let readingSecondChunk!: () => void;
+  const midRead = new Promise<void>((resolve) => {
+    readingSecondChunk = resolve;
+  });
+  const fetch = vi.fn((_url: string | URL, init?: RequestInit) => {
+    upstreamSignal = init?.signal ?? undefined;
+    return Promise.resolve(
+      new Response(
+        new ReadableStream<Uint8Array>(
+          {
+            pull(streamController) {
+              pulls++;
+              if (pulls === 1) {
+                streamController.enqueue(new TextEncoder().encode('{"code":5,'));
+                return;
+              }
+              readingSecondChunk();
+            },
+            cancel() {
+              cancelled = true;
+            },
+          },
+          { highWaterMark: 0 },
+        ),
+        { status: 404 },
+      ),
+    );
+  });
+  vi.stubGlobal('fetch', fetch);
+
+  const pending = getJson(
+    '/v1/vulns/CVE-abort',
+    5000,
+    createMockContext({ signal: controller.signal }),
+    {
+      readNotFoundBody: true,
+    },
+  );
+  await midRead;
+  const reason = new DOMException('Caller cancelled', 'AbortError');
+  controller.abort(reason);
+  await expect(pending).rejects.toBe(reason);
+  expect(upstreamSignal?.aborted).toBe(true);
+  expect(cancelled).toBe(true);
   expect(fetch).toHaveBeenCalledTimes(1);
 });

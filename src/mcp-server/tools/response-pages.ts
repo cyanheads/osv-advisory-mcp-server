@@ -261,17 +261,28 @@ export function renderRetrieval(
       });
     } else if (key === 'preview' && result.preview && Array.isArray(result.preview.vulns)) {
       const { vulns, ...metadata } = result.preview;
-      // Rows stay positional: once one row carries informational, every row holds its slot.
+      // Rows stay positional: once one row carries informational or knownExploited, every row holds its slot.
       const hasInformational = vulns.some((vuln) => vuln.informational !== undefined);
+      const hasKnownExploited = vulns.some((vuln) => vuln.knownExploited !== undefined);
       const columns = ['id', 'aliases', 'severityLabel', 'fixedVersions'];
       if (hasInformational) columns.push('informational');
+      if (hasKnownExploited) columns.push('knownExploited');
       const rows = vulns.map(
-        ({ id, aliases, severityLabel, fixedVersions, informational, upstream }) => [
+        ({
+          id,
+          aliases,
+          severityLabel,
+          fixedVersions,
+          informational,
+          knownExploited,
+          upstream,
+        }) => [
           id,
           aliases,
           severityLabel,
           fixedVersions,
           ...(hasInformational ? [informational ?? null] : []),
+          ...(hasKnownExploited ? [knownExploited ?? null] : []),
           ...(upstream === undefined ? [] : [upstream]),
         ],
       );
@@ -457,7 +468,8 @@ export async function pageRows(
   fetchRow: (index: number) => Promise<unknown>,
   measure: Measure,
   deadlineExpired: () => boolean,
-): Promise<Retrieval> {
+  retained: Record<string, unknown> | ((includedCount: number) => Record<string, unknown>) = {},
+): Promise<Retrieval & Record<string, unknown>> {
   if (request.revision !== undefined && request.revision !== revision)
     throw validationError('The batch input order changed. Restart without revision.', {
       reason: 'stale_page_revision',
@@ -474,7 +486,10 @@ export async function pageRows(
     notice:
       'Fresh row lookups in original input order; no aggregate summary is recomputed or saved.',
   };
-  const result = { page };
+  const buildResult = (): Retrieval & Record<string, unknown> => ({
+    ...(typeof retained === 'function' ? retained(entries.length) : retained),
+    page,
+  });
   for (let index = request.offset; index < total; index++) {
     if (deadlineExpired()) {
       page.nextOffset = index;
@@ -484,17 +499,17 @@ export async function pageRows(
     const entry: NonNullable<typeof page.entries>[number] = { key: String(index), value };
     entries.push(entry);
     page.nextOffset = index + 1 < total ? index + 1 : null;
-    if (measure(result) > RESPONSE_BYTES) {
+    if (measure(buildResult()) > RESPONSE_BYTES) {
       delete entry.value;
       entry.deferred = descriptor(`/results/${index}`, value);
-      if (measure(result) > RESPONSE_BYTES) {
+      if (measure(buildResult()) > RESPONSE_BYTES) {
         entries.pop();
         page.nextOffset = index;
       }
       break;
     }
   }
-  return result;
+  return buildResult();
 }
 
 /** Keep fitting output unchanged; otherwise retain only measured fields and a complete outline. */

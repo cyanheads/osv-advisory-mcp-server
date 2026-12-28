@@ -6,11 +6,16 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { osvQueryBatch } from '@/mcp-server/tools/definitions/osv-query-batch.tool.js';
+import { initDepsDevService } from '@/services/deps-dev/deps-dev-service.js';
 import { initOsvApiService } from '@/services/osv-api/osv-api-service.js';
 import { contentText } from '../helpers/markdown.js';
+import { defaultDepsDevResponse } from '../helpers/osv-fixtures.js';
 
 const packages = ['a', 'b', 'clean'].map((name) => ({ name, ecosystem: 'npm', version: '1.0.0' }));
-beforeEach(() => initOsvApiService({ maxQueryPages: 1, batchConcurrency: 1 }));
+beforeEach(() => {
+  initOsvApiService({ maxQueryPages: 1, batchConcurrency: 1 });
+  initDepsDevService();
+});
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -19,15 +24,19 @@ afterEach(() => {
 it('renders capped and failed native rows as incomplete/errors on both surfaces', async () => {
   vi.stubGlobal(
     'fetch',
-    vi.fn((url: string) =>
-      Promise.resolve(
-        new URL(url).pathname === '/v1/querybatch'
+    vi.fn((url: string, init?: RequestInit) => {
+      const parsed = new URL(url);
+      if (parsed.hostname === 'api.deps.dev') {
+        return Promise.resolve(defaultDepsDevResponse(parsed, init));
+      }
+      return Promise.resolve(
+        parsed.pathname === '/v1/querybatch'
           ? Response.json({
               results: [{ next_page_token: 'more' }, { vulns: [{ id: 'missing' }] }, {}],
             })
           : Response.json({ code: 5, message: 'not found' }, { status: 404 }),
-      ),
-    ),
+      );
+    }),
   );
   const result = await runToolContract(osvQueryBatch, { packages });
   expect(result.isError).not.toBe(true);

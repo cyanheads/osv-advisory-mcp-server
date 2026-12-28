@@ -27,11 +27,20 @@ async function fullHandler(...args: Parameters<typeof osvQueryBatch.handler>) {
 }
 
 import { VERSION_ORDERING_UNAVAILABLE } from '@/mcp-server/tools/inconclusive-result.js';
+import * as depsDevModule from '@/services/deps-dev/deps-dev-service.js';
+import { CISA_KEV_URL } from '@/services/osv-api/cisa-kev.js';
 import * as osvApiModule from '@/services/osv-api/osv-api-service.js';
 import type { BatchVulnBrief } from '@/services/osv-api/types.js';
 import { expectSingleArgumentIssue } from '../helpers/argument-rejection.js';
 import { contentText, countFrameClosers, scanMarkdown } from '../helpers/markdown.js';
-import { captureOsvQueries, loadOsvRecord, stubOsvApi } from '../helpers/osv-fixtures.js';
+import {
+  captureOsvQueries,
+  createFoundDepsDevMock,
+  defaultCisaKevResponse,
+  defaultDepsDevResponse,
+  loadOsvRecord,
+  stubOsvApi,
+} from '../helpers/osv-fixtures.js';
 
 const highSource = { type: 'database_specific', score: 'HIGH' } as const;
 const moderateSource = { type: 'database_specific', score: 'MODERATE' } as const;
@@ -54,6 +63,9 @@ describe('osvQueryBatch', () => {
   beforeEach(() => {
     vi.spyOn(osvApiModule, 'getOsvApiService').mockReturnValue(
       mockService as unknown as ReturnType<typeof osvApiModule.getOsvApiService>,
+    );
+    vi.spyOn(depsDevModule, 'getDepsDevService').mockReturnValue(
+      createFoundDepsDevMock() as unknown as ReturnType<typeof depsDevModule.getDepsDevService>,
     );
     mockService.queryBatch.mockReset();
   });
@@ -698,6 +710,8 @@ describe('osvQueryBatch', () => {
         totalDistinctVulns: 1,
         worstSeverity: 'MODERATE',
         vulnerableRows: [0],
+        maliciousRows: [],
+        knownExploitedRows: [],
         informationalOnlyRows: [],
         errorRows: [],
         truncatedRows: [],
@@ -742,6 +756,8 @@ describe('osvQueryBatch', () => {
         totalDistinctVulns: 0,
         worstSeverity: null,
         vulnerableRows: [],
+        maliciousRows: [],
+        knownExploitedRows: [],
         informationalOnlyRows: [],
         errorRows: [],
         truncatedRows: [],
@@ -784,6 +800,8 @@ describe('osvQueryBatch', () => {
         totalDistinctVulns: 0,
         worstSeverity: null,
         vulnerableRows: [],
+        maliciousRows: [],
+        knownExploitedRows: [],
         informationalOnlyRows: [],
         errorRows: [0],
         truncatedRows: [],
@@ -915,6 +933,8 @@ describe('osvQueryBatch', () => {
         totalDistinctVulns: 0,
         worstSeverity: null,
         vulnerableRows: [],
+        maliciousRows: [],
+        knownExploitedRows: [],
         informationalOnlyRows: [],
         errorRows: [],
         truncatedRows: [0],
@@ -973,6 +993,7 @@ describe('osvQueryBatch over a real service and stubbed OSV HTTP', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     osvApiModule.initOsvApiService({ timeoutMs: 5000 });
+    depsDevModule.initDepsDevService();
   });
 
   afterEach(() => {
@@ -1041,7 +1062,7 @@ describe('osvQueryBatch over a real service and stubbed OSV HTTP', () => {
         page: { path: '/results/0/missing' },
       });
       const hint =
-        'Use an announced pointer or an available parent field and retry. Available: ["name","ecosystem","version","vulnerable","truncated","error","vulnCount","distinctVulnCount","vulns"]';
+        'Use an announced pointer or an available parent field and retry. Available: ["name","ecosystem","version","vulnerable","truncated","error","vulnCount","distinctVulnCount","vulns","release"]';
       expect(result.structuredContent).toMatchObject({
         error: { data: { reason: 'invalid_page_path', recovery: { hint } } },
       });
@@ -1193,7 +1214,9 @@ describe('osvQueryBatch over a real service and stubbed OSV HTTP', () => {
       vi.stubGlobal(
         'fetch',
         vi.fn(async (url: string, init: RequestInit) => {
-          const path = new URL(url).pathname;
+          const parsed = new URL(url);
+          if (parsed.hostname === 'api.deps.dev') return defaultDepsDevResponse(parsed, init);
+          const path = parsed.pathname;
           if (path === '/v1/query' || path === '/v1/querybatch') {
             const body = JSON.parse(String(init.body));
             const query = path === '/v1/query' ? body : body.queries[0];
@@ -1361,8 +1384,10 @@ describe('osvQueryBatch over a real service and stubbed OSV HTTP', () => {
     });
 
     it('keeps the invalid pointer recovery when an advisory does not exist for a clean row', async () => {
-      vi.stubGlobal('fetch', async (url: string) => {
-        expect(new URL(url).pathname).toBe('/v1/querybatch');
+      vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+        const parsed = new URL(url);
+        if (parsed.hostname === 'api.deps.dev') return defaultDepsDevResponse(parsed, init);
+        expect(parsed.pathname).toBe('/v1/querybatch');
         return Response.json({ results: [{}] });
       });
       const reply = await runToolContract(osvQueryBatch, {
@@ -1800,7 +1825,11 @@ describe('osvQueryBatch over a real service and stubbed OSV HTTP', () => {
     });
     expect(selected.isError).not.toBe(true);
     expect(bodies.map((body) => body.package.name)).toEqual(['pkg17']);
-    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(2);
+    const osvCalls = () =>
+      vi
+        .mocked(fetch)
+        .mock.calls.filter(([url]) => new URL(String(url)).hostname === 'api.osv.dev');
+    expect(osvCalls()).toHaveLength(2);
     bodies.length = 0;
     vi.mocked(fetch).mockClear();
     const rows = await runToolContract(osvQueryBatch, {
@@ -1815,7 +1844,7 @@ describe('osvQueryBatch over a real service and stubbed OSV HTTP', () => {
     expect(bodies.map((body) => body.package.name)).toEqual(
       page.entries!.map((entry) => packages[Number(entry.key)]!.name),
     );
-    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(page.entries!.length + 1);
+    expect(osvCalls()).toHaveLength(page.entries!.length + 1);
     expect(rows.structuredContent).not.toHaveProperty('summary');
     expect(Buffer.byteLength(JSON.stringify(rows))).toBeLessThanOrEqual(24000);
   });
@@ -1908,6 +1937,8 @@ describe('osvQueryBatch over a real service and stubbed OSV HTTP', () => {
           totalDistinctVulns: 1,
           worstSeverity: null,
           vulnerableRows: [0],
+          maliciousRows: [],
+          knownExploitedRows: [],
           informationalOnlyRows: [],
           errorRows: [1],
           truncatedRows: [],
@@ -2077,7 +2108,13 @@ describe('osvQueryBatch over a real service and stubbed OSV HTTP', () => {
     const VALID = { name: 'lodash', ecosystem: 'npm', version: '4.17.20' };
     const FIELDS = ['name', 'ecosystem', 'version'] as const;
 
-    it.each(FIELDS.flatMap((field) => ['', '   '].map((blank) => [field, blank] as const)))(
+    it.each(
+      FIELDS.flatMap((field) =>
+        ['', '   ']
+          .filter((blank) => !(field === 'version' && blank === ''))
+          .map((blank) => [field, blank] as const),
+      ),
+    )(
       'rejects packages[1].%s = %j with -32602 and one message, before any OSV call',
       async (field, blank) => {
         const fetchSpy = vi.fn();
@@ -2090,6 +2127,17 @@ describe('osvQueryBatch over a real service and stubbed OSV HTTP', () => {
         expect(fetchSpy).not.toHaveBeenCalled();
       },
     );
+
+    it('rejects packages[1].version = "" as a missing version with -32602 and one message, before any OSV call', async () => {
+      const fetchSpy = vi.fn();
+      vi.stubGlobal('fetch', fetchSpy);
+      const result = await runToolContract(osvQueryBatch, {
+        packages: [VALID, { ...VALID, version: '' }],
+      });
+      const message = expectSingleArgumentIssue(result, ['packages']);
+      expect(message).toMatch(/Missing version at row 1/);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
 
     it('advertises each row field with one pattern and no minLength or allOf', () => {
       const schema = z.toJSONSchema(osvQueryBatch.input) as unknown as {
@@ -2533,6 +2581,11 @@ describe('osvQueryBatch GitHub Actions version ordering (#69)', () => {
         respond: () => Response.json({ vulns: tj }),
       },
       {
+        method: 'GET',
+        match: CISA_KEV_URL,
+        respond: () => defaultCisaKevResponse(),
+      },
+      {
         match: () => true,
         respond: (request) => {
           unrouted.push(`${request.method} ${request.url}`);
@@ -2585,6 +2638,9 @@ describe('osvQueryBatch GitHub Actions version ordering (#69)', () => {
               : {}),
         })),
     } as unknown as ReturnType<typeof osvApiModule.getOsvApiService>);
+    vi.spyOn(depsDevModule, 'getDepsDevService').mockReturnValue(
+      createFoundDepsDevMock() as unknown as ReturnType<typeof depsDevModule.getDepsDevService>,
+    );
     const reply = await runToolContract(osvQueryBatch, { packages: many });
     expect(reply.isError).not.toBe(true);
     expect(Buffer.byteLength(JSON.stringify(reply))).toBeLessThanOrEqual(24000);
@@ -2623,10 +2679,13 @@ describe('osvQueryBatch RUSTSEC informational findings (#70)', () => {
    * records, or with `detail` when set; OSV rejects a NotAnEco query by its index.
    */
   function serveCrates(detail?: (id: string) => Response) {
+    depsDevModule.initDepsDevService();
     vi.stubGlobal(
       'fetch',
       vi.fn(async (url: string, init?: RequestInit) => {
-        const path = new URL(url).pathname;
+        const parsed = new URL(url);
+        if (parsed.hostname === 'api.deps.dev') return defaultDepsDevResponse(parsed, init);
+        const path = parsed.pathname;
         if (path === '/v1/querybatch') {
           const { queries } = JSON.parse(String(init?.body)) as {
             queries: Array<{ package: { name: string; ecosystem: string } }>;
@@ -2767,6 +2826,9 @@ describe('osvQueryBatch RUSTSEC informational findings (#70)', () => {
     vi.spyOn(osvApiModule, 'getOsvApiService').mockReturnValue({
       queryBatch: async () => rows,
     } as unknown as ReturnType<typeof osvApiModule.getOsvApiService>);
+    vi.spyOn(depsDevModule, 'getDepsDevService').mockReturnValue(
+      createFoundDepsDevMock() as unknown as ReturnType<typeof depsDevModule.getDepsDevService>,
+    );
     const reply = await runToolContract(osvQueryBatch, {
       packages: rows.map(({ name }) => ({ name, ecosystem: 'crates.io', version: '1.0.0' })),
     });
@@ -2881,6 +2943,9 @@ describe('osvQueryBatch initial preview when no row fits (#70)', () => {
               : { versionOrderingUnavailable: true }),
         })),
     } as unknown as ReturnType<typeof osvApiModule.getOsvApiService>);
+    vi.spyOn(depsDevModule, 'getDepsDevService').mockReturnValue(
+      createFoundDepsDevMock() as unknown as ReturnType<typeof depsDevModule.getDepsDevService>,
+    );
     const reply = await runToolContract(osvQueryBatch, { packages });
     expect(reply.isError).not.toBe(true);
     expect(Buffer.byteLength(JSON.stringify(reply))).toBeLessThanOrEqual(24000);

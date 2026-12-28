@@ -8,8 +8,9 @@
  */
 import { createFetchMock, createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { CISA_KEV_URL } from '@/services/osv-api/cisa-kev.js';
 import { OsvApiService } from '@/services/osv-api/osv-api-service.js';
-import { loadOsvRecord } from '../helpers/osv-fixtures.js';
+import { defaultCisaKevResponse, loadOsvRecord } from '../helpers/osv-fixtures.js';
 
 const GHA = 'GitHub Actions';
 const TJ = 'tj-actions/changed-files';
@@ -66,6 +67,7 @@ function harness(mcph: (request: Request) => Response | Promise<Response>, query
           },
         ]
       : []),
+    { method: 'GET', match: CISA_KEV_URL, respond: () => defaultCisaKevResponse() },
     catchAll,
   ]);
   http.install();

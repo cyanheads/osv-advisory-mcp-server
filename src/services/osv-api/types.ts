@@ -262,6 +262,14 @@ export interface OsvVulnerability {
   withdrawn?: string;
 }
 
+/** One CISA Known Exploited Vulnerabilities catalog match for an advisory CVE. */
+export interface KnownExploitedMatch {
+  /** Canonical uppercase CVE identifier matched in the CISA KEV catalog. */
+  cveId: string;
+  /** ISO date (`YYYY-MM-DD`) the CVE was added to the CISA KEV catalog. */
+  dateAdded: string;
+}
+
 /** A vulnerability returned for a package query, with fields scoped to that package. */
 export interface OsvPackageVulnerability extends OsvVulnerability {
   /**
@@ -276,6 +284,12 @@ export interface OsvPackageVulnerability extends OsvVulnerability {
    * non-string, or a different string. Read from this record only, never from an alias.
    */
   informational?: string;
+  /**
+   * CISA Known Exploited Vulnerabilities catalog matches across `id`, `aliases`, and `upstream`
+   * (never `related`), deduplicated in field order. Absent when unmatched or when the catalog was
+   * unavailable.
+   */
+  knownExploited?: KnownExploitedMatch[];
 }
 
 /** Brief per-package vuln entry for batch output. */
@@ -286,6 +300,8 @@ export interface BatchVulnBrief {
   id: string;
   /** See {@link OsvPackageVulnerability.informational}. */
   informational?: string;
+  /** See {@link OsvPackageVulnerability.knownExploited}. */
+  knownExploited?: KnownExploitedMatch[];
   severityLabel: string | null;
   severitySource: OsvSeveritySource | null;
   summary: string;

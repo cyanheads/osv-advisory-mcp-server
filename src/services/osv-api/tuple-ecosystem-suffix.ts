@@ -57,20 +57,99 @@ const UBUNTU_RELEASE_BY_NUMBER = new Map(
   Array.from(UBUNTU_RELEASES.values(), (release) => [release.replace(':LTS', ''), release]),
 );
 
-/** Verified Ubuntu variant prefixes mapped from lowercased spelling to canonical OSV casing. */
-const UBUNTU_VERIFIED_VARIANTS = new Map([
-  ['pro:fips', 'Pro:FIPS'],
-  ['pro:fips-updates', 'Pro:FIPS-updates'],
-  ['pro:fips-preview', 'Pro:FIPS-preview'],
-  ['pro:realtime', 'Pro:Realtime'],
-  ['nvidia-bluefield', 'Nvidia-BlueField'],
+interface VerifiedUbuntuVariant {
+  canonical: string;
+  example: string;
+  releases: ReadonlySet<string>;
+}
+
+/**
+ * Verified Ubuntu variant prefixes mapped from lowercased spelling to canonical OSV casing and
+ * the LTS releases verified as populated in OSV.dev.
+ */
+const UBUNTU_VERIFIED_VARIANTS: ReadonlyMap<string, VerifiedUbuntuVariant> = new Map([
+  [
+    'pro:fips',
+    {
+      canonical: 'Pro:FIPS',
+      example: '20.04:LTS',
+      releases: new Set(['16.04:LTS', '18.04:LTS', '20.04:LTS']),
+    },
+  ],
+  [
+    'pro:fips-updates',
+    {
+      canonical: 'Pro:FIPS-updates',
+      example: '22.04:LTS',
+      releases: new Set(['16.04:LTS', '18.04:LTS', '20.04:LTS', '22.04:LTS', '24.04:LTS']),
+    },
+  ],
+  [
+    'pro:fips-preview',
+    {
+      canonical: 'Pro:FIPS-preview',
+      example: '22.04:LTS',
+      releases: new Set(['22.04:LTS']),
+    },
+  ],
+  [
+    'pro:realtime',
+    {
+      canonical: 'Pro:Realtime',
+      example: '22.04:LTS',
+      releases: new Set(['22.04:LTS', '24.04:LTS']),
+    },
+  ],
+  [
+    'nvidia-bluefield',
+    {
+      canonical: 'Nvidia-BlueField',
+      example: '22.04:LTS',
+      releases: new Set(['22.04:LTS', '24.04:LTS']),
+    },
+  ],
 ]);
 
-const UBUNTU_GUIDE = 'Use a release or codename such as Ubuntu:22.04:LTS or Ubuntu:jammy.';
 const UBUNTU_RELEASE_PATTERN = /^\d{1,2}\.\d{2}$/;
 const UBUNTU_VARIANT_PATTERN = /^[A-Za-z][A-Za-z0-9-]*$/;
 
-/** Resolved tuple ecosystem suffix plus whether an Ubuntu variant is unverified. */
+/** Whether an Ubuntu suffix came from a tuple ecosystem or a PURL `distro` qualifier. */
+export type EcosystemSuffixSource = 'tuple' | 'qualifier';
+
+function ubuntuDefaultGuide(source: EcosystemSuffixSource): string {
+  return source === 'qualifier'
+    ? 'Use a release or codename distro qualifier such as ubuntu-22.04, jammy, or 22.04:LTS, or a tuple with ecosystem Ubuntu:22.04:LTS.'
+    : 'Use a release or codename such as Ubuntu:22.04:LTS or Ubuntu:jammy.';
+}
+
+function ubuntuVerifiedExampleGuide(
+  verified: VerifiedUbuntuVariant,
+  source: EcosystemSuffixSource,
+): string {
+  return source === 'qualifier'
+    ? `Use a verified release-qualified distro qualifier such as ${verified.canonical}:${verified.example}, or a tuple with ecosystem Ubuntu:${verified.canonical}:${verified.example}.`
+    : `Use a verified release-qualified key such as Ubuntu:${verified.canonical}:${verified.example}.`;
+}
+
+function ubuntuUseHint(value: string, source: EcosystemSuffixSource): string {
+  return source === 'qualifier'
+    ? `Use distro=${value}, or a tuple with ecosystem Ubuntu:${value}.`
+    : `Use Ubuntu:${value}.`;
+}
+
+function ubuntuNonLtsHint(value: string, source: EcosystemSuffixSource): string {
+  return source === 'qualifier'
+    ? `Use distro=${value} for this non-LTS release, or a tuple with ecosystem Ubuntu:${value}.`
+    : `Use Ubuntu:${value} for this non-LTS release.`;
+}
+
+function ubuntuEitherHint(first: string, second: string, source: EcosystemSuffixSource): string {
+  return source === 'qualifier'
+    ? `Use distro=${first} or distro=${second}, or a tuple with ecosystem Ubuntu:${first} or Ubuntu:${second}.`
+    : `Use Ubuntu:${first} or Ubuntu:${second}.`;
+}
+
+/** Resolved tuple ecosystem suffix plus whether an Ubuntu variant or variant-release stream is unverified. */
 export interface ResolvedEcosystemSuffix {
   suffix: string;
   unverified?: true;
@@ -144,7 +223,20 @@ function invalidSuffix(base: string, suffix: string, guide: string): never {
   );
 }
 
-type UbuntuParseResult = ResolvedEcosystemSuffix | { nonLts: string } | { invalidGuide: string };
+function invalidUbuntuSuffix(suffix: string, guide: string, source: EcosystemSuffixSource): never {
+  if (source === 'qualifier') {
+    throw validationError(
+      `Ubuntu PURL distro qualifier "${suffix}" does not name one release or variant. ${guide}`,
+      { reason: 'invalid_ecosystem_suffix' },
+    );
+  }
+  return invalidSuffix('Ubuntu', suffix, guide);
+}
+
+type UbuntuParseResult =
+  | ResolvedEcosystemSuffix
+  | { nonLts: string }
+  | { invalidGuide: 'default' | VerifiedUbuntuVariant };
 
 function tryParseUbuntuSuffix(suffix: string): UbuntuParseResult | undefined {
   const explicit = /^(Pro:)?(\d{1,2}\.\d{2})(:LTS)?$/i.exec(suffix);
@@ -167,7 +259,7 @@ function tryParseUbuntuSuffix(suffix: string): UbuntuParseResult | undefined {
     const release = UBUNTU_RELEASES.get(value.toLowerCase()) ?? UBUNTU_RELEASE_BY_NUMBER.get(value);
     if (release) {
       if (!lts || release.endsWith(':LTS')) return { suffix: `${pro ? 'Pro:' : ''}${release}` };
-      return { invalidGuide: UBUNTU_GUIDE };
+      return { invalidGuide: 'default' };
     }
     return undefined;
   }
@@ -186,20 +278,27 @@ function tryParseUbuntuSuffix(suffix: string): UbuntuParseResult | undefined {
     return undefined;
   }
   const lowerVariant = variant.toLowerCase();
-  if (lowerVariant === 'pro' || lowerVariant === 'lts' || UBUNTU_RELEASES.has(lowerVariant)) {
+  if (
+    lowerVariant === 'ubuntu' ||
+    lowerVariant === 'pro' ||
+    lowerVariant === 'lts' ||
+    UBUNTU_RELEASES.has(lowerVariant)
+  ) {
     return undefined;
   }
 
   const hasLts = parts.length === index + 3;
   const known = UBUNTU_RELEASE_BY_NUMBER.get(release);
-  const canonicalVariant = UBUNTU_VERIFIED_VARIANTS.get(`${hasPro ? 'pro:' : ''}${lowerVariant}`);
+  const verified = UBUNTU_VERIFIED_VARIANTS.get(`${hasPro ? 'pro:' : ''}${lowerVariant}`);
   if (hasLts && known === release) {
-    const prefix = canonicalVariant ?? `${hasPro ? 'Pro:' : ''}${variant}`;
-    return { nonLts: `${prefix}:${release}` };
+    return { invalidGuide: verified ?? 'default' };
   }
-  if (canonicalVariant !== undefined) {
+  if (verified !== undefined) {
     const normalizedRelease = hasLts ? `${release}:LTS` : (known ?? release);
-    return { suffix: `${canonicalVariant}:${normalizedRelease}` };
+    const resolved = `${verified.canonical}:${normalizedRelease}`;
+    return verified.releases.has(normalizedRelease)
+      ? { suffix: resolved }
+      : { suffix: resolved, unverified: true };
   }
   return {
     suffix: `${hasPro ? 'Pro:' : ''}${variant}:${release}${hasLts ? ':LTS' : ''}`,
@@ -207,25 +306,32 @@ function tryParseUbuntuSuffix(suffix: string): UbuntuParseResult | undefined {
   };
 }
 
-function ubuntuCanonicalHint(suffix: string): string {
-  if (suffix.length > 128) return UBUNTU_GUIDE;
+function ubuntuCanonicalHint(suffix: string, source: EcosystemSuffixSource): string {
+  if (suffix.length > 128) return ubuntuDefaultGuide(source);
   const rawParts = suffix.split(':', 7);
-  if (rawParts.length > 6) return UBUNTU_GUIDE;
+  if (rawParts.length > 6) return ubuntuDefaultGuide(source);
   const parts = rawParts.filter(Boolean);
-  if (parts.length === 0) return UBUNTU_GUIDE;
+  if (parts.length === 0) return ubuntuDefaultGuide(source);
 
   if (parts.length < rawParts.length) {
     const cleaned = tryParseUbuntuSuffix(parts.join(':'));
-    if (cleaned && 'suffix' in cleaned) return `Use Ubuntu:${cleaned.suffix}.`;
+    if (cleaned && 'suffix' in cleaned && !cleaned.unverified) {
+      return ubuntuUseHint(cleaned.suffix, source);
+    }
     if (cleaned && 'nonLts' in cleaned) {
-      return `Use Ubuntu:${cleaned.nonLts} for this non-LTS release.`;
+      return ubuntuNonLtsHint(cleaned.nonLts, source);
+    }
+    if (cleaned && 'invalidGuide' in cleaned) {
+      return cleaned.invalidGuide === 'default'
+        ? ubuntuDefaultGuide(source)
+        : ubuntuVerifiedExampleGuide(cleaned.invalidGuide, source);
     }
   }
 
   const hasPro = parts.some((part) => part.toLowerCase() === 'pro');
   const nonMeta = parts.filter((part) => {
     const lower = part.toLowerCase();
-    return lower !== 'pro' && lower !== 'lts';
+    return lower !== 'ubuntu' && lower !== 'pro' && lower !== 'lts';
   });
 
   for (const segment of nonMeta) {
@@ -244,9 +350,11 @@ function ubuntuCanonicalHint(suffix: string): string {
           UBUNTU_RELEASES.get(releaseSegment.toLowerCase()) ??
           UBUNTU_RELEASE_BY_NUMBER.get(releaseSegment) ??
           releaseSegment;
-        return `Use Ubuntu:${verified}:${resolved}.`;
+        if (verified.releases.has(resolved)) {
+          return ubuntuUseHint(`${verified.canonical}:${resolved}`, source);
+        }
       }
-      return `Use a release-qualified key such as Ubuntu:${verified}:22.04:LTS.`;
+      return ubuntuVerifiedExampleGuide(verified, source);
     }
   }
 
@@ -257,36 +365,42 @@ function ubuntuCanonicalHint(suffix: string): string {
     const byNumber = UBUNTU_RELEASE_BY_NUMBER.get(segment);
     if (byName || byNumber || UBUNTU_RELEASE_PATTERN.test(segment)) {
       const canonical = byName ?? byNumber ?? (hasLts ? `${segment}:LTS` : segment);
-      if (hasPro) return `Use Ubuntu:Pro:${canonical}.`;
-      if (hasLts && canonical.endsWith(':LTS')) return `Use Ubuntu:${canonical}.`;
-      if (byName) return `Use Ubuntu:${byName}.`;
-      if (byNumber?.endsWith(':LTS')) return `Use Ubuntu:${segment} or Ubuntu:${byNumber}.`;
-      return `Use Ubuntu:${canonical}.`;
+      if (hasPro) return ubuntuUseHint(`Pro:${canonical}`, source);
+      if (hasLts && canonical.endsWith(':LTS')) return ubuntuUseHint(canonical, source);
+      if (byName) return ubuntuUseHint(byName, source);
+      if (byNumber?.endsWith(':LTS')) return ubuntuEitherHint(segment, byNumber, source);
+      return ubuntuUseHint(canonical, source);
     }
   }
 
-  return UBUNTU_GUIDE;
+  return ubuntuDefaultGuide(source);
 }
 
-function ubuntuSuffix(suffix: string): ResolvedEcosystemSuffix {
+function ubuntuSuffix(suffix: string, source: EcosystemSuffixSource): ResolvedEcosystemSuffix {
   const parsed = tryParseUbuntuSuffix(suffix);
   if (parsed) {
     if ('suffix' in parsed) return parsed;
     if ('nonLts' in parsed) {
-      return invalidSuffix(
-        'Ubuntu',
-        suffix,
-        `Use Ubuntu:${parsed.nonLts} for this non-LTS release.`,
-      );
+      return invalidUbuntuSuffix(suffix, ubuntuNonLtsHint(parsed.nonLts, source), source);
     }
-    return invalidSuffix('Ubuntu', suffix, parsed.invalidGuide);
+    return invalidUbuntuSuffix(
+      suffix,
+      parsed.invalidGuide === 'default'
+        ? ubuntuDefaultGuide(source)
+        : ubuntuVerifiedExampleGuide(parsed.invalidGuide, source),
+      source,
+    );
   }
-  return invalidSuffix('Ubuntu', suffix, ubuntuCanonicalHint(suffix));
+  return invalidUbuntuSuffix(suffix, ubuntuCanonicalHint(suffix, source), source);
 }
 
 /** Resolve only the recognized release and variant spellings of a canonical base. */
-export function tupleEcosystemSuffix(base: string, suffix: string): ResolvedEcosystemSuffix {
-  if (base === 'Ubuntu') return ubuntuSuffix(suffix);
+export function tupleEcosystemSuffix(
+  base: string,
+  suffix: string,
+  source: EcosystemSuffixSource = 'tuple',
+): ResolvedEcosystemSuffix {
+  if (base === 'Ubuntu') return ubuntuSuffix(suffix, source);
 
   const major = MAJOR_RELEASES.get(base);
   if (major) {

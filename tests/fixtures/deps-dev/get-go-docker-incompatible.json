@@ -1,0 +1,42 @@
+{
+  "versionKey": {
+    "system": "GO",
+    "name": "github.com/docker/docker",
+    "version": "v24.0.7+incompatible"
+  },
+  "publishedAt": "2023-10-26T07:51:05Z",
+  "isDefault": false,
+  "isDeprecated": false,
+  "deprecatedReason": "",
+  "licenses": ["Apache-2.0", "MIT"],
+  "advisoryKeys": [
+    { "id": "GHSA-4vq8-7jfc-9cvp" },
+    { "id": "GHSA-6m9p-4h64-m6vh" },
+    { "id": "GHSA-7cfq-22r6-qp73" },
+    { "id": "GHSA-pxq6-2prw-chj9" },
+    { "id": "GHSA-rg2x-37c3-w2rh" },
+    { "id": "GHSA-vp62-88p7-qqf5" },
+    { "id": "GHSA-x86f-5xw2-fm2r" },
+    { "id": "GHSA-xw73-rw38-6vjc" },
+    { "id": "GO-2024-2512" },
+    { "id": "GO-2024-3005" },
+    { "id": "GO-2025-3829" },
+    { "id": "GO-2026-4883" },
+    { "id": "GO-2026-4887" },
+    { "id": "GO-2026-5617" },
+    { "id": "GO-2026-5668" },
+    { "id": "GO-2026-5746" },
+    { "id": "GO-2026-7067" }
+  ],
+  "links": [{ "label": "SOURCE_REPO", "url": "https://github.com/docker/docker" }],
+  "slsaProvenances": [],
+  "attestations": [],
+  "registries": [],
+  "relatedProjects": [
+    {
+      "projectKey": { "id": "github.com/docker/docker" },
+      "relationProvenance": "GO_ORIGIN",
+      "relationType": "SOURCE_REPO"
+    }
+  ]
+}

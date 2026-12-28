@@ -36,6 +36,8 @@ exports[`osvQueryBatch over a real service and stubbed OSV HTTP > keeps structur
     "errorCount": 0,
     "errorRows": [],
     "informationalOnlyRows": [],
+    "knownExploitedRows": [],
+    "maliciousRows": [],
     "nextInputOffset": null,
     "submittedPackages": 1,
     "totalDistinctVulns": 1,

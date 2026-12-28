@@ -15,11 +15,86 @@ const Rejection = z.object({ code: z.int().optional(), message: z.string().trim(
 const MAX_REDIRECTS = 127;
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 const OSV_HOST = 'api.osv.dev';
+const NOT_FOUND_BODY_MAX_BYTES = 16 * 1024;
+const NOT_FOUND_BODY_TIMEOUT_MS = 2_000;
 const requestDuration = createHistogram(
   'http.client.request.duration',
   'Duration of outbound HTTP requests',
   's',
 );
+
+async function safeCancel(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<void> {
+  try {
+    await reader.cancel();
+  } catch {
+    // Best-effort stream teardown for degraded 404 body reads.
+  }
+}
+
+/**
+ * Read an HTTP 404 response body within a strict byte and time cap.
+ * Oversized, empty, stalled, or errored streams cancel and return null so
+ * callers degrade to a plain 404; caller cancellation still propagates.
+ */
+async function readNotFoundBodyText(
+  response: Response,
+  timeoutMs: number,
+  callerSignal: AbortSignal,
+  attemptSignal: AbortSignal,
+): Promise<string | null> {
+  callerSignal.throwIfAborted();
+  const { body } = response;
+  if (!body) return null;
+
+  const readController = new AbortController();
+  const readTimer = setTimeout(
+    () => readController.abort(),
+    Math.min(NOT_FOUND_BODY_TIMEOUT_MS, timeoutMs),
+  );
+  const readSignal = AbortSignal.any([attemptSignal, readController.signal]);
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let cancelled: Promise<void> | undefined;
+  const cancelStream = () => {
+    cancelled ??= safeCancel(reader);
+  };
+  readSignal.addEventListener('abort', cancelStream, { once: true });
+
+  try {
+    if (readSignal.aborted) {
+      cancelStream();
+      callerSignal.throwIfAborted();
+      return null;
+    }
+    let totalBytes = 0;
+    let text = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      if (readSignal.aborted) {
+        callerSignal.throwIfAborted();
+        return null;
+      }
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > NOT_FOUND_BODY_MAX_BYTES) {
+        cancelStream();
+        return null;
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+    return text.length > 0 ? text : null;
+  } catch {
+    callerSignal.throwIfAborted();
+    cancelStream();
+    return null;
+  } finally {
+    clearTimeout(readTimer);
+    readSignal.removeEventListener('abort', cancelStream);
+    if (cancelled) await cancelled;
+    reader.releaseLock();
+  }
+}
 
 /**
  * Match fetchWithTimeout's hop policy for OSV's two request shapes. That helper
@@ -73,6 +148,7 @@ async function requestJson(
   body: string | undefined,
   timeoutMs: number,
   ctx: Context,
+  readNotFoundBody = false,
 ) {
   const { status, text } = await withRetry(
     async () => {
@@ -90,8 +166,12 @@ async function requestJson(
         if (response.ok) headersMs = performance.now();
         rejection = body !== undefined && status === 400;
         if (body === undefined && status === 404) {
-          await response.body?.cancel();
-          return { status, text: null };
+          if (!readNotFoundBody) {
+            await response.body?.cancel();
+            return { status, text: null };
+          }
+          const text = await readNotFoundBodyText(response, timeoutMs, ctx.signal, signal);
+          return { status, text };
         }
         if (!response.ok && !rejection) {
           await response.body?.cancel();
@@ -145,6 +225,7 @@ async function requestJson(
     return { status, data };
   } catch {
     // A JSON SyntaxError may quote the private response in its message.
+    if (status === 404) return { status, data: null };
     if (status === 400) throw malformedRejection();
     throw serviceUnavailable('OSV API returned malformed JSON.', { status, retryable: false });
   }
@@ -167,7 +248,16 @@ export async function postJson(
   return { status, data };
 }
 
-/** A missing advisory is identified by status alone, regardless of its body. */
-export function getJson(path: string, timeoutMs: number, ctx: Context) {
-  return requestJson(path, undefined, timeoutMs, ctx);
+/** Options controlling GET response handling in {@link getJson}. */
+export interface GetJsonOptions {
+  /** Read and JSON-parse an HTTP 404 body under strict byte and time caps instead of cancelling it. */
+  readNotFoundBody?: boolean;
+}
+
+/**
+ * Fetch JSON over GET. Missing advisories (HTTP 404) cancel the response body
+ * by default; opt into `readNotFoundBody` only when the caller interprets 404 payloads.
+ */
+export function getJson(path: string, timeoutMs: number, ctx: Context, options?: GetJsonOptions) {
+  return requestJson(path, undefined, timeoutMs, ctx, options?.readNotFoundBody ?? false);
 }

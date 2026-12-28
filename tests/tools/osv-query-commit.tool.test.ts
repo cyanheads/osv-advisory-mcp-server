@@ -112,19 +112,34 @@ describe('osv_query_commit', () => {
     expect(requests).toHaveLength(3);
   });
 
-  it.each(['', COMMIT.slice(0, 12), 'g'.repeat(40), `${COMMIT}\n`, 'a'.repeat(41), 'a'.repeat(63)])(
-    'rejects invalid hash %j without I/O',
-    async (commit) => {
-      const requests = upstream([]);
-      const reply = await runToolContract(osvQueryCommit, { commit });
-      expect(reply.isError).toBe(true);
-      expect(reply.structuredContent).toMatchObject({
-        error: { code: JsonRpcErrorCode.InvalidParams },
-      });
-      expect(JSON.stringify(reply.content)).toContain('full 40-character');
-      expect(requests).toHaveLength(0);
-    },
-  );
+  it.each([
+    '',
+    COMMIT.slice(0, 12),
+    'g'.repeat(40),
+    `${COMMIT.slice(0, 20)}\n${COMMIT.slice(20)}`,
+    'a'.repeat(41),
+    'a'.repeat(63),
+  ])('rejects invalid hash %j without I/O', async (commit) => {
+    const requests = upstream([]);
+    const reply = await runToolContract(osvQueryCommit, { commit });
+    expect(reply.isError).toBe(true);
+    expect(reply.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.InvalidParams },
+    });
+    expect(JSON.stringify(reply.content)).toContain('full 40-character');
+    expect(requests).toHaveLength(0);
+  });
+
+  it('trims surrounding whitespace on a valid hash before querying OSV', async () => {
+    initOsvApiService();
+    const requests = upstream([{}]);
+    const reply = await runToolContract(osvQueryCommit, { commit: ` ${COMMIT}\n` });
+    expect(reply.isError).not.toBe(true);
+    expect(requests).toEqual([{ commit: COMMIT }]);
+    expect(reply.structuredContent).toMatchObject({
+      queryMeta: { commit: COMMIT, vulnCount: 0 },
+    });
+  });
 
   it('reports upstream query rejection with its declared recovery', async () => {
     initOsvApiService();

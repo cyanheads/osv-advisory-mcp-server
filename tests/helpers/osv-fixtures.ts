@@ -6,11 +6,81 @@
 
 import { readFileSync } from 'node:fs';
 import { vi } from 'vitest';
+import type { ReleaseVerification } from '@/mcp-server/tools/inconclusive-result.js';
+import {
+  type DepsDevTarget,
+  normalizeDepsDevKey,
+} from '@/services/deps-dev/deps-dev-normalizer.js';
+import { type DepsDevService, initDepsDevService } from '@/services/deps-dev/deps-dev-service.js';
 import type { RawOsvVulnerability } from '@/services/osv-api/types.js';
 
 function emptyUbuntuSourceMappings(init?: RequestInit): Response {
   const { binary_names }: { binary_names: string[] } = JSON.parse(String(init?.body));
   return Response.json({ results: binary_names.map(() => ({})) });
+}
+
+/**
+ * Default offline CISA KEV responder returning an empty catalog so offline OSV tests never hit
+ * live `www.cisa.gov` or trigger `knownExploitedCatalogUnavailable`.
+ */
+export function defaultCisaKevResponse(): Response {
+  return Response.json({ vulnerabilities: [] });
+}
+
+/**
+ * Default offline deps.dev responder returning a valid `found` record for both
+ * `GET /v3/systems/...` and `POST /v3alpha/versionbatch` so offline OSV tests never hit the
+ * live network or turn clean fixtures into `not_found`/`unchecked`.
+ */
+export function defaultDepsDevResponse(url: URL, init?: RequestInit): Response {
+  if (url.pathname === '/v3alpha/versionbatch') {
+    const { requests = [] } = JSON.parse(String(init?.body ?? '{}')) as {
+      requests?: Array<{ versionKey: { system: string; name: string; version: string } }>;
+    };
+    return Response.json({
+      responses: requests.map((request) => ({
+        request,
+        version: {
+          versionKey: request.versionKey,
+          publishedAt: '2024-01-01T00:00:00Z',
+          isDeprecated: false,
+          deprecatedReason: '',
+        },
+      })),
+      nextPageToken: '',
+    });
+  }
+  const match = /^\/v3\/systems\/([^/]+)\/packages\/([^/]+)\/versions\/([^/]+)$/.exec(url.pathname);
+  if (match) {
+    return Response.json({
+      versionKey: {
+        system: decodeURIComponent(match[1] ?? ''),
+        name: decodeURIComponent(match[2] ?? ''),
+        version: decodeURIComponent(match[3] ?? ''),
+      },
+      publishedAt: '2024-01-01T00:00:00Z',
+      isDeprecated: false,
+      deprecatedReason: '',
+    });
+  }
+  return new Response('unexpected deps.dev request', { status: 500 });
+}
+
+/** Create an in-memory mock `DepsDevService` that marks every eligible bare target `found`. */
+export function createFoundDepsDevMock(): Pick<
+  DepsDevService,
+  'verifyRelease' | 'verifyBatch' | 'clearCache'
+> {
+  const found: ReleaseVerification = { status: 'found' };
+  return {
+    verifyRelease: vi.fn(async (target: DepsDevTarget) =>
+      normalizeDepsDevKey(target) ? found : undefined,
+    ),
+    verifyBatch: vi.fn(async (targets: readonly DepsDevTarget[]) =>
+      targets.map((target) => (normalizeDepsDevKey(target) ? found : undefined)),
+    ),
+    clearCache: vi.fn(),
+  };
 }
 
 /** Load a saved live OSV record (`GET /v1/vulns/{id}` shape) by ID. */
@@ -34,15 +104,33 @@ export interface QueryRequestBody {
 }
 
 /**
- * Serve full queries, native ID preflight and advisory GETs from `records`;
- * return submitted package query bodies in order.
+ * Serve full queries, native ID preflight and advisory GETs from `records`, stubbing deps.dev
+ * as `found` and CISA KEV as empty by default; return submitted OSV package query bodies in order.
  */
-export function captureOsvQueries(records: RawOsvVulnerability[]): QueryRequestBody[] {
+export function captureOsvQueries(
+  records: RawOsvVulnerability[],
+  options?: {
+    cisaKev?: (url: URL, init?: RequestInit) => Response | Promise<Response>;
+    depsDev?: (url: URL, init?: RequestInit) => Response | Promise<Response>;
+  },
+): QueryRequestBody[] {
+  initDepsDevService();
   const bodies: QueryRequestBody[] = [];
   vi.stubGlobal(
     'fetch',
     vi.fn((url: string | URL, init?: RequestInit) => {
-      const path = new URL(String(url)).pathname;
+      const parsed = new URL(String(url));
+      if (parsed.hostname === 'www.cisa.gov') {
+        return Promise.resolve(
+          options?.cisaKev ? options.cisaKev(parsed, init) : defaultCisaKevResponse(),
+        );
+      }
+      if (parsed.hostname === 'api.deps.dev') {
+        return Promise.resolve(
+          options?.depsDev ? options.depsDev(parsed, init) : defaultDepsDevResponse(parsed, init),
+        );
+      }
+      const path = parsed.pathname;
       if (path === '/v1experimental/ubuntu/binary-to-source') {
         return Promise.resolve(emptyUbuntuSourceMappings(init));
       }
@@ -70,17 +158,34 @@ export function captureOsvQueries(records: RawOsvVulnerability[]): QueryRequestB
 
 /**
  * Serve package queries and native ID preflight with `query`'s records, retaining
- * raw advisories for subsequent GETs. An explicit `vuln` overrides detail lookup.
+ * raw advisories for subsequent GETs and stubbing deps.dev as `found` and CISA KEV as empty by
+ * default. An explicit `vuln` overrides detail lookup.
  */
 export function stubOsvApi(responders: {
+  cisaKev?: (url: URL, init?: RequestInit) => Response | Promise<Response>;
+  depsDev?: (url: URL, init?: RequestInit) => Response | Promise<Response>;
   query?: (pkg: QueriedPackage) => RawOsvVulnerability[];
   vuln?: RawOsvVulnerability;
 }): void {
+  initDepsDevService();
   const records = new Map<string, RawOsvVulnerability>();
   vi.stubGlobal(
     'fetch',
     vi.fn((url: string | URL, init?: RequestInit) => {
-      const path = new URL(String(url)).pathname;
+      const parsed = new URL(String(url));
+      if (parsed.hostname === 'www.cisa.gov') {
+        return Promise.resolve(
+          responders.cisaKev ? responders.cisaKev(parsed, init) : defaultCisaKevResponse(),
+        );
+      }
+      if (parsed.hostname === 'api.deps.dev') {
+        return Promise.resolve(
+          responders.depsDev
+            ? responders.depsDev(parsed, init)
+            : defaultDepsDevResponse(parsed, init),
+        );
+      }
+      const path = parsed.pathname;
       if (path === '/v1experimental/ubuntu/binary-to-source') {
         return Promise.resolve(emptyUbuntuSourceMappings(init));
       }

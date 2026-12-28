@@ -1,0 +1,24 @@
+{
+  "versionKey": { "system": "CARGO", "name": "serde", "version": "1.0.229" },
+  "publishedAt": "2026-07-18T23:05:13Z",
+  "isDefault": false,
+  "isDeprecated": true,
+  "deprecatedReason": "yanked",
+  "licenses": ["Apache-2.0 OR MIT"],
+  "advisoryKeys": [],
+  "links": [
+    { "label": "SOURCE_REPO", "url": "https://github.com/serde-rs/serde" },
+    { "label": "HOMEPAGE", "url": "https://serde.rs" },
+    { "label": "DOCUMENTATION", "url": "https://docs.rs/serde" }
+  ],
+  "slsaProvenances": [],
+  "attestations": [],
+  "registries": ["https://crates.io/"],
+  "relatedProjects": [
+    {
+      "projectKey": { "id": "github.com/serde-rs/serde" },
+      "relationProvenance": "UNVERIFIED_METADATA",
+      "relationType": "SOURCE_REPO"
+    }
+  ]
+}

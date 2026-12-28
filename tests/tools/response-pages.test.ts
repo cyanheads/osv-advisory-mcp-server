@@ -6,6 +6,7 @@ import { McpError } from '@cyanheads/mcp-ts-core/errors';
 import { describe, expect, it } from 'vitest';
 import {
   boundResponse,
+  pageRows,
   pageValue,
   RESPONSE_BYTES,
   RetrievalOutput,
@@ -131,6 +132,63 @@ describe('compact advisory preview rows (#70)', () => {
     expect(previewText(rows)).toBe(
       '### preview\n<advisory_text>\n{"advisoryListComplete":true,"truncated":false}\nAdvisories: id | aliases | severityLabel | fixedVersions | informational | upstream (when present)\n\n```json\n[["RUSTSEC-2021-0139",[],null,[],"unmaintained"],["GHSA-vfv3-9w6v-23jp",["RUSTSEC-2019-0039"],"CRITICAL",["1.0.1"],null,["CVE-2026-0001"]],["RUSTSEC-2020-0145",[],null,[],"unsound",["CVE-2026-0002"]]]\n```\n</advisory_text>',
     );
+  });
+
+  it('adds a positional knownExploited column after optional informational and ahead of optional upstream (#99)', () => {
+    const kev = [{ cveId: 'CVE-2021-44228', dateAdded: '2021-12-10' }];
+    expect(previewText([{ ...typemapGhsa, knownExploited: kev }, ansiTerm])).toBe(
+      '### preview\n<advisory_text>\n{"advisoryListComplete":true,"truncated":false}\nAdvisories: id | aliases | severityLabel | fixedVersions | knownExploited\n["GHSA-vfv3-9w6v-23jp",["RUSTSEC-2019-0039"],"CRITICAL",["1.0.1"],[{"cveId":"CVE-2021-44228","dateAdded":"2021-12-10"}]]\n["RUSTSEC-2021-0139",[],null,[],null]\n</advisory_text>',
+    );
+
+    const combined = [
+      { ...ansiTerm, informational: 'unmaintained' },
+      { ...typemapGhsa, knownExploited: kev, upstream: ['CVE-2021-44228'] },
+    ];
+    expect(previewText(combined)).toBe(
+      '### preview\n<advisory_text>\n{"advisoryListComplete":true,"truncated":false}\nAdvisories: id | aliases | severityLabel | fixedVersions | informational | knownExploited | upstream (when present)\n\n```json\n[["RUSTSEC-2021-0139",[],null,[],"unmaintained",null],["GHSA-vfv3-9w6v-23jp",["RUSTSEC-2019-0039"],"CRITICAL",["1.0.1"],null,[{"cveId":"CVE-2021-44228","dateAdded":"2021-12-10"}],["CVE-2021-44228"]]]\n```\n</advisory_text>',
+    );
+  });
+});
+
+describe('pageRows retained support (#99)', () => {
+  it('merges and measures static and per-included-row retained fields within RESPONSE_BYTES', async () => {
+    const staticPage = await pageRows(
+      2,
+      { path: '/results', offset: 0 },
+      '0'.repeat(64),
+      async (i) => ({ id: i }),
+      measure,
+      () => false,
+      { knownExploitedCatalogUnavailable: true },
+    );
+    expect(staticPage).toMatchObject({
+      knownExploitedCatalogUnavailable: true,
+      page: { path: '/results', offset: 0, total: 2, nextOffset: null },
+    });
+
+    // Dynamic retained callback drops an unavailable flag if the triggering row is popped on overflow
+    const unavailableFlags: boolean[] = [];
+    const dynMeasure = wireMeasure((v) => [
+      ...renderRetrieval(v),
+      ...(v.knownExploitedCatalogUnavailable ? [{ type: 'text', text: 'UNAVAILABLE' }] : []),
+    ]);
+    const dynPage = await pageRows(
+      2,
+      { path: '/results', offset: 0 },
+      '0'.repeat(64),
+      async (i) => {
+        unavailableFlags.push(i === 1);
+        return { id: i, pad: i === 0 ? 'a'.repeat(11_400) : 'b'.repeat(20_000) };
+      },
+      dynMeasure,
+      () => false,
+      (includedCount) =>
+        unavailableFlags.slice(0, includedCount).some(Boolean)
+          ? { knownExploitedCatalogUnavailable: true }
+          : {},
+    );
+    expect(dynMeasure(dynPage)).toBeLessThanOrEqual(RESPONSE_BYTES);
+    expect(dynPage.page?.entries?.length).toBeGreaterThanOrEqual(1);
   });
 });
 

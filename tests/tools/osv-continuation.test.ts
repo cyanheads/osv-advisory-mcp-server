@@ -10,8 +10,11 @@ import {
 } from '@/mcp-server/tools/definitions/osv-query-batch.tool.js';
 import { osvQueryCommit } from '@/mcp-server/tools/definitions/osv-query-commit.tool.js';
 import { osvQueryPackage } from '@/mcp-server/tools/definitions/osv-query-package.tool.js';
+import { initDepsDevService } from '@/services/deps-dev/deps-dev-service.js';
 import { initOsvApiService } from '@/services/osv-api/osv-api-service.js';
+import { encodeQueryCursor } from '@/services/osv-api/query-cursor.js';
 import { contentText, scanMarkdown } from '../helpers/markdown.js';
+import { defaultCisaKevResponse, defaultDepsDevResponse } from '../helpers/osv-fixtures.js';
 
 const pkg = { name: 'Kernel', ecosystem: 'Linux', version: '5.10.0' };
 const commit = { commit: '2c85ebc57b3e1817b6ce1a6b703928e113a90442' };
@@ -272,13 +275,20 @@ it.each([1000, 1001, 5000])(
   'reports the prefix and field boundaries for %i submitted packages',
   async (submitted) => {
     initOsvApiService();
+    initDepsDevService();
     const packages = Array.from({ length: submitted }, (_, i) => ({
       name: `pkg-${i}`,
       ecosystem: 'npm',
       version: '1.0.0',
     }));
     const queries: string[][] = [];
-    const fetch = vi.fn((_url: string, init?: RequestInit) => {
+    const osvCalls: string[] = [];
+    const fetch = vi.fn((url: string, init?: RequestInit) => {
+      const parsed = new URL(url);
+      if (parsed.hostname === 'api.deps.dev') {
+        return Promise.resolve(defaultDepsDevResponse(parsed, init));
+      }
+      osvCalls.push(parsed.pathname);
       const body = JSON.parse(String(init?.body)) as {
         queries: Array<{ package: { name: string } }>;
       };
@@ -323,7 +333,7 @@ it.each([1000, 1001, 5000])(
     });
     expect(contentText(rejected).includes('packages.slice(1000)')).toBe(submitted > 1000);
     expect(queries[1]).toEqual(['pkg-999']);
-    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(osvCalls).toHaveLength(2);
     const row = await runToolContract(osvQueryBatch, { packages, page: { path: '/results/999' } });
     expect(contentText(row)).toContain('pkg-999');
     expect(queries[2]).toEqual(['pkg-999']);
@@ -336,7 +346,7 @@ it.each([1000, 1001, 5000])(
       expect(stale.structuredContent).toMatchObject({
         error: { data: { reason: 'stale_page_revision' } },
       });
-      expect(fetch).toHaveBeenCalledTimes(3);
+      expect(osvCalls).toHaveLength(3);
     }
   },
 );
@@ -380,16 +390,99 @@ describe('unpadded PURL cursors (#67)', () => {
   });
 });
 
+describe('padded legacy v0.7.1 exact Ubuntu PURL cursors (#94)', () => {
+  it.each([
+    {
+      label: 'embedded padded distro',
+      input: { purl: 'pkg:deb/ubuntu/openssl@3.0.2-0ubuntu1?distro=%20jammy' },
+      legacyBody: { package: { purl: 'pkg:deb/ubuntu/openssl@3.0.2-0ubuntu1?distro=jammy' } },
+    },
+    {
+      label: 'separate-version padded distro',
+      input: { purl: 'pkg:deb/ubuntu/openssl?distro=%20jammy', version: '3.0.2-0ubuntu1' },
+      legacyBody: {
+        package: { purl: 'pkg:deb/ubuntu/openssl?distro=jammy' },
+        version: '3.0.2-0ubuntu1',
+      },
+    },
+    {
+      label: 'padded name with uppercase numeric distro',
+      input: { purl: 'pkg:deb/ubuntu/%20openssl@3.0.2-0ubuntu1?distro=UBUNTU-22.04' },
+      legacyBody: {
+        package: { purl: 'pkg:deb/ubuntu/openssl@3.0.2-0ubuntu1?distro=UBUNTU-22.04' },
+      },
+    },
+    {
+      label: 'unpadded legacy codename',
+      input: { purl: 'pkg:deb/ubuntu/openssl@3.0.2-0ubuntu1?distro=jammy' },
+      legacyBody: { package: { purl: 'pkg:deb/ubuntu/openssl@3.0.2-0ubuntu1?distro=jammy' } },
+    },
+  ])(
+    'emits release-scoped restart guidance for $label without calling OSV',
+    async ({ input, legacyBody }) => {
+      initOsvApiService();
+      const fetch = vi.fn();
+      vi.stubGlobal('fetch', fetch);
+      const cursor = encodeQueryCursor(legacyBody, 'legacy-v071-token');
+      const hint =
+        'Omit cursor and repeat the original Ubuntu PURL query to start over with the requested release.';
+      for (const page of [
+        undefined,
+        { advisoryId: 'UBUNTU-CVE-2022-1292', path: '/fixedVersions' },
+      ]) {
+        const reply = await runToolContract(osvQueryPackage, { ...input, cursor, page });
+        expect(reply.isError).toBe(true);
+        expect(reply.structuredContent).toMatchObject({
+          error: {
+            message: 'This Ubuntu PURL cursor predates release-scoped lookup.',
+            data: { reason: 'invalid_cursor', recovery: { hint } },
+          },
+        });
+        expect(contentText(reply)).toContain('predates release-scoped lookup');
+        expect(contentText(reply)).toContain(hint);
+      }
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps generic invalid_cursor for tampered or mismatched padded Ubuntu PURL cursors', async () => {
+    initOsvApiService();
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    const wrongDistroCursor = encodeQueryCursor(
+      { package: { purl: 'pkg:deb/ubuntu/openssl@3.0.2-0ubuntu1?distro=focal' } },
+      'other-token',
+    );
+    const reply = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:deb/ubuntu/openssl@3.0.2-0ubuntu1?distro=%20jammy',
+      cursor: wrongDistroCursor,
+    });
+    expect(reply.isError).toBe(true);
+    expect(reply.structuredContent).toMatchObject({
+      error: {
+        message: 'Invalid OSV continuation cursor.',
+        data: { reason: 'invalid_cursor' },
+      },
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});
+
 describe('alias groups across continuation segments (#71)', () => {
   const ghsa = { id: 'GHSA-x', aliases: ['CVE-2024-1', 'PYSEC-x'] };
   const pysec = { id: 'PYSEC-x', aliases: ['CVE-2024-1', 'GHSA-x'] };
 
   it('groups each package segment over its own advisories only', async () => {
     initOsvApiService({ maxQueryPages: 1 });
-    const fetch = vi
-      .fn()
-      .mockResolvedValueOnce(Response.json({ vulns: [ghsa], next_page_token: 'next' }))
-      .mockResolvedValueOnce(Response.json({ vulns: [pysec] }));
+    const responses = [
+      Response.json({ vulns: [ghsa], next_page_token: 'next' }),
+      Response.json({ vulns: [pysec] }),
+    ];
+    let index = 0;
+    const fetch = vi.fn(async (url: string | URL) => {
+      if (new URL(String(url)).hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+      return responses[index++]!;
+    });
     vi.stubGlobal('fetch', fetch);
     const first = await runToolContract(osvQueryPackage, pkg);
     const head = osvQueryPackage.output.parse(first.structuredContent);
@@ -415,13 +508,16 @@ describe('alias groups across continuation segments (#71)', () => {
 
   it('groups a batch row and its package resume separately', async () => {
     initOsvApiService({ maxQueryPages: 1 });
-    const fetch = vi
-      .fn()
-      .mockResolvedValueOnce(
-        Response.json({ results: [{ vulns: [{ id: 'GHSA-x' }], next_page_token: 'native' }] }),
-      )
-      .mockResolvedValueOnce(Response.json(ghsa))
-      .mockResolvedValueOnce(Response.json({ vulns: [pysec] }));
+    const responses = [
+      Response.json({ results: [{ vulns: [{ id: 'GHSA-x' }], next_page_token: 'native' }] }),
+      Response.json(ghsa),
+      Response.json({ vulns: [pysec] }),
+    ];
+    let index = 0;
+    const fetch = vi.fn(async (url: string | URL) => {
+      if (new URL(String(url)).hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+      return responses[index++]!;
+    });
     vi.stubGlobal('fetch', fetch);
     const batch = await runToolContract(osvQueryBatch, { packages: [pkg] });
     const output = osvQueryBatch.output.parse(batch.structuredContent);

@@ -6,7 +6,7 @@ import { validationError } from '@cyanheads/mcp-ts-core/errors';
 import { PackageURL } from 'packageurl-js';
 import { canonicalEcosystem, NO_SUFFIX_ECOSYSTEMS } from './ecosystem-catalog.js';
 import { isSemver } from './local-version-match.js';
-import { tupleEcosystemSuffix } from './tuple-ecosystem-suffix.js';
+import { type EcosystemSuffixSource, tupleEcosystemSuffix } from './tuple-ecosystem-suffix.js';
 import { ubuntuMappingRelease } from './ubuntu-source-resolution.js';
 
 type TupleIdentifier = { name: string; ecosystem: string; version: string; purl?: never };
@@ -31,7 +31,7 @@ export interface ResolvedPackage {
   embeddedVersion?: boolean;
   name: string;
   purl?: string;
-  /** True when an Ubuntu tuple or package-wide PURL used a syntactically valid but unverified variant suffix. */
+  /** True when an Ubuntu tuple or PURL used an unverified variant or variant-release suffix. */
   unverifiedEcosystemSuffix?: true;
   version: string;
   /** Absent when the effective coordinate must be sent as a tuple. */
@@ -178,6 +178,170 @@ function numericIdentifier(value: string): boolean {
   return value.length > 0 && !/[^0-9]/.test(value);
 }
 
+const MAX_RUBY_PLATFORM_SEGMENT_LENGTH = 32;
+
+const RUBY_EXACT_CPUS = new Set([
+  'x86_64',
+  'x64',
+  'x86',
+  'amd64',
+  'aarch64',
+  'universal',
+  'loongarch64',
+  'wasm32',
+  'wasm64',
+  'ia64',
+]);
+
+const RUBY_SINGLE_PLATFORMS = new Set([
+  'java',
+  'jruby',
+  'truffleruby',
+  'ruby',
+  'mingw32',
+  'cygwin',
+]);
+
+const RUBY_VERSIONED_SINGLE_PLATFORMS = new Set([
+  'mswin32',
+  'mswin64',
+  'java',
+  'truffleruby',
+  'dalvik',
+  'dotnet',
+  'macruby',
+]);
+
+const RUBY_VERSIONED_OSES = new Set([
+  'darwin',
+  'freebsd',
+  'openbsd',
+  'netbsd',
+  'netbsdelf',
+  'solaris',
+  'aix',
+  'hpux',
+  'java',
+  'truffleruby',
+  'dalvik',
+  'dotnet',
+  'macruby',
+]);
+
+function isAsciiDigit(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
+function isAsciiAlnum(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isDottedNumericVersion(value: string): boolean {
+  return /^\d+(?:\.\d+)*$/.test(value);
+}
+
+function isRubyPlatformCpu(segment: string): boolean {
+  return (
+    RUBY_EXACT_CPUS.has(segment) ||
+    /^i[3-6]86$/.test(segment) ||
+    /^(?:arm|ppc|powerpc|s390|sparc|riscv|mips)[a-z0-9]*$/.test(segment)
+  );
+}
+
+function isRubyPlatformOs(segment: string): boolean {
+  return (
+    segment === 'linux' ||
+    segment === 'cygwin' ||
+    segment === 'jruby' ||
+    /^mingw[a-z0-9]*$/.test(segment) ||
+    /^mswin(?:32|64)(?:_\d+|\d+)?$/.test(segment) ||
+    /^wasi[a-z0-9.]*$/.test(segment) ||
+    /^netbsd(?:elf)?(?:\d+(?:\.\d+)*)?$/.test(segment) ||
+    /^(?:darwin|freebsd|openbsd|solaris|aix|hpux|java|truffleruby|dalvik|dotnet|macruby)(?:\d+(?:\.\d+)*)?$/.test(
+      segment,
+    )
+  );
+}
+
+function isRubyPlatformOsWithTail(osSegment: string, tailSegment: string): boolean {
+  if (osSegment === 'linux') {
+    return /^(?:gnu(?:e?abi[a-z0-9]*)?|musl(?:eabi[a-z0-9]*)?|uclibc(?:eabi[a-z0-9]*)?|android[a-z0-9]*)$/.test(
+      tailSegment,
+    );
+  }
+  if (osSegment === 'mingw') {
+    return (
+      tailSegment === 'ucrt' || tailSegment === 'msvcrt' || isDottedNumericVersion(tailSegment)
+    );
+  }
+  if (osSegment === 'mswin32' || osSegment === 'mswin64') {
+    return /^\d+$/.test(tailSegment);
+  }
+  if (osSegment === 'wasi') {
+    return /^[a-z0-9.]+$/.test(tailSegment);
+  }
+  return RUBY_VERSIONED_OSES.has(osSegment) && isDottedNumericVersion(tailSegment);
+}
+
+function isRubySinglePlatform(segment: string): boolean {
+  return (
+    RUBY_SINGLE_PLATFORMS.has(segment) ||
+    /^mswin(?:32|64)(?:_\d+|\d+)?$/.test(segment) ||
+    /^(?:dalvik|dotnet|macruby)(?:\d+(?:\.\d+)*)?$/.test(segment)
+  );
+}
+
+function isRubySinglePlatformWithVersion(osSegment: string, versionSegment: string): boolean {
+  return RUBY_VERSIONED_SINGLE_PLATFORMS.has(osSegment) && isDottedNumericVersion(versionSegment);
+}
+
+/**
+ * Strip one trailing `Gem::Platform` suffix (1–3 hyphen-separated segments) from a digit-starting
+ * RubyGems version in linear time via bounded right-to-left segment inspection.
+ */
+export function stripRubyGemsPlatform(version: string): string {
+  if (version.length === 0 || !isAsciiDigit(version.charCodeAt(0))) return version;
+  const h1 = version.lastIndexOf('-');
+  if (h1 <= 0) return version;
+  const len1 = version.length - h1 - 1;
+  if (len1 === 0 || len1 > MAX_RUBY_PLATFORM_SEGMENT_LENGTH) return version;
+  const seg1 = version.slice(h1 + 1).toLowerCase();
+
+  const h2 = version.lastIndexOf('-', h1 - 1);
+  if (h2 > 0) {
+    const len2 = h1 - h2 - 1;
+    if (len2 > 0 && len2 <= MAX_RUBY_PLATFORM_SEGMENT_LENGTH) {
+      const seg2 = version.slice(h2 + 1, h1).toLowerCase();
+      const h3 = version.lastIndexOf('-', h2 - 1);
+      if (h3 > 0) {
+        const len3 = h2 - h3 - 1;
+        if (
+          len3 > 0 &&
+          len3 <= MAX_RUBY_PLATFORM_SEGMENT_LENGTH &&
+          isAsciiAlnum(version.charCodeAt(h3 - 1))
+        ) {
+          const seg3 = version.slice(h3 + 1, h2).toLowerCase();
+          if (isRubyPlatformCpu(seg3) && isRubyPlatformOsWithTail(seg2, seg1)) {
+            return version.slice(0, h3);
+          }
+        }
+      }
+      if (
+        isAsciiAlnum(version.charCodeAt(h2 - 1)) &&
+        ((isRubyPlatformCpu(seg2) && isRubyPlatformOs(seg1)) ||
+          isRubySinglePlatformWithVersion(seg2, seg1))
+      ) {
+        return version.slice(0, h2);
+      }
+    }
+  }
+
+  if (isAsciiAlnum(version.charCodeAt(h1 - 1)) && isRubySinglePlatform(seg1)) {
+    return version.slice(0, h1);
+  }
+  return version;
+}
+
 /** Reject only constraints whose meaning is established for this ecosystem. */
 function exactVersion(version: string, ecosystem: string): string {
   let normalized = version;
@@ -193,6 +357,7 @@ function exactVersion(version: string, ecosystem: string): string {
     invalid = /^[<>=!~]/.test(version);
   } else if (ecosystem === 'RubyGems') {
     invalid = /^[<>=!~]/.test(version);
+    if (!invalid) normalized = stripRubyGemsPlatform(version);
   } else if (ecosystem === 'Maven') {
     invalid = version.startsWith('[') || version.startsWith('(');
   }
@@ -226,7 +391,10 @@ function alpineBranch(release: string): string {
  * The ecosystem a tuple names, with its base folded and recognized suffix aliases resolved. A suffix on
  * a base that takes none fails before any request, since OSV.dev answers it with no results.
  */
-function tupleEcosystem(value: string): { ecosystem: string; unverifiedEcosystemSuffix?: true } {
+function tupleEcosystem(
+  value: string,
+  source: EcosystemSuffixSource = 'tuple',
+): { ecosystem: string; unverifiedEcosystemSuffix?: true } {
   const ecosystem = canonicalEcosystem(value);
   const separator = ecosystem.indexOf(':');
   const base = separator < 0 ? ecosystem : ecosystem.slice(0, separator);
@@ -239,7 +407,7 @@ function tupleEcosystem(value: string): { ecosystem: string; unverifiedEcosystem
       { reason: 'invalid_ecosystem' },
     );
   if (base === 'Debian') return { ecosystem: `Debian:${resolveDebianRelease(suffix, 'suffix')}` };
-  const resolved = tupleEcosystemSuffix(base, suffix);
+  const resolved = tupleEcosystemSuffix(base, suffix, source);
   return {
     ecosystem: `${base}:${resolved.suffix}`,
     ...(resolved.unverified ? { unverifiedEcosystemSuffix: true as const } : {}),
@@ -466,7 +634,7 @@ function resolvePurl(input: { purl: string; version?: string | null | undefined 
     return { name, ecosystem: `Alpine:${alpineBranch(distro ?? '')}`, version, purl: input.purl };
   }
   if (ecosystem === 'Ubuntu' && distro) {
-    const release = /^(?:ubuntu-)?([0-9]{1,2}\.[0-9]{2})(?:\.[0-9]+)?$/.exec(distro);
+    const release = /^(?:ubuntu-)?([0-9]{1,2}\.[0-9]{2})(?:\.[0-9]+)?$/i.exec(distro);
     if (release && release[0] === distro) {
       return {
         name,
@@ -476,9 +644,13 @@ function resolvePurl(input: { purl: string; version?: string | null | undefined 
         embeddedVersion: parsed.version !== undefined,
       };
     }
-    if (version === null) {
-      return { name, ...tupleEcosystem(`Ubuntu:${distro}`), version, purl: input.purl };
-    }
+    return {
+      name,
+      ...tupleEcosystem(`Ubuntu:${distro}`, 'qualifier'),
+      version,
+      purl: input.purl,
+      embeddedVersion: parsed.version !== undefined,
+    };
   }
   if (ecosystem === 'Packagist' && parsed.qualifiers?.repository_url)
     ecosystem += `:${parsed.qualifiers.repository_url}`;
@@ -519,6 +691,12 @@ function resolvePurl(input: { purl: string; version?: string | null | undefined 
     embeddedVersion: Boolean(parsed.version),
     wirePurl,
   };
+}
+
+/** Return `purl` with component whitespace padding removed, matching the wire PURL v0.7.1 sent. */
+export function legacyWirePurl(purl: string, allVersions = false): string {
+  const original = parsePurl(purl, allVersions);
+  return isPadded(purl, original.parts) ? trimPadding(purl) : purl;
 }
 
 /** OSV wire query identity, keeping PURL and separate-version semantics intact. */

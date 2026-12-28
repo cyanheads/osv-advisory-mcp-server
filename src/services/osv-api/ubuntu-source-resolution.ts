@@ -18,7 +18,9 @@ export function ubuntuMappingRelease({ ecosystem }: PackageLookup): string | und
   );
   if (!match) return undefined;
   const [, variant, release] = match;
-  if (variant === 'Pro' || variant === 'LTS') return undefined;
+  const lowerVariant = variant?.toLowerCase();
+  if (lowerVariant === 'pro' || lowerVariant === 'lts' || lowerVariant === 'ubuntu')
+    return undefined;
   return `Ubuntu:${release}`;
 }
 
