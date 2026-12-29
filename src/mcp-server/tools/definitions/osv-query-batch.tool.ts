@@ -17,6 +17,7 @@ import {
   escapeAdvisoryInline,
   renderAdvisoryIds,
 } from '@/mcp-server/tools/render-escape.js';
+import { toDepsDevTarget } from '@/services/deps-dev/deps-dev-normalizer.js';
 import { getDepsDevService } from '@/services/deps-dev/deps-dev-service.js';
 import {
   type BatchPageOperation,
@@ -33,7 +34,9 @@ import {
   type ReleaseVerification,
   ReleaseVerificationSchema,
   UNVERIFIED_ECOSYSTEM_SUFFIX,
+  UNVERIFIED_GIT_TAG,
   UnverifiedEcosystemSuffixField,
+  UnverifiedGitTagField,
   VERSION_ORDERING_UNAVAILABLE,
   VersionOrderingUnavailableField,
 } from '../inconclusive-result.js';
@@ -299,6 +302,7 @@ const PerPackageResultSchema = z.object({
       'Ubuntu source resolution was unavailable. A result without findings is inconclusive.',
     ),
   unverifiedEcosystemSuffix: UnverifiedEcosystemSuffixField,
+  unverifiedGitTag: UnverifiedGitTagField,
   versionOrderingUnavailable: VersionOrderingUnavailableField,
   vulnerable: z.boolean().describe('True if any vulnerabilities were found. False on error.'),
   nextCursor: RowNextCursor,
@@ -379,7 +383,7 @@ const BatchFullOutput = z.object({
       cleanCount: z
         .number()
         .describe(
-          'Packages checked completely with no vulnerabilities, including Ubuntu source resolution, verified ecosystem suffix, version ordering, and deps.dev release verification when applicable.',
+          'Packages checked completely with no vulnerabilities, including Ubuntu source resolution, verified ecosystem suffix, version ordering, deps.dev (with RubyGems.org v2 fallback for platform-specific RubyGems) release verification when applicable, and excluding unverified GIT tag lookups.',
         ),
       truncatedCount: z
         .number()
@@ -393,7 +397,7 @@ const BatchFullOutput = z.object({
       maliciousRows: z
         .array(z.number().int().describe('Zero-based original input index.'))
         .describe(
-          'Ascending indices of vulnerable rows with at least one MAL- malicious-package finding (OpenSSF Malicious Packages); a subset of vulnerableRows, may overlap truncatedRows and inconclusive rows. An empty list does not clear truncated, errored, or inconclusive rows.',
+          'Ascending indices of vulnerable rows with at least one MAL- malicious-package finding (OpenSSF Malicious Packages); a subset of vulnerableRows, may overlap truncatedRows and inconclusive rows. An empty list does not clear truncated, errored, or inconclusive rows, and does not rule out malware: compromised releases recorded only under GHSA or PYSEC IDs do not appear here, so still read the advisory summaries of vulnerable rows.',
         ),
       knownExploitedRows: z
         .array(z.number().int().describe('Zero-based original input index.'))
@@ -425,6 +429,12 @@ const BatchFullOutput = z.object({
         .describe(
           'Zero-based original rows whose Ubuntu ecosystem suffix uses an unverified variant or variant-release stream, in the same format. These rows are never counted clean. Retrieve details at /results/<index>.',
         ),
+      unverifiedGitTagRowRanges: z
+        .string()
+        .optional()
+        .describe(
+          'Zero-based original rows whose complete 0-advisory GIT lookup could not verify the tag or repository, in the same format. These rows are never counted clean. Retrieve details at /results/<index>.',
+        ),
       versionOrderingUnavailableRowRanges: z
         .string()
         .optional()
@@ -435,13 +445,13 @@ const BatchFullOutput = z.object({
         .string()
         .optional()
         .describe(
-          "Zero-based original rows whose 0-advisory release was not found in deps.dev's public index, in the same format. These rows are never counted clean. Retrieve details at /results/<index>.",
+          "Zero-based original rows whose 0-advisory release was not found in deps.dev's public index (or RubyGems.org for platform-specific gems), in the same format. These rows are never counted clean. Retrieve details at /results/<index>.",
         ),
       deprecatedReleaseRowRanges: z
         .string()
         .optional()
         .describe(
-          'Zero-based original rows whose 0-advisory release is marked deprecated, yanked, or retracted in deps.dev, in the same format. Retrieve details at /results/<index>.',
+          'Zero-based original rows whose 0-advisory release is marked deprecated, yanked, or retracted in deps.dev (or RubyGems.org for platform-specific gems), in the same format. Retrieve details at /results/<index>.',
         ),
       totalVulns: z
         .number()
@@ -571,6 +581,7 @@ function renderBatch(result: z.infer<typeof BatchOutput>): Array<{ type: 'text';
   for (const key of [
     'sourceResolutionUnavailableRowRanges',
     'unverifiedEcosystemSuffixRowRanges',
+    'unverifiedGitTagRowRanges',
     'versionOrderingUnavailableRowRanges',
     'releaseNotFoundRowRanges',
     'deprecatedReleaseRowRanges',
@@ -677,6 +688,9 @@ function renderBatch(result: z.infer<typeof BatchOutput>): Array<{ type: 'text';
       if (row.unverifiedEcosystemSuffix) {
         lines.push(`${prefix}${outcome} ${UNVERIFIED_ECOSYSTEM_SUFFIX}`);
       }
+      if (row.unverifiedGitTag) {
+        lines.push(`${prefix}${outcome} ${UNVERIFIED_GIT_TAG}`);
+      }
       if (row.versionOrderingUnavailable) {
         lines.push(`${prefix}${outcome} ${VERSION_ORDERING_UNAVAILABLE}`);
       }
@@ -695,7 +709,7 @@ function renderBatch(result: z.infer<typeof BatchOutput>): Array<{ type: 'text';
 export function createOsvQueryBatch(serveOverCap: boolean) {
   const maxSubmitted = serveOverCap ? BATCH_SUBMISSION_LIMIT : BATCH_PROCESS_LIMIT;
   return tool('osv_query_batch', {
-    description: `Query vulnerabilities for multiple packages in one call — the primary tool for dependency audits, SBOM scanning, and lockfile triage. Submit up to ${maxSubmitted} mixed {name, ecosystem, version} tuples and {purl, version?} identifiers, with exactly one embedded or separate version per PURL. Release-qualified Ubuntu tuples (including early releases, Pro, LTS, and named variants) and Ubuntu PURLs with a distro qualifier (numeric, codename, or variant stream) resolve binary names to source packages; syntactically valid unverified variants or unpopulated variant-release streams still query OSV but mark coverage inconclusive. Complete 0-advisory non-errored rows in bare npm, PyPI, Maven, Go (excluding stdlib/toolchain), crates.io, NuGet, or RubyGems also include deps.dev release verification (release, summary.releaseNotFoundRowRanges, summary.deprecatedReleaseRowRanges); release.status "not_found" excludes a row from cleanCount. The first ${BATCH_PROCESS_LIMIT} entries are processed. Follow summary.nextInputOffset to submit the remaining slice. Pass a row's nextCursor as cursor to osv_query_package with that row's identifier. Each entry in the response corresponds positionally to the input. Summary highlights rows with MAL- malicious-package findings in summary.maliciousRows (MAL- records carry no severity — remove the package and treat the host as compromised rather than upgrade) and rows with CISA Known Exploited Vulnerabilities matches in summary.knownExploitedRows (per-finding knownExploited across id, aliases, and upstream; absence from CISA KEV does not mean unexploited; knownExploitedCatalogUnavailable is set without failing OSV results if the catalog could not be loaded). Each finding also includes CVE aliases for chaining to nist-nvd-mcp-server for CVSS scoring and full NVD metadata. Large replies retain the complete summary. For overflow, repeat the original packages array with page: overflow.page. Continue the same path with offset: page.nextOffset and revision: page.revision until nextOffset is null. Retrieve each entries[].deferred.path separately at offset zero without a revision. Do not pass the output page object as input. /results/17 selects original input row 17, even when earlier rows failed. Pages are fresh lookups and do not recompute the initial summary; restart a changed node without a revision. Transmission overflow and upstream truncated are separate; neither confirms clean.`,
+    description: `Query vulnerabilities for multiple packages in one call — the primary tool for dependency audits, SBOM scanning, and lockfile triage. Submit up to ${maxSubmitted} mixed {name, ecosystem, version} tuples and {purl, version?} identifiers, with exactly one embedded or separate version per PURL. pkg:github/<owner>/<repo> PURLs resolve to https://github.com/<owner>/<repo> in ecosystem GIT while preserving owner/repo casing; mixed-case GIT URLs query both preserved-path and lowercased spellings (scheme, host, and trailing .GIT normalize automatically), and full 40/64-hex Git commit hashes fail that row before I/O (call osv_query_commit instead). Release-qualified Ubuntu tuples (including early releases, Pro, LTS, and named variants) and Ubuntu PURLs with a distro qualifier (numeric, codename, or variant stream, including Canonical slash-form qualifiers such as esm-infra/xenial or fips-updates/jammy with literal / or %2F) resolve binary names to source packages; syntactically valid unverified variants or unpopulated variant-release streams still query OSV but mark coverage inconclusive. Complete 0-advisory non-errored rows in bare npm, PyPI, Maven, Go (excluding stdlib/toolchain; pkg:golang/ #subpath PURLs verify the Go module path), crates.io, NuGet, or RubyGems (platform-specific RubyGems absent from deps.dev fall back to RubyGems.org v2 ?platform=, bounded per batch to <=20 uncached GETs at concurrency <=4 with HTTP 429 degrading to unchecked) also include deps.dev release verification (release, summary.releaseNotFoundRowRanges, summary.deprecatedReleaseRowRanges); release.status "not_found" excludes a row from cleanCount. Complete 0-advisory non-errored GIT rows set unverifiedGitTag (summary.unverifiedGitTagRowRanges) and are excluded from cleanCount because OSV returns empty identically for unaffected tags, unknown tags, and unindexed repos. The first ${BATCH_PROCESS_LIMIT} entries are processed. Follow summary.nextInputOffset to submit the remaining slice. Pass a row's nextCursor as cursor to osv_query_package with that row's identifier. Each entry in the response corresponds positionally to the input. Summary highlights rows with MAL- malicious-package findings in summary.maliciousRows (MAL- records carry no severity — remove the package and treat the host as compromised rather than upgrade; compromised releases recorded only under GHSA or PYSEC IDs do not appear in summary.maliciousRows, so an empty list does not rule out malware and vulnerable rows' advisory summaries must still be read) and rows with CISA Known Exploited Vulnerabilities matches in summary.knownExploitedRows (per-finding knownExploited across id, aliases, and upstream; absence from CISA KEV does not mean unexploited; knownExploitedCatalogUnavailable is set without failing OSV results if the catalog could not be loaded). Each finding also includes CVE aliases for chaining to nist-nvd-mcp-server for CVSS scoring and full NVD metadata. Large replies retain the complete summary. For overflow, repeat the original packages array with page: overflow.page. Continue the same path with offset: page.nextOffset and revision: page.revision until nextOffset is null. Retrieve each entries[].deferred.path separately at offset zero without a revision. Do not pass the output page object as input. /results/17 selects original input row 17, even when earlier rows failed. Pages are fresh lookups and do not recompute the initial summary; restart a changed node without a revision. Transmission overflow and upstream truncated are separate; neither confirms clean.`,
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
     input: z.object({
@@ -709,7 +723,7 @@ export function createOsvQueryBatch(serveOverCap: boolean) {
         .superRefine(validateBatchRows)
         .overwrite(stripBatchRowExtras)
         .describe(
-          'Packages to audit. Release-qualified Ubuntu tuples (including early releases, Pro, LTS, and named variants) and Ubuntu PURLs with a distro qualifier (numeric, codename, or variant stream) resolve binaries to source packages. One entry per dependency. Positional: result[i] corresponds to packages[i].',
+          'Packages to audit. Release-qualified Ubuntu tuples (including early releases, Pro, LTS, and named variants) and Ubuntu PURLs with a distro qualifier (numeric, codename, or variant stream, including Canonical slash-form qualifiers such as esm-infra/xenial or fips-updates/jammy with literal / or %2F) resolve binaries to source packages. One entry per dependency. Positional: result[i] corresponds to packages[i].',
         ),
     }),
     // OSV's own querybatch body names this list `queries`.
@@ -771,6 +785,7 @@ export function createOsvQueryBatch(serveOverCap: boolean) {
       type RawBatchRow = Awaited<ReturnType<typeof service.queryBatch>>[number];
       const isReleaseEligible = (r: RawBatchRow) =>
         r.error === null && !r.truncated && r.vulns.length === 0;
+      const isUnverifiedGitTag = (r: RawBatchRow) => r.ecosystem === 'GIT' && isReleaseEligible(r);
       const project = (r: RawBatchRow, release?: ReleaseVerification) => ({
         name: r.name,
         ecosystem: r.ecosystem,
@@ -783,6 +798,7 @@ export function createOsvQueryBatch(serveOverCap: boolean) {
         ...(r.unverifiedEcosystemSuffix === undefined
           ? {}
           : { unverifiedEcosystemSuffix: r.unverifiedEcosystemSuffix }),
+        ...(isUnverifiedGitTag(r) ? { unverifiedGitTag: true as const } : {}),
         ...(r.versionOrderingUnavailable === undefined
           ? {}
           : { versionOrderingUnavailable: r.versionOrderingUnavailable }),
@@ -805,12 +821,7 @@ export function createOsvQueryBatch(serveOverCap: boolean) {
         return row;
       };
       const verifyRowRelease = (row: RawBatchRow) =>
-        isReleaseEligible(row)
-          ? depsDev.verifyRelease(
-              { ecosystem: row.ecosystem, name: row.name, version: row.version },
-              ctx,
-            )
-          : undefined;
+        isReleaseEligible(row) ? depsDev.verifyRelease(toDepsDevTarget(row), ctx) : undefined;
       if (input.page?.path === '/results') {
         const operation: BatchPageOperation = {
           deadline: startQueryDeadline(ctx),
@@ -896,11 +907,7 @@ export function createOsvQueryBatch(serveOverCap: boolean) {
       const releases = new Map<number, ReleaseVerification>();
       if (eligible.length > 0) {
         const verified = await depsDev.verifyBatch(
-          eligible.map(({ row }) => ({
-            ecosystem: row.ecosystem,
-            name: row.name,
-            version: row.version,
-          })),
+          eligible.map(({ row }) => toDepsDevTarget(row)),
           ctx,
         );
         for (const [position, { index }] of eligible.entries()) {
@@ -927,6 +934,7 @@ export function createOsvQueryBatch(serveOverCap: boolean) {
         (row) => row.sourceResolutionUnavailable === true,
       );
       const unverifiedRanges = rowRanges(results, (row) => row.unverifiedEcosystemSuffix === true);
+      const unverifiedGitTagRanges = rowRanges(results, (row) => row.unverifiedGitTag === true);
       const unorderedRanges = rowRanges(results, (row) => row.versionOrderingUnavailable === true);
       const releaseNotFoundRanges = rowRanges(
         results,
@@ -966,6 +974,9 @@ export function createOsvQueryBatch(serveOverCap: boolean) {
         ...(unverifiedRanges === undefined
           ? {}
           : { unverifiedEcosystemSuffixRowRanges: unverifiedRanges }),
+        ...(unverifiedGitTagRanges === undefined
+          ? {}
+          : { unverifiedGitTagRowRanges: unverifiedGitTagRanges }),
         ...(unorderedRanges === undefined
           ? {}
           : { versionOrderingUnavailableRowRanges: unorderedRanges }),

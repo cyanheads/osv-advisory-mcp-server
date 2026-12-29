@@ -12,6 +12,7 @@ import {
   renderAdvisoryIds,
   renderCallerNotice,
 } from '@/mcp-server/tools/render-escape.js';
+import { toDepsDevTarget } from '@/services/deps-dev/deps-dev-normalizer.js';
 import { getDepsDevService } from '@/services/deps-dev/deps-dev-service.js';
 import type { OsvPackageVulnerability } from '@/services/osv-api/osv-api-service.js';
 import {
@@ -34,7 +35,9 @@ import {
   RELEASE_NOT_FOUND,
   ReleaseVerificationSchema,
   UNVERIFIED_ECOSYSTEM_SUFFIX,
+  UNVERIFIED_GIT_TAG,
   UnverifiedEcosystemSuffixField,
+  UnverifiedGitTagField,
   VERSION_ORDERING_UNAVAILABLE,
   VersionOrderingUnavailableField,
 } from '../inconclusive-result.js';
@@ -231,7 +234,7 @@ const PackageFullOutput = z.object({
   vulns: z
     .array(PackageAdvisorySchema.describe('One vulnerability record.'))
     .describe(
-      'Matching advisories. Only a complete initial exact lookup with verified ecosystem suffix, available source resolution and version ordering, and release.status !== "not_found" can clear a pin. An empty terminal resume confirms exhaustion of the continuation.',
+      'Matching advisories. Only a complete initial exact lookup with verified ecosystem suffix, available source resolution and version ordering, release.status !== "not_found", and no unverifiedGitTag flag can clear a pin. An empty terminal resume confirms exhaustion of the continuation.',
     ),
   truncated: z
     .boolean()
@@ -255,6 +258,7 @@ const PackageFullOutput = z.object({
         .optional()
         .describe('The Ubuntu mapping was unavailable and only the supplied name was queried.'),
       unverifiedEcosystemSuffix: UnverifiedEcosystemSuffixField,
+      unverifiedGitTag: UnverifiedGitTagField,
       versionOrderingUnavailable: VersionOrderingUnavailableField,
       vulnCount: z
         .number()
@@ -309,6 +313,7 @@ function renderPackage(
   }
   if (queryMeta.sourceResolutionUnavailable) lines.push(SOURCE_RESOLUTION_UNAVAILABLE);
   if (queryMeta.unverifiedEcosystemSuffix) lines.push(UNVERIFIED_ECOSYSTEM_SUFFIX);
+  if (queryMeta.unverifiedGitTag) lines.push(UNVERIFIED_GIT_TAG);
   if (queryMeta.versionOrderingUnavailable) lines.push(VERSION_ORDERING_UNAVAILABLE);
   if (result.knownExploitedCatalogUnavailable) lines.push(KNOWN_EXPLOITED_CATALOG_UNAVAILABLE);
   if (result.release !== undefined) {
@@ -417,7 +422,7 @@ const PackagePageInput = PageInput.extend({
 
 export const osvQueryPackage = tool('osv_query_package', {
   description:
-    'Query an exact version by {name, ecosystem, version} or {purl, version?} with one embedded or separate version. To monitor advisories across versions, set all_versions: true and omit both versions. Ubuntu, Debian and Alpine then require a release in the ecosystem suffix or PURL distro. Package-wide results cannot establish installed-version exposure. Check withdrawn on missing IDs with osv_get_vulnerability. Ubuntu binary names resolve to source packages for release-qualified Ubuntu ecosystems (tuples and Ubuntu PURLs with a numeric, codename, or variant-stream distro qualifier), including early releases such as Ubuntu:6.06:LTS, Pro, LTS, and named variants such as Ubuntu:Pro:FIPS-updates:22.04:LTS. Recognized Ubuntu Pro and named variant suffixes complete :LTS for LTS releases, and named variants are verified per release; syntactically valid unverified variants or unpopulated variant-release streams still query OSV but mark coverage inconclusive. Returns all matching OSV advisories with severity (CVSS vectors), CVE aliases, inline CISA Known Exploited Vulnerabilities matches (knownExploited across id, aliases, and upstream; absence from CISA KEV does not mean unexploited; knownExploitedCatalogUnavailable is set without failing OSV results if the catalog could not be loaded), affected version ranges, and the fixed versions listed for the queried package. On complete initial exact lookups with zero advisories in bare npm, PyPI, Maven, Go (excluding stdlib/toolchain), crates.io, NuGet, or RubyGems, also checks deps.dev and returns release (status, publishedAt, deprecated, deprecatedReason); release.status "not_found" marks the lookup inconclusive rather than clean. Find canonical ecosystem names and the Alpine release format in osv_list_ecosystems. Known base names are case-insensitive. Recognized tuple suffix aliases resolve to their release or variant, such as Ubuntu:jammy to Ubuntu:22.04:LTS. Bases such as npm, PyPI, and crates.io take no suffix. For overflow, repeat the original input with page: overflow.page. Continue the same path with offset: page.nextOffset and revision: page.revision until nextOffset is null. Retrieve each entries[].deferred.path separately at offset zero without a revision. Do not pass the output page object as input. Set page.advisoryId to an announced ID to fetch its fields with fixes and severity for the queried package; retain advisoryId on subsequent pages. Pages are fresh lookups; restart a changed node without a revision. Transmission overflow and upstream truncated are separate; neither confirms clean.',
+    'Query an exact version by {name, ecosystem, version} or {purl, version?} with one embedded or separate version. To monitor advisories across versions, set all_versions: true and omit both versions. Ubuntu, Debian and Alpine then require a release in the ecosystem suffix or PURL distro. Package-wide results cannot establish installed-version exposure. Check withdrawn on missing IDs with osv_get_vulnerability. pkg:github/<owner>/<repo> PURLs resolve to https://github.com/<owner>/<repo> in ecosystem GIT while preserving owner/repo casing; mixed-case GIT URLs query both preserved-path and lowercased spellings (scheme, host, and trailing .GIT normalize automatically), and full 40/64-hex Git commit hashes are refused on GIT lookups (call osv_query_commit instead). Ubuntu binary names resolve to source packages for release-qualified Ubuntu ecosystems (tuples and Ubuntu PURLs with a numeric, codename, or variant-stream distro qualifier, including Canonical slash-form qualifiers such as esm-infra/xenial or fips-updates/jammy with literal / or %2F), including early releases such as Ubuntu:6.06:LTS, Pro, LTS, and named variants such as Ubuntu:Pro:FIPS-updates:22.04:LTS. Recognized Ubuntu Pro and named variant suffixes complete :LTS for LTS releases, and named variants are verified per release; syntactically valid unverified variants or unpopulated variant-release streams still query OSV but mark coverage inconclusive. Returns all matching OSV advisories with severity (CVSS vectors), CVE aliases, inline CISA Known Exploited Vulnerabilities matches (knownExploited across id, aliases, and upstream; absence from CISA KEV does not mean unexploited; knownExploitedCatalogUnavailable is set without failing OSV results if the catalog could not be loaded), affected version ranges, and the fixed versions listed for the queried package. On complete initial exact lookups with zero advisories in bare npm, PyPI, Maven, Go (excluding stdlib/toolchain; pkg:golang/ #subpath PURLs verify the Go module path), crates.io, NuGet, or RubyGems (platform-specific RubyGems absent from deps.dev fall back to RubyGems.org v2 ?platform=), also checks deps.dev and returns release (status, publishedAt, deprecated, deprecatedReason); release.status "not_found" marks the lookup inconclusive rather than clean. On complete initial exact GIT lookups with zero advisories, sets queryMeta.unverifiedGitTag because OSV returns empty identically for unaffected tags, unknown tags, and unindexed repos, marking coverage inconclusive rather than clean. Find canonical ecosystem names and the Alpine release format in osv_list_ecosystems. Known base names are case-insensitive. Recognized tuple suffix aliases resolve to their release or variant, such as Ubuntu:jammy to Ubuntu:22.04:LTS. Bases such as npm, PyPI, and crates.io take no suffix. For overflow, repeat the original input with page: overflow.page. Continue the same path with offset: page.nextOffset and revision: page.revision until nextOffset is null. Retrieve each entries[].deferred.path separately at offset zero without a revision. Do not pass the output page object as input. Set page.advisoryId to an announced ID to fetch its fields with fixes and severity for the queried package; retain advisoryId on subsequent pages. Pages are fresh lookups; restart a changed node without a revision. Transmission overflow and upstream truncated are separate; neither confirms clean.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z
@@ -499,7 +504,7 @@ export const osvQueryPackage = tool('osv_query_package', {
     {
       reason: 'invalid_version',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The version is a constraint or is not a valid exact version for its ecosystem.',
+      when: 'The version is a constraint, a full Git commit hash on a GIT lookup, or is not a valid exact version for its ecosystem.',
       recovery:
         'Pass the exact resolved version from the lockfile, such as 4.17.20, not a range or constraint.',
       thrownBy: 'service',
@@ -659,13 +664,12 @@ export const osvQueryPackage = tool('osv_query_package', {
       truncated: result.truncated,
     });
 
+    const completeInitialEmpty =
+      request.cursor === undefined && !result.truncated && result.vulns.length === 0;
     const release =
-      request.cursor === undefined &&
-      input.version !== null &&
-      !result.truncated &&
-      result.vulns.length === 0
+      completeInitialEmpty && input.version !== null
         ? await getDepsDevService().verifyRelease(
-            { ecosystem: input.ecosystem, name: input.name, version: input.version },
+            toDepsDevTarget({ ...input, version: input.version }),
             ctx,
           )
         : undefined;
@@ -673,7 +677,15 @@ export const osvQueryPackage = tool('osv_query_package', {
     const enrichment: { notice?: string; effectiveQuery?: string } = {};
     const exhausted =
       request.cursor !== undefined && !result.truncated && result.vulns.length === 0;
-    const coverage = { ...result, ...(release === undefined ? {} : { release }) };
+    const unverifiedGitTag =
+      completeInitialEmpty && input.version !== null && input.ecosystem === 'GIT'
+        ? (true as const)
+        : undefined;
+    const coverage = {
+      ...result,
+      ...(release === undefined ? {} : { release }),
+      ...(unverifiedGitTag === undefined ? {} : { unverifiedGitTag }),
+    };
     if (input.version === null) {
       enrichment.notice = scopeNotice(
         null,
@@ -711,6 +723,7 @@ export const osvQueryPackage = tool('osv_query_package', {
           ? { sourceResolutionUnavailable: true as const }
           : {}),
         ...(result.unverifiedEcosystemSuffix ? { unverifiedEcosystemSuffix: true as const } : {}),
+        ...(unverifiedGitTag ? { unverifiedGitTag } : {}),
         ...(result.versionOrderingUnavailable ? { versionOrderingUnavailable: true as const } : {}),
         vulnCount: result.vulns.length,
         distinctVulnCount: groups.distinctCount,

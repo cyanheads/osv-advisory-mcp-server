@@ -7,12 +7,14 @@ import { readdirSync } from 'node:fs';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { gitTargetNames, normalizeGitWireUrl } from '@/services/osv-api/git-url.js';
 import {
   NOT_FOUND_ALIAS_PREFIX,
   OsvApiService,
   parseNotFoundAliases,
 } from '@/services/osv-api/osv-api-service.js';
-import { resolvePackage } from '@/services/osv-api/package-identifier.js';
+import { packageBody, resolvePackage } from '@/services/osv-api/package-identifier.js';
+import { encodeQueryCursor, encodeSourceCursor } from '@/services/osv-api/query-cursor.js';
 import type { RawOsvVulnerability } from '@/services/osv-api/types.js';
 import { defaultCisaKevResponse, loadOsvRecord, stubOsvApi } from '../helpers/osv-fixtures.js';
 
@@ -2319,5 +2321,569 @@ describe('OsvApiService RUSTSEC informational kind (#70)', () => {
     const record = lookup.vulnerability;
     expect(record).not.toHaveProperty('informational');
     expect(record.affected[0]!.database_specific).toMatchObject({ informational: 'unmaintained' });
+  });
+});
+
+describe('GIT repository URL case handling (#106)', () => {
+  it.each([
+    [
+      'https://github.com/curl/curl',
+      'https://github.com/curl/curl',
+      ['https://github.com/curl/curl'],
+    ],
+    [
+      'HTTPS://GitHub.com/curl/curl',
+      'https://github.com/curl/curl',
+      ['https://github.com/curl/curl'],
+    ],
+    [
+      'https://github.com/curl/curl.GIT',
+      'https://github.com/curl/curl.git',
+      ['https://github.com/curl/curl.git'],
+    ],
+    [
+      'https://github.com/curl/curl.Git/',
+      'https://github.com/curl/curl.git/',
+      ['https://github.com/curl/curl.git/'],
+    ],
+    [
+      'https://github.com/curl/curl.GIT///',
+      'https://github.com/curl/curl.git///',
+      ['https://github.com/curl/curl.git///'],
+    ],
+    [
+      'ssh://git@GitHub.com/curl/curl',
+      'ssh://git@github.com/curl/curl',
+      ['ssh://git@github.com/curl/curl'],
+    ],
+    [
+      'GIT+HTTPS://GitHub.com:443/curl/curl.GIT',
+      'git+https://github.com:443/curl/curl.git',
+      ['git+https://github.com:443/curl/curl.git'],
+    ],
+    [
+      'https://[2001:DB8::1]:8443/curl/curl.GIT',
+      'https://[2001:db8::1]:8443/curl/curl.git',
+      ['https://[2001:db8::1]:8443/curl/curl.git'],
+    ],
+    ['GitHub.com/curl/curl', 'github.com/curl/curl', ['github.com/curl/curl']],
+    [
+      'GitHub.com:443/curl/curl.GIT',
+      'github.com:443/curl/curl.git',
+      ['github.com:443/curl/curl.git'],
+    ],
+    [
+      'git@GitHub.com:curl/curl.GIT',
+      'git@github.com:curl/curl.git',
+      ['git@github.com:curl/curl.git'],
+    ],
+    [
+      'git@GitHub.com:Org/Repo',
+      'git@github.com:Org/Repo',
+      ['git@github.com:Org/Repo', 'git@github.com:org/repo'],
+    ],
+    [
+      'git@[2001:DB8::1]:Org/Repo.GIT',
+      'git@[2001:db8::1]:Org/Repo.git',
+      ['git@[2001:db8::1]:Org/Repo.git', 'git@[2001:db8::1]:org/repo.git'],
+    ],
+    [
+      'HTTPS://GitHub.com/HDFGroup/hdf5',
+      'https://github.com/HDFGroup/hdf5',
+      ['https://github.com/HDFGroup/hdf5', 'https://github.com/hdfgroup/hdf5'],
+    ],
+    [
+      'HTTPS://GitHub.com/HDFGroup/hdf5.GIT/',
+      'https://github.com/HDFGroup/hdf5.git/',
+      ['https://github.com/HDFGroup/hdf5.git/', 'https://github.com/hdfgroup/hdf5.git/'],
+    ],
+    [
+      'https://github.com/ImageMagick/ImageMagick',
+      'https://github.com/ImageMagick/ImageMagick',
+      ['https://github.com/ImageMagick/ImageMagick', 'https://github.com/imagemagick/imagemagick'],
+    ],
+    [
+      'GitLab.GNOME.org/GNOME/libxml2.GIT?ref=main#Top',
+      'gitlab.gnome.org/GNOME/libxml2.git?ref=main#Top',
+      [
+        'gitlab.gnome.org/GNOME/libxml2.git?ref=main#Top',
+        'gitlab.gnome.org/gnome/libxml2.git?ref=main#top',
+      ],
+    ],
+    ['HDFGroup/hdf5', 'HDFGroup/hdf5', ['HDFGroup/hdf5', 'hdfgroup/hdf5']],
+    ['FOO:Bar', 'FOO:Bar', ['FOO:Bar', 'foo:bar']],
+    ['https://example.GIT/', 'https://example.git/', ['https://example.git/']],
+  ])('normalizes GIT wire URL %s -> %s with targets %j', (input, expectedWire, expectedTargets) => {
+    expect(normalizeGitWireUrl(input)).toBe(expectedWire);
+    expect(gitTargetNames(input)).toEqual(expectedTargets);
+  });
+
+  const makeGitRecord = (id: string, repo: string, pkg?: { name: string; ecosystem: string }) => ({
+    id,
+    summary: `Advisory ${id}`,
+    severity: [{ type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N' }],
+    affected: [
+      {
+        ...(pkg ? { package: pkg } : {}),
+        ranges: [{ type: 'GIT' as const, repo, events: [{ introduced: '0' }] }],
+      },
+    ],
+  });
+
+  it('characterizes lowercase GIT queries: byte-identical wire body, single query, v1 cursor, v2 rejected', async () => {
+    const sent: unknown[] = [];
+    const curlRecord = makeGitRecord('CURL-CVE-2024-0853', 'https://github.com/curl/curl.git');
+    let call = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        if (new URL(String(url)).hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+        sent.push(JSON.parse(String(init?.body)));
+        call++;
+        if (call === 1) return Response.json({ vulns: [curlRecord], next_page_token: 'p2' });
+        return Response.json({});
+      }),
+    );
+    const service = new OsvApiService({ timeoutMs: 5000, maxQueryPages: 1 });
+    const pkg = resolvePackage({
+      name: 'https://github.com/curl/curl',
+      ecosystem: 'GIT',
+      version: '8.5.0',
+    });
+    const first = await service.queryPackage(
+      pkg.name,
+      pkg.ecosystem,
+      pkg.version,
+      createMockContext(),
+      pkg,
+    );
+    expect(first.invalid).toBe(false);
+    if (first.invalid) return;
+    expect(first.vulns.map((v) => v.id)).toEqual(['CURL-CVE-2024-0853']);
+    expect(first.truncated).toBe(true);
+    expect(first.nextCursor).toBeTypeOf('string');
+    expect(first).not.toHaveProperty('sourceNames');
+    expect(first).not.toHaveProperty('sourceResolutionUnavailable');
+    expect(sent).toEqual([
+      { package: { name: 'https://github.com/curl/curl', ecosystem: 'GIT' }, version: '8.5.0' },
+    ]);
+
+    const second = await service.queryPackage(
+      pkg.name,
+      pkg.ecosystem,
+      pkg.version,
+      createMockContext(),
+      pkg,
+      first.nextCursor,
+    );
+    expect(second.invalid).toBe(false);
+    if (second.invalid) return;
+    expect(second.truncated).toBe(false);
+    expect(sent[1]).toEqual({
+      package: { name: 'https://github.com/curl/curl', ecosystem: 'GIT' },
+      version: '8.5.0',
+      page_token: 'p2',
+    });
+
+    const forgedV2 = encodeSourceCursor(packageBody(pkg), [
+      { name: 'https://github.com/curl/curl' },
+    ]);
+    await expect(
+      service.queryPackage(
+        pkg.name,
+        pkg.ecosystem,
+        pkg.version,
+        createMockContext(),
+        pkg,
+        forgedV2,
+      ),
+    ).rejects.toMatchObject({ data: { reason: 'invalid_cursor' } });
+    await expect(
+      service.getPackageVulnerability('CURL-CVE-2024-0853', pkg, createMockContext(), forgedV2),
+    ).rejects.toMatchObject({ data: { reason: 'invalid_cursor' } });
+    expect(sent).toHaveLength(2);
+  });
+
+  it('lowercases scheme, host, and trailing .GIT into a single query when path is lowercase and resumes v1 cursors', async () => {
+    const cases = [
+      ['HTTPS://GitHub.com/curl/curl', 'https://github.com/curl/curl'],
+      ['https://github.com/curl/curl.GIT', 'https://github.com/curl/curl.git'],
+      ['https://github.com/curl/curl.Git/', 'https://github.com/curl/curl.git/'],
+      ['ssh://git@GitHub.com/curl/curl', 'ssh://git@github.com/curl/curl'],
+      ['GitHub.com/curl/curl', 'github.com/curl/curl'],
+      ['git@GitHub.com:curl/curl.GIT', 'git@github.com:curl/curl.git'],
+    ] as const;
+
+    for (const [inputName, expectedWireName] of cases) {
+      const sent: unknown[] = [];
+      let call = 0;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string | URL, init?: RequestInit) => {
+          if (new URL(String(url)).hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+          sent.push(JSON.parse(String(init?.body)));
+          call++;
+          return call === 1
+            ? Response.json({
+                vulns: [makeGitRecord('CURL-1', expectedWireName)],
+                next_page_token: 'next-1',
+              })
+            : Response.json({ vulns: [makeGitRecord('CURL-2', expectedWireName)] });
+        }),
+      );
+      const service = new OsvApiService({ timeoutMs: 5000, maxQueryPages: 1 });
+      const pkg = resolvePackage({ name: inputName, ecosystem: 'GIT', version: '8.5.0' });
+      const first = await service.queryPackage(
+        pkg.name,
+        pkg.ecosystem,
+        pkg.version,
+        createMockContext(),
+        pkg,
+      );
+      expect(first.invalid).toBe(false);
+      if (first.invalid) return;
+      expect(first.vulns.map((v) => v.id)).toEqual(['CURL-1']);
+      expect(first.truncated).toBe(true);
+      expect(first).not.toHaveProperty('sourceNames');
+      expect(sent).toEqual([
+        { package: { name: expectedWireName, ecosystem: 'GIT' }, version: '8.5.0' },
+      ]);
+
+      const resumed = await service.queryPackage(
+        pkg.name,
+        pkg.ecosystem,
+        pkg.version,
+        createMockContext(),
+        pkg,
+        first.nextCursor,
+      );
+      expect(resumed.invalid).toBe(false);
+      if (resumed.invalid) return;
+      expect(resumed.truncated).toBe(false);
+      expect(resumed.vulns.map((v) => v.id)).toEqual(['CURL-2']);
+      expect(sent[1]).toEqual({
+        package: { name: expectedWireName, ecosystem: 'GIT' },
+        version: '8.5.0',
+        page_token: 'next-1',
+      });
+
+      const forgedV2 = encodeSourceCursor(packageBody(pkg), [{ name: expectedWireName }]);
+      await expect(
+        service.getPackageVulnerability('CURL-1', pkg, createMockContext(), forgedV2),
+      ).rejects.toMatchObject({ data: { reason: 'invalid_cursor' } });
+    }
+  });
+
+  it('queries both host-normalized and lowercased spellings for mixed-case GIT paths, merging and deduplicating in order', async () => {
+    const sent: Array<{ package: { name: string; ecosystem: string }; version?: string }> = [];
+    const mixedOnly = makeGitRecord('OSV-2023-104', 'https://github.com/HDFGroup/hdf5');
+    const shared = makeGitRecord('CVE-SHARED-1', 'https://github.com/HDFGroup/hdf5');
+    const lowerOnly = makeGitRecord('CVE-2024-29157', 'https://github.com/hdfgroup/hdf5');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        if (new URL(String(url)).hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+        const body = JSON.parse(String(init?.body)) as {
+          package: { name: string; ecosystem: string };
+          version?: string;
+        };
+        sent.push(body);
+        if (body.package.name === 'https://github.com/HDFGroup/hdf5') {
+          return Response.json({ vulns: [mixedOnly, shared] });
+        }
+        if (body.package.name === 'https://github.com/hdfgroup/hdf5') {
+          return Response.json({ vulns: [shared, lowerOnly] });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const service = new OsvApiService({ timeoutMs: 5000 });
+    const exactPkg = resolvePackage({
+      name: 'HTTPS://GitHub.com/HDFGroup/hdf5',
+      ecosystem: 'GIT',
+      version: '1.14.3',
+    });
+    const exact = await service.queryPackage(
+      exactPkg.name,
+      exactPkg.ecosystem,
+      exactPkg.version,
+      createMockContext(),
+      exactPkg,
+    );
+    expect(exact.invalid).toBe(false);
+    if (exact.invalid) return;
+    expect(exact.vulns.map((v) => v.id)).toEqual([
+      'OSV-2023-104',
+      'CVE-SHARED-1',
+      'CVE-2024-29157',
+    ]);
+    expect(exact.truncated).toBe(false);
+    expect(exact).not.toHaveProperty('sourceNames');
+    expect(exact).not.toHaveProperty('sourceResolutionUnavailable');
+    expect(sent).toEqual([
+      {
+        package: { name: 'https://github.com/HDFGroup/hdf5', ecosystem: 'GIT' },
+        version: '1.14.3',
+      },
+      {
+        package: { name: 'https://github.com/hdfgroup/hdf5', ecosystem: 'GIT' },
+        version: '1.14.3',
+      },
+    ]);
+
+    sent.length = 0;
+    const widePkg = resolvePackage({
+      name: 'https://github.com/HDFGroup/hdf5',
+      ecosystem: 'GIT',
+      version: null,
+    });
+    const wide = await service.queryPackage(
+      widePkg.name,
+      widePkg.ecosystem,
+      null,
+      createMockContext(),
+      widePkg,
+    );
+    expect(wide.invalid).toBe(false);
+    if (wide.invalid) return;
+    expect(wide.vulns.map((v) => v.id)).toEqual(['OSV-2023-104', 'CVE-SHARED-1', 'CVE-2024-29157']);
+    expect(sent).toEqual([
+      { package: { name: 'https://github.com/HDFGroup/hdf5', ecosystem: 'GIT' } },
+      { package: { name: 'https://github.com/hdfgroup/hdf5', ecosystem: 'GIT' } },
+    ]);
+  });
+
+  it('fails the query when either mixed-case GIT target fails', async () => {
+    const sent: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        if (new URL(String(url)).hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+        const body = JSON.parse(String(init?.body)) as { package: { name: string } };
+        sent.push(body.package.name);
+        if (body.package.name === 'https://github.com/HDFGroup/hdf5') {
+          return Response.json({
+            vulns: [makeGitRecord('OSV-2023-104', 'https://github.com/HDFGroup/hdf5')],
+          });
+        }
+        return Response.json({ code: 13, message: 'internal' }, { status: 500 });
+      }),
+    );
+    vi.useFakeTimers();
+    try {
+      const service = new OsvApiService({ timeoutMs: 5000 });
+      const pending = service.queryPackage(
+        'https://github.com/HDFGroup/hdf5',
+        'GIT',
+        '1.14.3',
+        createMockContext(),
+      );
+      const handled = pending.catch((error) => error);
+      await vi.runAllTimersAsync();
+      const error = await handled;
+      expect(error).toMatchObject({ code: JsonRpcErrorCode.ServiceUnavailable });
+      expect(sent[0]).toBe('https://github.com/HDFGroup/hdf5');
+      expect(sent[1]).toBe('https://github.com/hdfgroup/hdf5');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('paginates mixed-case GIT targets with a validated v2 cursor, preserves legacy v1 cursors, and validates getPackageVulnerability cursors without extra I/O', async () => {
+    const sent: Array<{ package: { name: string }; page_token?: string }> = [];
+    const r1 = makeGitRecord('OSV-P1', 'https://github.com/HDFGroup/hdf5');
+    const r2 = makeGitRecord('OSV-P2', 'https://github.com/HDFGroup/hdf5');
+    const r3 = makeGitRecord('CVE-L1', 'https://github.com/hdfgroup/hdf5');
+    const fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const parsed = new URL(String(url));
+      if (parsed.hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+      if (parsed.pathname === '/v1/vulns/OSV-P1') return Response.json(r1);
+      const body = JSON.parse(String(init?.body)) as {
+        package: { name: string };
+        page_token?: string;
+      };
+      sent.push(body);
+      if (body.package.name === 'https://github.com/HDFGroup/hdf5') {
+        return body.page_token === undefined
+          ? Response.json({ vulns: [r1], next_page_token: 'mixed-2' })
+          : Response.json({ vulns: [r2] });
+      }
+      return Response.json({ vulns: [r3] });
+    });
+    vi.stubGlobal('fetch', fetch);
+
+    const service = new OsvApiService({ timeoutMs: 5000, maxQueryPages: 1 });
+    const pkg = resolvePackage({
+      name: 'HTTPS://GitHub.com/HDFGroup/hdf5',
+      ecosystem: 'GIT',
+      version: '1.14.3',
+    });
+
+    const p1 = await service.queryPackage(
+      pkg.name,
+      pkg.ecosystem,
+      pkg.version,
+      createMockContext(),
+      pkg,
+    );
+    expect(p1.invalid).toBe(false);
+    if (p1.invalid) return;
+    expect(p1.truncated).toBe(true);
+    expect(p1.vulns.map((v) => v.id)).toEqual(['OSV-P1']);
+    expect(p1).not.toHaveProperty('sourceNames');
+    expect(p1.nextCursor).toBeTypeOf('string');
+
+    const p2 = await service.queryPackage(
+      pkg.name,
+      pkg.ecosystem,
+      pkg.version,
+      createMockContext(),
+      pkg,
+      p1.nextCursor,
+    );
+    expect(p2.invalid).toBe(false);
+    if (p2.invalid) return;
+    expect(p2.truncated).toBe(true);
+    expect(p2.vulns.map((v) => v.id)).toEqual(['OSV-P2']);
+
+    const p3 = await service.queryPackage(
+      pkg.name,
+      pkg.ecosystem,
+      pkg.version,
+      createMockContext(),
+      pkg,
+      p2.nextCursor,
+    );
+    expect(p3.invalid).toBe(false);
+    if (p3.invalid) return;
+    expect(p3.truncated).toBe(false);
+    expect(p3.vulns.map((v) => v.id)).toEqual(['CVE-L1']);
+    expect(sent).toEqual([
+      {
+        package: { name: 'https://github.com/HDFGroup/hdf5', ecosystem: 'GIT' },
+        version: '1.14.3',
+      },
+      {
+        package: { name: 'https://github.com/HDFGroup/hdf5', ecosystem: 'GIT' },
+        version: '1.14.3',
+        page_token: 'mixed-2',
+      },
+      {
+        package: { name: 'https://github.com/hdfgroup/hdf5', ecosystem: 'GIT' },
+        version: '1.14.3',
+      },
+    ]);
+
+    // Valid v2 cursor on getPackageVulnerability succeeds with 1 GET and no sourceNames.
+    const callsBefore = fetch.mock.calls.length;
+    const detail = await service.getPackageVulnerability(
+      'OSV-P1',
+      pkg,
+      createMockContext(),
+      p1.nextCursor,
+    );
+    expect(detail.advisory?.id).toBe('OSV-P1');
+    expect(detail).not.toHaveProperty('sourceNames');
+    expect(detail).not.toHaveProperty('sourceResolutionUnavailable');
+    expect(fetch.mock.calls.length).toBe(callsBefore + 1);
+
+    // Tampered v2 cursors reject with zero I/O on both queryPackage and getPackageVulnerability.
+    const tamperedCursors = [
+      encodeSourceCursor(packageBody(pkg), [
+        { name: 'https://github.com/HDFGroup/hdf5', token: null },
+        { name: 'https://github.com/evil/repo' },
+      ]),
+      encodeSourceCursor(packageBody(pkg), [
+        { name: 'https://github.com/hdfgroup/hdf5' },
+        { name: 'https://github.com/HDFGroup/hdf5' },
+      ]),
+      encodeSourceCursor(packageBody(pkg), [{ name: 'https://github.com/HDFGroup/hdf5' }]),
+      encodeSourceCursor(
+        packageBody(pkg),
+        [
+          { name: 'https://github.com/HDFGroup/hdf5', token: null },
+          { name: 'https://github.com/hdfgroup/hdf5' },
+        ],
+        true,
+      ),
+    ];
+    const callsBeforeTampered = fetch.mock.calls.length;
+    for (const badCursor of tamperedCursors) {
+      await expect(
+        service.queryPackage(
+          pkg.name,
+          pkg.ecosystem,
+          pkg.version,
+          createMockContext(),
+          pkg,
+          badCursor,
+        ),
+      ).rejects.toMatchObject({ data: { reason: 'invalid_cursor' } });
+      await expect(
+        service.getPackageVulnerability('OSV-P1', pkg, createMockContext(), badCursor),
+      ).rejects.toMatchObject({ data: { reason: 'invalid_cursor' } });
+    }
+    expect(fetch.mock.calls.length).toBe(callsBeforeTampered);
+
+    // Legacy v1 cursor issued before #106 still resumes on the single-target path.
+    const legacyPkg = resolvePackage({
+      name: 'https://github.com/HDFGroup/hdf5',
+      ecosystem: 'GIT',
+      version: '1.14.3',
+    });
+    const legacyV1 = encodeQueryCursor(packageBody(legacyPkg), 'mixed-2');
+    const legacyResumed = await service.queryPackage(
+      legacyPkg.name,
+      legacyPkg.ecosystem,
+      legacyPkg.version,
+      createMockContext(),
+      legacyPkg,
+      legacyV1,
+    );
+    expect(legacyResumed.invalid).toBe(false);
+    if (legacyResumed.invalid) return;
+    expect(legacyResumed.truncated).toBe(false);
+    expect(legacyResumed.vulns.map((v) => v.id)).toEqual(['OSV-P2']);
+  });
+
+  it('returns truncated v2 cursor when 50s deadline expires after the first mixed-case GIT target completes', async () => {
+    vi.useFakeTimers();
+    try {
+      const r1 = makeGitRecord('OSV-2023-104', 'https://github.com/HDFGroup/hdf5');
+      let call = 0;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((url: string | URL, init?: RequestInit) => {
+          if (new URL(String(url)).hostname === 'www.cisa.gov') {
+            return Promise.resolve(defaultCisaKevResponse());
+          }
+          call++;
+          if (call === 1) return Promise.resolve(Response.json({ vulns: [r1] }));
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+              once: true,
+            });
+          });
+        }),
+      );
+      const service = new OsvApiService({ timeoutMs: 60_000 });
+      const pending = service.queryPackage(
+        'https://github.com/HDFGroup/hdf5',
+        'GIT',
+        '1.14.3',
+        createMockContext(),
+      );
+      await vi.advanceTimersByTimeAsync(50_000);
+      const result = await pending;
+      expect(result.invalid).toBe(false);
+      if (result.invalid) return;
+      expect(result.truncated).toBe(true);
+      expect(result.vulns.map((v) => v.id)).toEqual(['OSV-2023-104']);
+      expect(result.nextCursor).toBeTypeOf('string');
+      expect(result).not.toHaveProperty('sourceNames');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

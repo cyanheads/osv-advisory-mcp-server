@@ -66,6 +66,14 @@ export function defaultDepsDevResponse(url: URL, init?: RequestInit): Response {
   return new Response('unexpected deps.dev request', { status: 500 });
 }
 
+/**
+ * Default offline RubyGems.org v2 responder returning HTTP 404 when a test explicitly forces a
+ * deps.dev 404 without providing a custom RubyGems stub.
+ */
+export function defaultRubyGemsResponse(_url: URL): Response {
+  return new Response('This version could not be found.', { status: 404 });
+}
+
 /** Create an in-memory mock `DepsDevService` that marks every eligible bare target `found`. */
 export function createFoundDepsDevMock(): Pick<
   DepsDevService,
@@ -103,16 +111,47 @@ export interface QueryRequestBody {
   version: string;
 }
 
+type HostResponder = (url: URL, init?: RequestInit) => Response | Promise<Response>;
+
+interface AuxiliaryResponders {
+  cisaKev?: HostResponder;
+  depsDev?: HostResponder;
+  rubyGems?: HostResponder;
+}
+
+function stubAuxiliaryRequest(
+  parsed: URL,
+  init: RequestInit | undefined,
+  responders?: AuxiliaryResponders,
+): Promise<Response> | undefined {
+  if (parsed.hostname === 'www.cisa.gov') {
+    return Promise.resolve(
+      responders?.cisaKev ? responders.cisaKev(parsed, init) : defaultCisaKevResponse(),
+    );
+  }
+  if (parsed.hostname === 'api.deps.dev') {
+    return Promise.resolve(
+      responders?.depsDev ? responders.depsDev(parsed, init) : defaultDepsDevResponse(parsed, init),
+    );
+  }
+  if (parsed.hostname === 'rubygems.org') {
+    return Promise.resolve(
+      responders?.rubyGems ? responders.rubyGems(parsed, init) : defaultRubyGemsResponse(parsed),
+    );
+  }
+  if (parsed.pathname === '/v1experimental/ubuntu/binary-to-source') {
+    return Promise.resolve(emptyUbuntuSourceMappings(init));
+  }
+  return undefined;
+}
+
 /**
  * Serve full queries, native ID preflight and advisory GETs from `records`, stubbing deps.dev
  * as `found` and CISA KEV as empty by default; return submitted OSV package query bodies in order.
  */
 export function captureOsvQueries(
   records: RawOsvVulnerability[],
-  options?: {
-    cisaKev?: (url: URL, init?: RequestInit) => Response | Promise<Response>;
-    depsDev?: (url: URL, init?: RequestInit) => Response | Promise<Response>;
-  },
+  options?: AuxiliaryResponders,
 ): QueryRequestBody[] {
   initDepsDevService();
   const bodies: QueryRequestBody[] = [];
@@ -120,20 +159,9 @@ export function captureOsvQueries(
     'fetch',
     vi.fn((url: string | URL, init?: RequestInit) => {
       const parsed = new URL(String(url));
-      if (parsed.hostname === 'www.cisa.gov') {
-        return Promise.resolve(
-          options?.cisaKev ? options.cisaKev(parsed, init) : defaultCisaKevResponse(),
-        );
-      }
-      if (parsed.hostname === 'api.deps.dev') {
-        return Promise.resolve(
-          options?.depsDev ? options.depsDev(parsed, init) : defaultDepsDevResponse(parsed, init),
-        );
-      }
+      const auxiliary = stubAuxiliaryRequest(parsed, init, options);
+      if (auxiliary) return auxiliary;
       const path = parsed.pathname;
-      if (path === '/v1experimental/ubuntu/binary-to-source') {
-        return Promise.resolve(emptyUbuntuSourceMappings(init));
-      }
       if (path.startsWith('/v1/vulns/')) {
         const id = decodeURIComponent(path.slice('/v1/vulns/'.length));
         return Promise.resolve(Response.json(records.find((record) => record.id === id)));
@@ -161,34 +189,21 @@ export function captureOsvQueries(
  * raw advisories for subsequent GETs and stubbing deps.dev as `found` and CISA KEV as empty by
  * default. An explicit `vuln` overrides detail lookup.
  */
-export function stubOsvApi(responders: {
-  cisaKev?: (url: URL, init?: RequestInit) => Response | Promise<Response>;
-  depsDev?: (url: URL, init?: RequestInit) => Response | Promise<Response>;
-  query?: (pkg: QueriedPackage) => RawOsvVulnerability[];
-  vuln?: RawOsvVulnerability;
-}): void {
+export function stubOsvApi(
+  responders: AuxiliaryResponders & {
+    query?: (pkg: QueriedPackage) => RawOsvVulnerability[];
+    vuln?: RawOsvVulnerability;
+  },
+): void {
   initDepsDevService();
   const records = new Map<string, RawOsvVulnerability>();
   vi.stubGlobal(
     'fetch',
     vi.fn((url: string | URL, init?: RequestInit) => {
       const parsed = new URL(String(url));
-      if (parsed.hostname === 'www.cisa.gov') {
-        return Promise.resolve(
-          responders.cisaKev ? responders.cisaKev(parsed, init) : defaultCisaKevResponse(),
-        );
-      }
-      if (parsed.hostname === 'api.deps.dev') {
-        return Promise.resolve(
-          responders.depsDev
-            ? responders.depsDev(parsed, init)
-            : defaultDepsDevResponse(parsed, init),
-        );
-      }
+      const auxiliary = stubAuxiliaryRequest(parsed, init, responders);
+      if (auxiliary) return auxiliary;
       const path = parsed.pathname;
-      if (path === '/v1experimental/ubuntu/binary-to-source') {
-        return Promise.resolve(emptyUbuntuSourceMappings(init));
-      }
       if (path === '/v1/querybatch' && responders.query) {
         const body = JSON.parse(String(init?.body)) as { queries: QueryRequestBody[] };
         return Promise.resolve(

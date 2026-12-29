@@ -10,7 +10,9 @@ export const PackageTupleInput = z.object({
     .string()
     .trim()
     .regex(/\S/, 'Package name must not be blank — provide the exact package name.')
-    .describe('Exact package name in its ecosystem.'),
+    .describe(
+      'Exact package name in its ecosystem. For GIT, pass the repository URL with project-page casing (for example https://github.com/HDFGroup/hdf5); a lowercase URL cannot reveal mixed-case OSV records.',
+    ),
   ecosystem: z
     .string()
     .trim()
@@ -23,7 +25,7 @@ export const PackageTupleInput = z.object({
     .trim()
     .regex(/\S/, 'Version must not be blank — provide the exact version string.')
     .describe(
-      'Exact installed version from the lockfile, never a range. npm/crates.io require three numeric components with optional prerelease/build metadata or leading v; = and == exact pins are normalized. Recognized RubyGems platform suffixes (such as -x86_64-linux) are stripped.',
+      'Exact installed version from the lockfile, never a range. npm/crates.io require three numeric components with optional prerelease/build metadata or leading v; = and == exact pins are normalized. Recognized RubyGems platform suffixes (such as -x86_64-linux) are stripped. For GIT, pass a release tag; full 40/64-character commit hashes are refused (use osv_query_commit).',
     ),
 });
 

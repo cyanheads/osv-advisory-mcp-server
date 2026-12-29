@@ -9,7 +9,9 @@ import {
   RELEASE_NOT_FOUND,
   ReleaseVerificationSchema,
   UNVERIFIED_ECOSYSTEM_SUFFIX,
+  UNVERIFIED_GIT_TAG,
   UnverifiedEcosystemSuffixField,
+  UnverifiedGitTagField,
 } from '@/mcp-server/tools/inconclusive-result.js';
 import { resolvePackage } from '@/services/osv-api/package-identifier.js';
 import { scanMarkdown } from '../helpers/markdown.js';
@@ -21,6 +23,7 @@ describe('isInconclusive', () => {
       {
         sourceResolutionUnavailable: undefined,
         unverifiedEcosystemSuffix: undefined,
+        unverifiedGitTag: undefined,
         versionOrderingUnavailable: undefined,
         release: undefined,
       },
@@ -31,6 +34,7 @@ describe('isInconclusive', () => {
     [{ release: { status: 'not_found' } }, true],
     [{ sourceResolutionUnavailable: true }, true],
     [{ unverifiedEcosystemSuffix: true }, true],
+    [{ unverifiedGitTag: true }, true],
     [{ versionOrderingUnavailable: true }, true],
     [{ sourceResolutionUnavailable: true, versionOrderingUnavailable: true }, true],
     [{ sourceResolutionUnavailable: true, unverifiedEcosystemSuffix: true }, true],
@@ -39,6 +43,7 @@ describe('isInconclusive', () => {
       {
         sourceResolutionUnavailable: true,
         unverifiedEcosystemSuffix: true,
+        unverifiedGitTag: true,
         versionOrderingUnavailable: true,
         release: { status: 'not_found' },
       },
@@ -49,9 +54,10 @@ describe('isInconclusive', () => {
   });
 });
 
-describe('release verification wording and escaping (#97)', () => {
-  it('describes not_found as absent from deps.dev public index without claiming non-existence', () => {
+describe('release verification wording and escaping (#97, #103)', () => {
+  it('describes not_found as absent from deps.dev public index (and RubyGems.org for platform-specific gems) without claiming non-existence', () => {
     expect(RELEASE_NOT_FOUND).toContain("deps.dev's public index");
+    expect(RELEASE_NOT_FOUND).toContain('RubyGems.org');
     expect(RELEASE_NOT_FOUND).toContain('inconclusive');
     expect(RELEASE_NOT_FOUND).not.toMatch(/does not exist|non-existent/i);
     expect(ReleaseVerificationSchema.shape.status.description).toContain('not_found');
@@ -93,6 +99,16 @@ describe('unverified Ubuntu suffix wording (#93)', () => {
     for (const ecosystem of examples) {
       const resolved = resolvePackage({ name: 'openssl', ecosystem, version: '1.0.0' });
       expect(resolved).not.toHaveProperty('unverifiedEcosystemSuffix');
+    }
+  });
+});
+
+describe('unverified GIT tag wording (#107)', () => {
+  it('explains why an empty GIT lookup is inconclusive and directs commit lookups to osv_query_commit', () => {
+    for (const text of [UnverifiedGitTagField.description, UNVERIFIED_GIT_TAG]) {
+      expect(text).toContain('inconclusive');
+      expect(text).toContain('osv_query_commit');
+      expect(text).toMatch(/unaffected.*unknown.*unindexed/i);
     }
   });
 });

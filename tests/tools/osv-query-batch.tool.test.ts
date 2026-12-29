@@ -26,7 +26,10 @@ async function fullHandler(...args: Parameters<typeof osvQueryBatch.handler>) {
     .parse(await osvQueryBatch.handler(...args));
 }
 
-import { VERSION_ORDERING_UNAVAILABLE } from '@/mcp-server/tools/inconclusive-result.js';
+import {
+  UNVERIFIED_GIT_TAG,
+  VERSION_ORDERING_UNAVAILABLE,
+} from '@/mcp-server/tools/inconclusive-result.js';
 import * as depsDevModule from '@/services/deps-dev/deps-dev-service.js';
 import { CISA_KEV_URL } from '@/services/osv-api/cisa-kev.js';
 import * as osvApiModule from '@/services/osv-api/osv-api-service.js';
@@ -3177,5 +3180,338 @@ describe('osvQueryBatch row validation (#91)', () => {
     expect(reply.structuredContent).toMatchObject({
       results: [{ name: 'jinja2', ecosystem: 'PyPI', version: '1', error: null }],
     });
+  });
+
+  it('merges mixed-case GIT batch rows in one preflight, echoes caller names, and omits Ubuntu sourceNames (#106)', async () => {
+    vi.restoreAllMocks();
+    osvApiModule.initOsvApiService();
+    const sent: Array<{ name: string; ecosystem: string }> = [];
+    stubOsvApi({
+      query: (pkg) => {
+        sent.push(pkg);
+        if (pkg.name === 'https://github.com/imagemagick/imagemagick') {
+          return [{ id: 'CVE-IM-1', summary: 'ImageMagick vuln', aliases: [] }];
+        }
+        if (pkg.name === 'https://github.com/HDFGroup/hdf5') {
+          return [{ id: 'OSV-2023-104', summary: 'HDF5 OSS-Fuzz', aliases: [] }];
+        }
+        if (pkg.name === 'https://github.com/hdfgroup/hdf5') {
+          return [{ id: 'CVE-2024-29157', summary: 'HDF5 CVE', aliases: [] }];
+        }
+        if (pkg.name === 'https://github.com/curl/curl') {
+          return [{ id: 'CURL-CVE-2024-0853', summary: 'curl vuln', aliases: [] }];
+        }
+        return [];
+      },
+    });
+
+    const packages = [
+      { name: 'https://github.com/ImageMagick/ImageMagick', ecosystem: 'GIT', version: '7.1.0-0' },
+      { name: 'HTTPS://GitHub.com/HDFGroup/hdf5', ecosystem: 'GIT', version: '1.14.3' },
+      { name: 'HTTPS://GitHub.com/curl/curl', ecosystem: 'GIT', version: '8.5.0' },
+    ];
+    const reply = await runToolContract(osvQueryBatch, { packages });
+    const out = osvQueryBatch.output.parse(reply.structuredContent);
+    expect(out).toMatchObject({
+      results: [
+        {
+          name: 'https://github.com/ImageMagick/ImageMagick',
+          vulnerable: true,
+          vulnCount: 1,
+          vulns: [{ id: 'CVE-IM-1' }],
+        },
+        {
+          name: 'HTTPS://GitHub.com/HDFGroup/hdf5',
+          vulnerable: true,
+          vulnCount: 2,
+          vulns: [{ id: 'OSV-2023-104' }, { id: 'CVE-2024-29157' }],
+        },
+        {
+          name: 'HTTPS://GitHub.com/curl/curl',
+          vulnerable: true,
+          vulnCount: 1,
+          vulns: [{ id: 'CURL-CVE-2024-0853' }],
+        },
+      ],
+      summary: { vulnerableCount: 3, cleanCount: 0, totalVulns: 4, errorCount: 0 },
+    });
+    for (const row of out.results ?? []) {
+      expect(row).not.toHaveProperty('sourceNames');
+      expect(row).not.toHaveProperty('sourceResolutionUnavailable');
+    }
+    const text = contentText(reply);
+    expect(text).toContain('`HTTPS://GitHub.com/HDFGroup/hdf5`');
+    expect(text).toContain('OSV-2023-104');
+    expect(text).toContain('CVE-2024-29157');
+    expect(text).not.toContain('queried Ubuntu names');
+    expect(sent).toEqual([
+      { name: 'https://github.com/ImageMagick/ImageMagick', ecosystem: 'GIT' },
+      { name: 'https://github.com/imagemagick/imagemagick', ecosystem: 'GIT' },
+      { name: 'https://github.com/HDFGroup/hdf5', ecosystem: 'GIT' },
+      { name: 'https://github.com/hdfgroup/hdf5', ecosystem: 'GIT' },
+      { name: 'https://github.com/curl/curl', ecosystem: 'GIT' },
+    ]);
+
+    const rowPage = await runToolContract(osvQueryBatch, {
+      packages,
+      page: { path: '/results/1/vulns' },
+    });
+    expect(rowPage.structuredContent).toMatchObject({
+      page: { entries: [{ value: { id: 'OSV-2023-104' } }, { value: { id: 'CVE-2024-29157' } }] },
+    });
+    expect(contentText(rowPage)).toContain('CVE-2024-29157');
+  });
+
+  it('tracks unverifiedGitTag rows, ranges, paging, FAILED_ROW_FIELDS exclusion, and commit-hash refusal in batch (#107)', async () => {
+    vi.restoreAllMocks();
+    osvApiModule.initOsvApiService({ maxQueryPages: 1 });
+    depsDevModule.initDepsDevService();
+    const sha1 = '395365ad2d9a6c3f1a35d5e268a6af2824129832';
+    const curlVuln = { id: 'CURL-CVE-2024-0853', summary: 'curl advisory', affected: [] };
+    const sentQueries: Array<{
+      package?: { name?: string; ecosystem?: string };
+      version?: string;
+    }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+        if (parsed.hostname === 'api.deps.dev') return defaultDepsDevResponse(parsed, init);
+        if (parsed.pathname === '/v1/vulns/CURL-CVE-2024-0853') return Response.json(curlVuln);
+        if (parsed.pathname === '/v1/vulns/FAIL-BAD-ID') return Response.json({});
+        if (parsed.pathname === '/v1/querybatch') {
+          const { queries } = JSON.parse(String(init?.body)) as { queries: typeof sentQueries };
+          sentQueries.push(...queries);
+          return Response.json({
+            results: queries.map((q) => {
+              if (q.version === '8.5.0') return { vulns: [{ id: 'CURL-CVE-2024-0853' }] };
+              if (q.version === 'truncated-tag') return { next_page_token: 'p2' };
+              if (q.version === 'hydrate-fail') return { vulns: [{ id: 'FAIL-BAD-ID' }] };
+              return {};
+            }),
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const packages = [
+      { purl: 'pkg:github/curl/curl@99.99.99' },
+      { name: 'https://github.com/curl/curl', ecosystem: 'GIT', version: '99.99.99' },
+      { purl: 'pkg:github/curl/curl@8.5.0' },
+      { purl: `pkg:github/curl/curl@${sha1}` },
+      { name: 'https://github.com/curl/curl', ecosystem: 'GIT', version: sha1 },
+      { purl: 'pkg:github/curl/curl@truncated-tag' },
+      { name: 'lodash', ecosystem: 'npm', version: '4.17.21' },
+      { purl: 'pkg:github/curl/curl@hydrate-fail' },
+    ];
+    const reply = await runToolContract(osvQueryBatch, { packages });
+    const out = osvQueryBatch.output.parse(reply.structuredContent);
+    expect(out.results?.[0]).toMatchObject({
+      name: 'https://github.com/curl/curl',
+      ecosystem: 'GIT',
+      version: '99.99.99',
+      purl: 'pkg:github/curl/curl@99.99.99',
+      unverifiedGitTag: true,
+      vulnerable: false,
+      error: null,
+    });
+    expect(out.results?.[1]).toMatchObject({
+      name: 'https://github.com/curl/curl',
+      ecosystem: 'GIT',
+      version: '99.99.99',
+      unverifiedGitTag: true,
+      vulnerable: false,
+      error: null,
+    });
+    expect(out.results?.[2]).not.toHaveProperty('unverifiedGitTag');
+    expect(out.results?.[3]).toMatchObject({
+      error: expect.stringContaining('osv_query_commit'),
+    });
+    expect(out.results?.[3]).not.toHaveProperty('unverifiedGitTag');
+    expect(out.results?.[4]).toMatchObject({
+      error: expect.stringContaining('osv_query_commit'),
+    });
+    expect(out.results?.[4]).not.toHaveProperty('unverifiedGitTag');
+    expect(out.results?.[5]).toMatchObject({ truncated: true });
+    expect(out.results?.[5]).not.toHaveProperty('unverifiedGitTag');
+    expect(out.results?.[6]).not.toHaveProperty('unverifiedGitTag');
+    expect(out.results?.[7]).toMatchObject({
+      error: 'OSV could not retrieve advisory FAIL-BAD-ID.',
+    });
+    expect(out.results?.[7]).not.toHaveProperty('unverifiedGitTag');
+
+    expect(out.summary).toMatchObject({
+      totalPackages: 8,
+      vulnerableCount: 1,
+      cleanCount: 1,
+      truncatedCount: 1,
+      errorCount: 3,
+      vulnerableRows: [2],
+      errorRows: [3, 4, 7],
+      truncatedRows: [5],
+      unverifiedGitTagRowRanges: '0-1',
+    });
+    // Full commit hash rows (3 and 4) never hit OSV
+    expect(sentQueries.map((q) => q.version)).toEqual([
+      '99.99.99',
+      '99.99.99',
+      '8.5.0',
+      'truncated-tag',
+      '4.17.21',
+      'hydrate-fail',
+    ]);
+
+    const text = contentText(reply);
+    expect(text).toContain('unverifiedGitTagRowRanges: 0-1');
+    expect(text).toContain(UNVERIFIED_GIT_TAG);
+    expect(text).toContain('osv_query_commit');
+    expect(text).not.toMatch(/curl\/curl.*— clean/);
+    expect(text).toContain('`lodash` @ `4.17.21` (npm) — clean');
+
+    // /results and /results/0 and /results/0/unverifiedGitTag preserve unverifiedGitTag
+    const resultsPage = await runToolContract(osvQueryBatch, {
+      packages,
+      page: { path: '/results' },
+    });
+    expect(resultsPage.structuredContent).toMatchObject({
+      page: {
+        entries: expect.arrayContaining([
+          expect.objectContaining({
+            key: '0',
+            value: expect.objectContaining({ unverifiedGitTag: true }),
+          }),
+        ]),
+      },
+    });
+
+    const row0Page = await runToolContract(osvQueryBatch, {
+      packages,
+      page: { path: '/results/0' },
+    });
+    expect(osvQueryBatch.output.parse(row0Page.structuredContent).page?.entries).toEqual(
+      expect.arrayContaining([{ key: 'unverifiedGitTag', value: true }]),
+    );
+
+    const row0Field = await runToolContract(osvQueryBatch, {
+      packages,
+      page: { path: '/results/0/unverifiedGitTag' },
+    });
+    expect(osvQueryBatch.output.parse(row0Field.structuredContent).page).toMatchObject({
+      type: 'scalar',
+      total: 1,
+      entries: [{ key: '', value: true }],
+    });
+
+    // Vulnerable row omits unverifiedGitTag -> invalid_page_path
+    const row2Field = await runToolContract(osvQueryBatch, {
+      packages,
+      page: { path: '/results/2/unverifiedGitTag' },
+    });
+    expect(row2Field).toMatchObject({
+      isError: true,
+      structuredContent: { error: { data: { reason: 'invalid_page_path' } } },
+    });
+
+    // Failed lookup row (row 7): unverifiedGitTag is NOT in FAILED_ROW_FIELDS -> throws lookupFailure
+    const failedField = await runToolContract(osvQueryBatch, {
+      packages,
+      page: { path: '/results/7/unverifiedGitTag' },
+    });
+    expect(failedField).toMatchObject({
+      isError: true,
+      structuredContent: {
+        error: {
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          message: 'OSV could not retrieve advisory FAIL-BAD-ID.',
+        },
+      },
+    });
+
+    // All-0-advisory-GIT batch suppresses all-clean enrichment notice
+    const onlyGit = await runToolContract(osvQueryBatch, {
+      packages: [{ purl: 'pkg:github/curl/curl@99.99.99' }],
+    });
+    expect(onlyGit.structuredContent).toMatchObject({
+      summary: { cleanCount: 0, unverifiedGitTagRowRanges: '0' },
+    });
+    expect(onlyGit.structuredContent).not.toHaveProperty('notice');
+    expect(contentText(onlyGit)).not.toContain('package(s) clean');
+
+    // Overflow batch retains summary.unverifiedGitTagRowRanges on both surfaces within 24 KB
+    const manyGit = Array.from({ length: 120 }, (_, i) => ({
+      purl: `pkg:github/org/repo-${i}@99.99.99`,
+    }));
+    const overflow = await runToolContract(osvQueryBatch, { packages: manyGit });
+    expect(Buffer.byteLength(JSON.stringify(overflow))).toBeLessThanOrEqual(24000);
+    const overflowOut = osvQueryBatch.output.parse(overflow.structuredContent);
+    expect(overflowOut.overflow).toBeDefined();
+    expect(overflowOut.summary).toMatchObject({
+      cleanCount: 0,
+      unverifiedGitTagRowRanges: '0-119',
+    });
+    expect(contentText(overflow)).toContain('"unverifiedGitTagRowRanges":"0-119"');
+  });
+
+  it('documents the GHSA/PYSEC caveat on summary.maliciousRows while keeping runtime matching MAL-only (#105)', async () => {
+    vi.restoreAllMocks();
+    osvApiModule.initOsvApiService();
+    const schema = z.toJSONSchema(osvQueryBatch.output);
+    expect(schema).toHaveProperty(
+      'properties.summary.properties.maliciousRows.description',
+      expect.stringMatching(/MAL-.*OpenSSF Malicious Packages/i),
+    );
+    expect(schema).toHaveProperty(
+      'properties.summary.properties.maliciousRows.description',
+      expect.stringMatching(/empty list.*truncated.*errored.*inconclusive/i),
+    );
+    expect(schema).toHaveProperty(
+      'properties.summary.properties.maliciousRows.description',
+      expect.stringMatching(/GHSA.*PYSEC/i),
+    );
+    expect(schema).toHaveProperty(
+      'properties.summary.properties.maliciousRows.description',
+      expect.stringMatching(/does not rule out malware.*advisory summaries/i),
+    );
+    expect(osvQueryBatch.description).toMatch(/GHSA.*PYSEC/i);
+    expect(osvQueryBatch.description).toMatch(/does not rule out malware.*advisory summaries/i);
+
+    // Runtime matching stays strictly id.startsWith('MAL-')
+    stubOsvApi({
+      query: (pkg) => {
+        if (pkg.name === 'ua-parser-js') {
+          return [
+            {
+              id: 'GHSA-pjwm-rvh2-c87w',
+              summary: 'Embedded malware in ua-parser-js',
+              aliases: ['CVE-2021-41265'],
+            },
+          ];
+        }
+        if (pkg.name === 'ultralytics') {
+          return [
+            {
+              id: 'PYSEC-2024-154',
+              summary:
+                'A number of releases of ultralytics contained malicious crypto miner software.',
+              aliases: [],
+            },
+          ];
+        }
+        return [];
+      },
+    });
+    const reply = await runToolContract(osvQueryBatch, {
+      packages: [
+        { name: 'ua-parser-js', ecosystem: 'npm', version: '0.7.29' },
+        { name: 'ultralytics', ecosystem: 'PyPI', version: '8.3.41' },
+      ],
+    });
+    expect(reply.structuredContent).toMatchObject({
+      summary: { vulnerableRows: [0, 1], maliciousRows: [] },
+    });
+    expect(contentText(reply)).toContain('Embedded malware in ua-parser-js');
+    expect(contentText(reply)).toContain('malicious crypto miner software');
   });
 });

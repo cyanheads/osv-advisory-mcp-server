@@ -17,7 +17,10 @@ async function fullHandler(...args: Parameters<typeof osvQueryPackage.handler>) 
     .parse(await osvQueryPackage.handler(...args));
 }
 
-import { VERSION_ORDERING_UNAVAILABLE } from '@/mcp-server/tools/inconclusive-result.js';
+import {
+  UNVERIFIED_GIT_TAG,
+  VERSION_ORDERING_UNAVAILABLE,
+} from '@/mcp-server/tools/inconclusive-result.js';
 import * as depsDevModule from '@/services/deps-dev/deps-dev-service.js';
 import type { OsvPackageVulnerability } from '@/services/osv-api/osv-api-service.js';
 import * as osvApiModule from '@/services/osv-api/osv-api-service.js';
@@ -1905,5 +1908,184 @@ describe('osvQueryPackage RUSTSEC informational advisories (#70)', () => {
       entries: [],
       nextOffset: null,
     });
+  });
+
+  it('merges mixed-case GIT repository queries, echoes caller name, and omits Ubuntu sourceNames (#106)', async () => {
+    vi.restoreAllMocks();
+    osvApiModule.initOsvApiService();
+    const sent: Array<{ name: string; ecosystem: string }> = [];
+    stubOsvApi({
+      query: (pkg) => {
+        sent.push(pkg);
+        if (pkg.name === 'https://github.com/HDFGroup/hdf5') {
+          return [{ id: 'OSV-2023-104', summary: 'OSS-Fuzz finding', aliases: [] }];
+        }
+        if (pkg.name === 'https://github.com/hdfgroup/hdf5') {
+          return [{ id: 'CVE-2024-29157', summary: 'CVE finding', aliases: [] }];
+        }
+        if (pkg.name === 'https://github.com/curl/curl') {
+          return [{ id: 'CURL-CVE-2024-0853', summary: 'curl finding', aliases: [] }];
+        }
+        return [];
+      },
+    });
+
+    const mixed = await runToolContract(osvQueryPackage, {
+      name: 'HTTPS://GitHub.com/HDFGroup/hdf5',
+      ecosystem: 'GIT',
+      version: '1.14.3',
+    });
+    const mixedOut = osvQueryPackage.output.parse(mixed.structuredContent);
+    expect(mixedOut).toMatchObject({
+      truncated: false,
+      vulns: [{ id: 'OSV-2023-104' }, { id: 'CVE-2024-29157' }],
+      queryMeta: {
+        package: 'HTTPS://GitHub.com/HDFGroup/hdf5',
+        ecosystem: 'GIT',
+        version: '1.14.3',
+        vulnCount: 2,
+        distinctVulnCount: 2,
+      },
+    });
+    expect(mixedOut.queryMeta).not.toHaveProperty('sourceNames');
+    expect(mixedOut.queryMeta).not.toHaveProperty('sourceResolutionUnavailable');
+    expect(contentText(mixed)).toContain('`HTTPS://GitHub.com/HDFGroup/hdf5`');
+    expect(contentText(mixed)).toContain('OSV-2023-104');
+    expect(contentText(mixed)).toContain('CVE-2024-29157');
+    expect(contentText(mixed)).not.toContain('Ubuntu source names');
+    expect(sent).toEqual([
+      { name: 'https://github.com/HDFGroup/hdf5', ecosystem: 'GIT' },
+      { name: 'https://github.com/hdfgroup/hdf5', ecosystem: 'GIT' },
+    ]);
+
+    sent.length = 0;
+    const hostOnly = await runToolContract(osvQueryPackage, {
+      name: 'HTTPS://GitHub.com/curl/curl',
+      ecosystem: 'GIT',
+      version: '8.5.0',
+    });
+    const hostOnlyOut = osvQueryPackage.output.parse(hostOnly.structuredContent);
+    expect(hostOnlyOut).toMatchObject({
+      vulns: [{ id: 'CURL-CVE-2024-0853' }],
+      queryMeta: { package: 'HTTPS://GitHub.com/curl/curl', ecosystem: 'GIT', version: '8.5.0' },
+    });
+    expect(sent).toEqual([{ name: 'https://github.com/curl/curl', ecosystem: 'GIT' }]);
+  });
+
+  it('sets queryMeta.unverifiedGitTag only on complete initial exact 0-advisory GIT lookups and supports field paging (#107)', async () => {
+    vi.restoreAllMocks();
+    osvApiModule.initOsvApiService({ maxQueryPages: 1 });
+    depsDevModule.initDepsDevService();
+    let depsCalls = 0;
+    const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const parsed = new URL(String(url));
+      if (parsed.hostname === 'api.deps.dev') {
+        depsCalls++;
+        return Response.json({});
+      }
+      if (parsed.pathname === '/v1/vulns/CURL-CVE-2024-0853') {
+        return Response.json({ id: 'CURL-CVE-2024-0853', summary: 'curl advisory', affected: [] });
+      }
+      const body = JSON.parse(String(init?.body)) as {
+        package?: { name?: string };
+        version?: string;
+        page_token?: string;
+      };
+      if (body.version === '8.5.0') {
+        return Response.json({
+          vulns: [{ id: 'CURL-CVE-2024-0853', summary: 'curl advisory', affected: [] }],
+        });
+      }
+      if (body.version === 'truncated-tag') {
+        return body.page_token ? Response.json({}) : Response.json({ next_page_token: 'p2' });
+      }
+      return Response.json({});
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    // 1. Both GIT tuple and pkg:github with 0 advisories set unverifiedGitTag and suppress clean notice
+    for (const input of [
+      { name: 'https://github.com/curl/curl', ecosystem: 'GIT', version: '99.99.99' },
+      { purl: 'pkg:github/curl/curl@99.99.99' },
+    ] as const) {
+      const reply = await runToolContract(osvQueryPackage, input);
+      expect(reply.isError).not.toBe(true);
+      const out = osvQueryPackage.output.parse(reply.structuredContent);
+      expect(out.queryMeta).toMatchObject({
+        package: 'https://github.com/curl/curl',
+        ecosystem: 'GIT',
+        version: '99.99.99',
+        unverifiedGitTag: true,
+        vulnCount: 0,
+      });
+      expect(reply.structuredContent).not.toHaveProperty('notice');
+      expect(reply.structuredContent).not.toHaveProperty('release');
+      const text = contentText(reply);
+      expect(text).toContain(UNVERIFIED_GIT_TAG);
+      expect(text).not.toContain('No known vulnerabilities');
+      expect(text).not.toContain('✅');
+    }
+    expect(depsCalls).toBe(0);
+
+    // 2. Field paging for /queryMeta/unverifiedGitTag + past-end offset
+    const field = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:github/curl/curl@99.99.99',
+      page: { path: '/queryMeta/unverifiedGitTag' },
+    });
+    expect(osvQueryPackage.output.parse(field.structuredContent).page).toMatchObject({
+      type: 'scalar',
+      total: 1,
+      entries: [{ key: '', value: true }],
+    });
+    expect(contentText(field)).toContain('{"key":"","value":true}');
+
+    const pastEnd = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:github/curl/curl@99.99.99',
+      page: { path: '/queryMeta/unverifiedGitTag', offset: 2 },
+    });
+    expect(osvQueryPackage.output.parse(pastEnd.structuredContent).page).toMatchObject({
+      entries: [],
+      nextOffset: null,
+    });
+
+    // 3. Omitted when advisories exist
+    const vulnReply = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:github/curl/curl@8.5.0',
+    });
+    expect(osvQueryPackage.output.parse(vulnReply.structuredContent).queryMeta).not.toHaveProperty(
+      'unverifiedGitTag',
+    );
+
+    // 4. Omitted on all_versions: true
+    const wideReply = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:github/curl/curl',
+      all_versions: true,
+    });
+    expect(osvQueryPackage.output.parse(wideReply.structuredContent).queryMeta).not.toHaveProperty(
+      'unverifiedGitTag',
+    );
+
+    // 5. Omitted when truncated: true AND omitted on empty cursor resume (continuationExhausted)
+    const truncReply = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:github/curl/curl@truncated-tag',
+    });
+    const truncOut = osvQueryPackage.output.parse(truncReply.structuredContent);
+    expect(truncOut.truncated).toBe(true);
+    expect(truncOut.queryMeta).not.toHaveProperty('unverifiedGitTag');
+    const resumeReply = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:github/curl/curl@truncated-tag',
+      cursor: truncOut.nextCursor,
+    });
+    const resumeOut = osvQueryPackage.output.parse(resumeReply.structuredContent);
+    expect(resumeOut.continuationExhausted).toBe(true);
+    expect(resumeOut.queryMeta).not.toHaveProperty('unverifiedGitTag');
+
+    // 6. Omitted on page.advisoryId
+    const advReply = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:github/curl/curl@8.5.0',
+      page: { advisoryId: 'CURL-CVE-2024-0853', path: '/id' },
+    });
+    expect(advReply.structuredContent).not.toHaveProperty('queryMeta');
+    expect(advReply.structuredContent).not.toHaveProperty('unverifiedGitTag');
   });
 });

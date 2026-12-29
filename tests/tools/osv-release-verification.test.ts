@@ -25,19 +25,25 @@ function loadDepsDevFixture(name: string): Record<string, unknown> {
   ) as Record<string, unknown>;
 }
 
+function loadRubyGemsFixture(name: string): Record<string, unknown> {
+  return JSON.parse(
+    readFileSync(new URL(`../fixtures/rubygems/${name}`, import.meta.url), 'utf8'),
+  ) as Record<string, unknown>;
+}
+
+beforeEach(() => {
+  vi.restoreAllMocks();
+  initOsvApiService({ timeoutMs: 5000 });
+  initDepsDevService({ requestTimeoutMs: 5000, batchBudgetMs: 10_000 });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
 describe('deps.dev release verification (#97)', () => {
-  beforeEach(() => {
-    vi.restoreAllMocks();
-    initOsvApiService({ timeoutMs: 5000 });
-    initDepsDevService({ requestTimeoutMs: 5000, batchBudgetMs: 10_000 });
-  });
-
-  afterEach(() => {
-    vi.useRealTimers();
-    vi.restoreAllMocks();
-    vi.unstubAllGlobals();
-  });
-
   it('marks an unindexed npm release as not_found and suppresses the clean notice in osv_query_package', async () => {
     const fetchMock = vi.fn(async (url: string | URL) => {
       const parsed = new URL(String(url));
@@ -799,5 +805,761 @@ describe('deps.dev release verification (#97)', () => {
       error: { code: JsonRpcErrorCode.RequestCancelled },
     });
     expect(probe4.wasAborted()).toBe(true);
+  });
+});
+
+describe('Go #subpath deps.dev release checks (#102)', () => {
+  it('characterization: preserves exact-name deps.dev lookups for bare Go tuples and non-Go #subpath PURLs', async () => {
+    const depsPaths: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'api.osv.dev') return Response.json({});
+        if (parsed.hostname === 'api.deps.dev') {
+          depsPaths.push(parsed.pathname);
+          if (
+            parsed.pathname ===
+            '/v3/systems/GO/packages/cloud.google.com%2Fgo%2Fstorage/versions/v1.43.0'
+          ) {
+            return Response.json({
+              versionKey: { system: 'GO', name: 'cloud.google.com/go/storage', version: 'v1.43.0' },
+              publishedAt: '2024-07-10T18:00:00Z',
+            });
+          }
+          if (parsed.pathname === '/v3/systems/NPM/packages/lodash/versions/4.17.21') {
+            return Response.json(loadDepsDevFixture('get-NPM-lodash-4.17.21.json'));
+          }
+          return new Response('version not found', { status: 404 });
+        }
+        throw new Error(`Unexpected request: ${parsed.href}`);
+      }),
+    );
+
+    const nestedModule = await runToolContract(osvQueryPackage, {
+      name: 'cloud.google.com/go/storage',
+      ecosystem: 'Go',
+      version: 'v1.43.0',
+    });
+    expect(nestedModule.structuredContent).toMatchObject({
+      release: { status: 'found', publishedAt: '2024-07-10T18:00:00Z' },
+    });
+
+    const bareSubpkgTuple = await runToolContract(osvQueryPackage, {
+      name: 'github.com/gin-gonic/gin/binding',
+      ecosystem: 'Go',
+      version: 'v1.9.1',
+    });
+    expect(bareSubpkgTuple.structuredContent).toMatchObject({
+      release: { status: 'not_found' },
+    });
+
+    const npmSubpath = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:npm/lodash@4.17.21#fp',
+    });
+    expect(npmSubpath.structuredContent).toMatchObject({
+      release: { status: 'found', publishedAt: '2021-02-20T15:42:16Z' },
+    });
+
+    expect(depsPaths).toEqual([
+      '/v3/systems/GO/packages/cloud.google.com%2Fgo%2Fstorage/versions/v1.43.0',
+      '/v3/systems/GO/packages/github.com%2Fgin-gonic%2Fgin%2Fbinding/versions/v1.9.1',
+      '/v3/systems/NPM/packages/lodash/versions/4.17.21',
+    ]);
+  });
+
+  it('queries Go module path without #subpath on deps.dev while preserving subpath for OSV and echoes', async () => {
+    const ginFixture = loadDepsDevFixture('get-go-gin-v1.9.1.json');
+    const chiFixture = loadDepsDevFixture('get-go-chi-v5-v5.1.0.json');
+    const protobufFixture = loadDepsDevFixture('get-go-protobuf-v1.36.5.json');
+    const dockerFixture = loadDepsDevFixture('get-go-docker-incompatible.json');
+    const osvBodies: Array<Record<string, unknown>> = [];
+    const depsPaths: string[] = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'api.osv.dev') {
+          osvBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+          return Response.json({});
+        }
+        if (parsed.hostname === 'api.deps.dev') {
+          depsPaths.push(parsed.pathname);
+          if (
+            parsed.pathname ===
+            '/v3/systems/GO/packages/github.com%2Fgin-gonic%2Fgin/versions/v1.9.1'
+          ) {
+            return Response.json(ginFixture);
+          }
+          if (
+            parsed.pathname ===
+            '/v3/systems/GO/packages/github.com%2Fgo-chi%2Fchi%2Fv5/versions/v5.1.0'
+          ) {
+            return Response.json(chiFixture);
+          }
+          if (
+            parsed.pathname ===
+            '/v3/systems/GO/packages/google.golang.org%2Fprotobuf/versions/v1.36.5'
+          ) {
+            return Response.json(protobufFixture);
+          }
+          if (
+            parsed.pathname ===
+            '/v3/systems/GO/packages/github.com%2Fdocker%2Fdocker/versions/v24.0.7%2Bincompatible'
+          ) {
+            return Response.json(dockerFixture);
+          }
+          return new Response('version not found', { status: 404 });
+        }
+        throw new Error(`Unexpected request: ${parsed.href}`);
+      }),
+    );
+
+    const ginReply = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:golang/github.com/gin-gonic/gin@v1.9.1#binding',
+    });
+    expect(ginReply.isError).not.toBe(true);
+    expect(ginReply.structuredContent).toMatchObject({
+      vulns: [],
+      release: { status: 'found', publishedAt: '2023-06-01T02:26:20Z' },
+      queryMeta: {
+        package: 'github.com/gin-gonic/gin/binding',
+        ecosystem: 'Go',
+        version: 'v1.9.1',
+        purl: 'pkg:golang/github.com/gin-gonic/gin@v1.9.1#binding',
+      },
+    });
+    expect(JSON.stringify(ginReply.structuredContent)).not.toContain('releaseName');
+    expect(contentText(ginReply)).toContain('**Release:** found, published 2023-06-01T02:26:20Z');
+    expect(contentText(ginReply)).toContain('✅ No known vulnerabilities found.');
+
+    const separateReply = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:golang/github.com/gin-gonic/gin#binding/json',
+      version: 'v1.9.1',
+    });
+    expect(separateReply.structuredContent).toMatchObject({
+      release: { status: 'found', publishedAt: '2023-06-01T02:26:20Z' },
+      queryMeta: { package: 'github.com/gin-gonic/gin/binding/json' },
+    });
+
+    const chiReply = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:golang/github.com/go-chi/chi/v5@v5.1.0#middleware',
+    });
+    expect(chiReply.structuredContent).toMatchObject({
+      release: { status: 'found', publishedAt: '2024-06-28T14:29:27Z' },
+      queryMeta: { package: 'github.com/go-chi/chi/v5/middleware' },
+    });
+
+    const protobufReply = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:golang/google.golang.org/protobuf@v1.36.5#proto',
+    });
+    expect(protobufReply.structuredContent).toMatchObject({
+      release: { status: 'found', publishedAt: '2025-02-06T11:23:15Z' },
+      queryMeta: { package: 'google.golang.org/protobuf/proto' },
+    });
+
+    const dockerReply = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:golang/github.com/docker/docker@v24.0.7%2Bincompatible#client',
+    });
+    expect(dockerReply.structuredContent).toMatchObject({
+      release: { status: 'found', publishedAt: '2023-10-26T07:51:05Z' },
+      queryMeta: { package: 'github.com/docker/docker/client', version: 'v24.0.7+incompatible' },
+    });
+
+    const paddedReply = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:golang/github.com/%20gin-gonic/gin@v1.9.1?goos=linux#%20binding',
+    });
+    expect(paddedReply.structuredContent).toMatchObject({
+      release: { status: 'found', publishedAt: '2023-06-01T02:26:20Z' },
+      queryMeta: { package: 'github.com/gin-gonic/gin/binding' },
+    });
+
+    const nonexistentReply = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:golang/github.com/gin-gonic/gin@v99.99.99#binding',
+    });
+    expect(nonexistentReply.structuredContent).toMatchObject({
+      release: { status: 'not_found' },
+      queryMeta: { package: 'github.com/gin-gonic/gin/binding' },
+    });
+    expect(nonexistentReply.structuredContent).not.toHaveProperty('notice');
+
+    // Separate-version + padded gin hit the cached github.com/gin-gonic/gin@v1.9.1 entry (1 GET total for gin@v1.9.1).
+    expect(depsPaths).toEqual([
+      '/v3/systems/GO/packages/github.com%2Fgin-gonic%2Fgin/versions/v1.9.1',
+      '/v3/systems/GO/packages/github.com%2Fgo-chi%2Fchi%2Fv5/versions/v5.1.0',
+      '/v3/systems/GO/packages/google.golang.org%2Fprotobuf/versions/v1.36.5',
+      '/v3/systems/GO/packages/github.com%2Fdocker%2Fdocker/versions/v24.0.7%2Bincompatible',
+      '/v3/systems/GO/packages/github.com%2Fgin-gonic%2Fgin/versions/v99.99.99',
+    ]);
+    expect(osvBodies[0]).toEqual({
+      package: { purl: 'pkg:golang/github.com/gin-gonic/gin@v1.9.1#binding' },
+    });
+    expect(osvBodies[1]).toEqual({
+      package: { purl: 'pkg:golang/github.com/gin-gonic/gin#binding/json' },
+      version: 'v1.9.1',
+    });
+  });
+
+  it('skips deps.dev completely for Go stdlib and toolchain #subpath PURLs', async () => {
+    const depsCalls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'api.osv.dev') return Response.json({});
+        if (parsed.hostname === 'api.deps.dev') {
+          depsCalls.push(parsed.href);
+          return new Response('version not found', { status: 404 });
+        }
+        throw new Error(`Unexpected request: ${parsed.href}`);
+      }),
+    );
+
+    for (const purl of [
+      'pkg:golang/stdlib@1.99.0#net/http',
+      'pkg:golang/toolchain@go1.23.4#cmd/go',
+    ]) {
+      const reply = await runToolContract(osvQueryPackage, { purl });
+      expect(reply.isError).not.toBe(true);
+      expect(reply.structuredContent).not.toHaveProperty('release');
+      expect(contentText(reply)).toContain('✅ No known vulnerabilities found.');
+    }
+    expect(depsCalls).toEqual([]);
+  });
+
+  it('coalesces Go subpath PURLs and bare module tuples to one deps.dev key in osv_query_batch and field pages', async () => {
+    const ginFixture = loadDepsDevFixture('get-go-gin-v1.9.1.json');
+    let versionBatchCalls = 0;
+    let getCalls = 0;
+    let submittedKeys: Array<{ system: string; name: string; version: string }> = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'api.osv.dev' && parsed.pathname === '/v1/querybatch') {
+          const { queries } = JSON.parse(String(init?.body)) as { queries: unknown[] };
+          return Response.json({ results: queries.map(() => ({})) });
+        }
+        if (parsed.hostname === 'api.deps.dev' && parsed.pathname === '/v3alpha/versionbatch') {
+          versionBatchCalls++;
+          const { requests } = JSON.parse(String(init?.body)) as {
+            requests: Array<{ versionKey: { system: string; name: string; version: string } }>;
+          };
+          submittedKeys = requests.map((r) => r.versionKey);
+          return Response.json({
+            responses: requests.map((request) => ({
+              request,
+              version: request.versionKey.name === 'github.com/gin-gonic/gin' ? ginFixture : null,
+            })),
+            nextPageToken: '',
+          });
+        }
+        if (parsed.hostname === 'api.deps.dev') {
+          getCalls++;
+          return Response.json(ginFixture);
+        }
+        throw new Error(`Unexpected request: ${parsed.href}`);
+      }),
+    );
+
+    const packages = [
+      { purl: 'pkg:golang/github.com/gin-gonic/gin@v1.9.1#binding' },
+      { purl: 'pkg:golang/github.com/gin-gonic/gin@v1.9.1#render' },
+      { name: 'github.com/gin-gonic/gin', ecosystem: 'Go', version: 'v1.9.1' },
+      { purl: 'pkg:golang/stdlib@1.99.0#net/http' },
+    ];
+    const reply = await runToolContract(osvQueryBatch, { packages });
+    expect(reply.isError).not.toBe(true);
+    expect(versionBatchCalls).toBe(1);
+    expect(getCalls).toBe(0);
+    expect(submittedKeys).toEqual([
+      { system: 'GO', name: 'github.com/gin-gonic/gin', version: 'v1.9.1' },
+    ]);
+    const parsedOut = osvQueryBatch.output.parse(reply.structuredContent);
+    expect(parsedOut.summary).toMatchObject({ cleanCount: 4, totalPackages: 4 });
+    expect(parsedOut.results?.[0]).toMatchObject({
+      name: 'github.com/gin-gonic/gin/binding',
+      release: { status: 'found', publishedAt: '2023-06-01T02:26:20Z' },
+    });
+    expect(parsedOut.results?.[3]).not.toHaveProperty('release');
+    expect(JSON.stringify(reply.structuredContent)).not.toContain('releaseName');
+
+    // Field pages (/results and /results/0/release) reuse the coalesced cache entry (0 extra deps.dev calls).
+    const rowReleasePage = await runToolContract(osvQueryBatch, {
+      packages,
+      page: { path: '/results/0/release' },
+    });
+    expect(osvQueryBatch.output.parse(rowReleasePage.structuredContent).page?.entries).toEqual(
+      expect.arrayContaining([
+        { key: 'status', value: 'found' },
+        { key: 'publishedAt', value: '2023-06-01T02:26:20Z' },
+      ]),
+    );
+    const rowsPage = await runToolContract(osvQueryBatch, {
+      packages,
+      page: { path: '/results' },
+    });
+    expect(osvQueryBatch.output.parse(rowsPage.structuredContent).page?.entries).toMatchObject([
+      { key: '0', value: { release: { status: 'found' } } },
+      { key: '1', value: { release: { status: 'found' } } },
+      { key: '2', value: { release: { status: 'found' } } },
+      { key: '3', value: { name: 'stdlib/net/http' } },
+    ]);
+    expect(versionBatchCalls).toBe(1);
+    expect(getCalls).toBe(0);
+  });
+
+  it('keeps full subpath name for vulnerable Go subpath PURLs (affected-match + echoes) and omits release', async () => {
+    const subpkgAdvisory = {
+      id: 'GHSA-9g5q-2w5x-hmxf',
+      summary: 'Subpackage advisory',
+      details: 'Subpackage details',
+      published: '2025-01-01T00:00:00Z',
+      modified: '2025-01-02T00:00:00Z',
+      severity: [{ type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N' }],
+      affected: [
+        {
+          package: { name: 'github.com/go-chi/chi/v5/middleware', ecosystem: 'Go' },
+          ranges: [{ type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '5.3.0' }] }],
+        },
+      ],
+    };
+    const depsCalls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+        if (parsed.hostname === 'api.deps.dev') {
+          depsCalls.push(parsed.href);
+          throw new Error('deps.dev must not be called on vulnerable lookup');
+        }
+        return Response.json({ vulns: [subpkgAdvisory] });
+      }),
+    );
+
+    const reply = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:golang/github.com/go-chi/chi/v5@v5.1.0#middleware',
+    });
+    expect(reply.isError).not.toBe(true);
+    expect(reply.structuredContent).toMatchObject({
+      vulns: [{ id: 'GHSA-9g5q-2w5x-hmxf', fixedVersions: ['5.3.0'], severityLabel: 'HIGH' }],
+      queryMeta: { package: 'github.com/go-chi/chi/v5/middleware', vulnCount: 1 },
+    });
+    expect(reply.structuredContent).not.toHaveProperty('release');
+    expect(depsCalls).toEqual([]);
+  });
+});
+
+describe('RubyGems platform-only gems fallback (#103)', () => {
+  it('settles platform-only RubyGems across all 5 input forms via RubyGems v2 API on deps.dev 404 without leaking rubygemsPlatform', async () => {
+    const sorbetLinux = loadRubyGemsFixture('get-sorbet-static-0.6.13793-x86_64-linux.json');
+    const jrubyJava = loadRubyGemsFixture('get-jruby-openssl-0.15.4-java.json');
+    const rubyGemsUrls: string[] = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'api.osv.dev') return Response.json({});
+        if (parsed.hostname === 'api.deps.dev') return new Response('not found', { status: 404 });
+        if (parsed.hostname === 'rubygems.org') {
+          rubyGemsUrls.push(`${parsed.pathname}${parsed.search}`);
+          if (
+            parsed.pathname === '/api/v2/rubygems/sorbet-static/versions/0.6.13793.json' &&
+            parsed.searchParams.get('platform') === 'x86_64-linux'
+          ) {
+            return Response.json(sorbetLinux);
+          }
+          if (
+            parsed.pathname === '/api/v2/rubygems/jruby-openssl/versions/0.15.4.json' &&
+            parsed.searchParams.get('platform') === 'java'
+          ) {
+            return Response.json(jrubyJava);
+          }
+          return new Response('This version could not be found.', { status: 404 });
+        }
+        throw new Error(`Unexpected request: ${parsed.href}`);
+      }),
+    );
+
+    const forms: Array<[Parameters<typeof runToolContract<typeof osvQueryPackage>>[1], string]> = [
+      [
+        { name: 'sorbet-static', ecosystem: 'RubyGems', version: '0.6.13793-x86_64-linux' },
+        '2026-12-18T06:39:07.986Z',
+      ],
+      [{ purl: 'pkg:gem/sorbet-static@0.6.13793-x86_64-linux' }, '2026-12-18T06:39:07.986Z'],
+      [
+        { purl: 'pkg:gem/sorbet-static', version: '0.6.13793-x86_64-linux' },
+        '2026-12-18T06:39:07.986Z',
+      ],
+      [
+        { purl: 'pkg:gem/sorbet-static@0.6.13793?platform=x86_64-linux' },
+        '2026-12-18T06:39:07.986Z',
+      ],
+      [
+        { purl: 'pkg:gem/sorbet-static?platform=%20X86_64-LINUX%20', version: '0.6.13793' },
+        '2026-12-18T06:39:07.986Z',
+      ],
+      [
+        { name: 'jruby-openssl', ecosystem: 'gem', version: '0.15.4-java' },
+        '2025-05-07T15:13:39.422Z',
+      ],
+    ];
+
+    for (const [input, expectedPublishedAt] of forms) {
+      initDepsDevService({ requestTimeoutMs: 5000, batchBudgetMs: 10_000 });
+      const reply = await runToolContract(osvQueryPackage, input);
+      expect(reply.isError).not.toBe(true);
+      expect(reply.structuredContent).toMatchObject({
+        vulns: [],
+        release: { status: 'found', publishedAt: expectedPublishedAt },
+      });
+      expect(JSON.stringify(reply.structuredContent)).not.toContain('rubygemsPlatform');
+      expect(contentText(reply)).toContain(`**Release:** found, published ${expectedPublishedAt}`);
+      expect(contentText(reply)).toContain('✅ No known vulnerabilities found.');
+    }
+
+    expect(rubyGemsUrls).toEqual([
+      '/api/v2/rubygems/sorbet-static/versions/0.6.13793.json?platform=x86_64-linux',
+      '/api/v2/rubygems/sorbet-static/versions/0.6.13793.json?platform=x86_64-linux',
+      '/api/v2/rubygems/sorbet-static/versions/0.6.13793.json?platform=x86_64-linux',
+      '/api/v2/rubygems/sorbet-static/versions/0.6.13793.json?platform=x86_64-linux',
+      '/api/v2/rubygems/sorbet-static/versions/0.6.13793.json?platform=x86_64-linux',
+      '/api/v2/rubygems/jruby-openssl/versions/0.15.4.json?platform=java',
+    ]);
+  });
+
+  it('keeps nonexistent versions, unpublished platforms, and plain ruby builds not_found, and makes 0 RubyGems calls for dual-build and plain ruby gems', async () => {
+    const grpcDepsDev = loadDepsDevFixture('get-rubygems-grpc-1.54.0.json');
+    const rubyGemsUrls: string[] = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'api.osv.dev') return Response.json({});
+        if (parsed.hostname === 'api.deps.dev') {
+          if (parsed.pathname === '/v3/systems/RUBYGEMS/packages/grpc/versions/1.54.0') {
+            return Response.json(grpcDepsDev);
+          }
+          return new Response('not found', { status: 404 });
+        }
+        if (parsed.hostname === 'rubygems.org') {
+          rubyGemsUrls.push(`${parsed.pathname}${parsed.search}`);
+          return new Response('This version could not be found.', { status: 404 });
+        }
+        throw new Error(`Unexpected request: ${parsed.href}`);
+      }),
+    );
+
+    // Dual-build gem: deps.dev returns found -> 0 RubyGems calls
+    const dualBuild = await runToolContract(osvQueryPackage, {
+      name: 'grpc',
+      ecosystem: 'RubyGems',
+      version: '1.54.0-x86_64-linux',
+    });
+    expect(dualBuild.structuredContent).toMatchObject({
+      release: { status: 'found', publishedAt: '2023-04-18T17:48:28Z' },
+    });
+
+    // Plain ruby & explicit -ruby / ?platform=ruby: 0 RubyGems calls -> not_found
+    for (const input of [
+      { name: 'sorbet-static', ecosystem: 'RubyGems', version: '0.6.13793' },
+      { name: 'sorbet-static', ecosystem: 'RubyGems', version: '0.6.13793-ruby' },
+      { purl: 'pkg:gem/sorbet-static@0.6.13793?platform=ruby' },
+    ]) {
+      const reply = await runToolContract(osvQueryPackage, input);
+      expect(reply.structuredContent).toMatchObject({ release: { status: 'not_found' } });
+      expect(reply.structuredContent).not.toHaveProperty('notice');
+    }
+    expect(rubyGemsUrls).toEqual([]);
+
+    // Nonexistent version / unpublished platform / fake qualifier -> RubyGems 404 -> not_found
+    for (const input of [
+      { name: 'sorbet-static', ecosystem: 'RubyGems', version: '99.99.99-x86_64-linux' },
+      { name: 'sorbet-static', ecosystem: 'RubyGems', version: '0.6.13793-arm64-darwin' },
+      { purl: 'pkg:gem/sorbet-static@0.6.13793?platform=fake-platform' },
+    ]) {
+      const reply = await runToolContract(osvQueryPackage, input);
+      expect(reply.structuredContent).toMatchObject({ release: { status: 'not_found' } });
+      expect(contentText(reply)).toContain("deps.dev's public index");
+    }
+    expect(rubyGemsUrls).toEqual([
+      '/api/v2/rubygems/sorbet-static/versions/99.99.99.json?platform=x86_64-linux',
+      '/api/v2/rubygems/sorbet-static/versions/0.6.13793.json?platform=arm64-darwin',
+      '/api/v2/rubygems/sorbet-static/versions/0.6.13793.json?platform=fake-platform',
+    ]);
+  });
+
+  it('isolates valid, wrong-platform, and bare-ruby rows for the same gem in osv_query_batch and reuses cache on field pages', async () => {
+    const sorbetLinux = loadRubyGemsFixture('get-sorbet-static-0.6.13793-x86_64-linux.json');
+    const sorbetDarwin = loadRubyGemsFixture('get-sorbet-static-0.6.13793-universal-darwin.json');
+    const jrubyJava = loadRubyGemsFixture('get-jruby-openssl-0.15.4-java.json');
+    const grpcDepsDev = loadDepsDevFixture('get-rubygems-grpc-1.54.0.json');
+
+    let depsBatchCalls = 0;
+    let depsGetCalls = 0;
+    let depsBatchKeys: Array<{ system: string; name: string; version: string }> = [];
+    const rubyGemsUrls: string[] = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'api.osv.dev' && parsed.pathname === '/v1/querybatch') {
+          const { queries } = JSON.parse(String(init?.body)) as { queries: unknown[] };
+          return Response.json({ results: queries.map(() => ({})) });
+        }
+        if (parsed.hostname === 'api.deps.dev' && parsed.pathname === '/v3alpha/versionbatch') {
+          depsBatchCalls++;
+          const { requests } = JSON.parse(String(init?.body)) as {
+            requests: Array<{ versionKey: { system: string; name: string; version: string } }>;
+          };
+          depsBatchKeys = requests.map((r) => r.versionKey);
+          return Response.json({
+            responses: requests.map((request) => ({
+              request,
+              version: request.versionKey.name === 'grpc' ? grpcDepsDev : null,
+            })),
+            nextPageToken: '',
+          });
+        }
+        if (parsed.hostname === 'api.deps.dev') {
+          depsGetCalls++;
+          return new Response('not found', { status: 404 });
+        }
+        if (parsed.hostname === 'rubygems.org') {
+          rubyGemsUrls.push(`${parsed.pathname}${parsed.search}`);
+          const plat = parsed.searchParams.get('platform');
+          if (parsed.pathname === '/api/v2/rubygems/sorbet-static/versions/0.6.13793.json') {
+            if (plat === 'x86_64-linux') return Response.json(sorbetLinux);
+            if (plat === 'universal-darwin') return Response.json(sorbetDarwin);
+          }
+          if (
+            parsed.pathname === '/api/v2/rubygems/jruby-openssl/versions/0.15.4.json' &&
+            plat === 'java'
+          ) {
+            return Response.json(jrubyJava);
+          }
+          return new Response('This version could not be found.', { status: 404 });
+        }
+        throw new Error(`Unexpected request: ${parsed.href}`);
+      }),
+    );
+
+    const packages = [
+      { name: 'sorbet-static', ecosystem: 'RubyGems', version: '0.6.13793-x86_64-linux' },
+      { name: 'sorbet-static', ecosystem: 'RubyGems', version: '0.6.13793-universal-darwin' },
+      { name: 'sorbet-static', ecosystem: 'RubyGems', version: '0.6.13793-mswin64' },
+      { name: 'sorbet-static', ecosystem: 'RubyGems', version: '0.6.13793' },
+      { purl: 'pkg:gem/sorbet-static@0.6.13793?platform=X86_64-LINUX' },
+      { name: 'jruby-openssl', ecosystem: 'RubyGems', version: '0.15.4-java' },
+      { name: 'grpc', ecosystem: 'RubyGems', version: '1.54.0-x86_64-linux' },
+    ];
+
+    const reply = await runToolContract(osvQueryBatch, { packages });
+    expect(reply.isError).not.toBe(true);
+    expect(depsBatchCalls).toBe(1);
+    expect(depsGetCalls).toBe(0);
+    expect(depsBatchKeys).toEqual([
+      { system: 'RUBYGEMS', name: 'sorbet-static', version: '0.6.13793' },
+      { system: 'RUBYGEMS', name: 'jruby-openssl', version: '0.15.4' },
+      { system: 'RUBYGEMS', name: 'grpc', version: '1.54.0' },
+    ]);
+    // 0 RubyGems calls for grpc (deps.dev found), 0 for bare sorbet-static, deduped row 0 + row 4 -> 4 GETs total
+    expect(rubyGemsUrls.sort()).toEqual([
+      '/api/v2/rubygems/jruby-openssl/versions/0.15.4.json?platform=java',
+      '/api/v2/rubygems/sorbet-static/versions/0.6.13793.json?platform=mswin64',
+      '/api/v2/rubygems/sorbet-static/versions/0.6.13793.json?platform=universal-darwin',
+      '/api/v2/rubygems/sorbet-static/versions/0.6.13793.json?platform=x86_64-linux',
+    ]);
+
+    const out = osvQueryBatch.output.parse(reply.structuredContent);
+    expect(out.summary).toMatchObject({
+      totalPackages: 7,
+      cleanCount: 5,
+      releaseNotFoundRowRanges: '2-3',
+    });
+    expect(out.results?.[0]?.release).toEqual({
+      status: 'found',
+      publishedAt: '2026-12-18T06:39:07.986Z',
+    });
+    expect(out.results?.[1]?.release).toEqual({
+      status: 'found',
+      publishedAt: '2026-12-18T06:39:02.558Z',
+    });
+    expect(out.results?.[2]?.release).toEqual({ status: 'not_found' });
+    expect(out.results?.[3]?.release).toEqual({ status: 'not_found' });
+    expect(out.results?.[4]?.release).toEqual({
+      status: 'found',
+      publishedAt: '2026-12-18T06:39:07.986Z',
+    });
+    expect(out.results?.[5]?.release).toEqual({
+      status: 'found',
+      publishedAt: '2025-05-07T15:13:39.422Z',
+    });
+    expect(out.results?.[6]?.release).toEqual({
+      status: 'found',
+      publishedAt: '2023-04-18T17:48:28Z',
+    });
+    expect(JSON.stringify(reply.structuredContent)).not.toContain('rubygemsPlatform');
+
+    // Field pages (/results and /results/0/release, /results/2/release) reuse cache (0 new upstream calls).
+    const row0Release = await runToolContract(osvQueryBatch, {
+      packages,
+      page: { path: '/results/0/release' },
+    });
+    expect(osvQueryBatch.output.parse(row0Release.structuredContent).page?.entries).toEqual(
+      expect.arrayContaining([
+        { key: 'status', value: 'found' },
+        { key: 'publishedAt', value: '2026-12-18T06:39:07.986Z' },
+      ]),
+    );
+    const row2Release = await runToolContract(osvQueryBatch, {
+      packages,
+      page: { path: '/results/2/release' },
+    });
+    expect(osvQueryBatch.output.parse(row2Release.structuredContent).page?.entries).toEqual([
+      { key: 'status', value: 'not_found' },
+    ]);
+    const rowsPage = await runToolContract(osvQueryBatch, {
+      packages,
+      page: { path: '/results' },
+    });
+    expect(osvQueryBatch.output.parse(rowsPage.structuredContent).page?.entries).toMatchObject([
+      { key: '0', value: { release: { status: 'found' } } },
+      { key: '1', value: { release: { status: 'found' } } },
+      { key: '2', value: { release: { status: 'not_found' } } },
+      { key: '3', value: { release: { status: 'not_found' } } },
+      { key: '4', value: { release: { status: 'found' } } },
+      { key: '5', value: { release: { status: 'found' } } },
+      { key: '6', value: { release: { status: 'found' } } },
+    ]);
+    expect(depsBatchCalls).toBe(1);
+    expect(depsGetCalls).toBe(0);
+    expect(rubyGemsUrls).toHaveLength(4);
+  });
+
+  it('propagates caller cancellation during RubyGems fallback on both tools (handler and runToolContract)', async () => {
+    const reason = new DOMException('Caller cancelled', 'AbortError');
+    const stubStalledRubyGems = () => {
+      let abortedUpstream = false;
+      const entered = Promise.withResolvers<void>();
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string | URL, init?: RequestInit) => {
+          const parsed = new URL(String(url));
+          if (parsed.hostname === 'api.osv.dev') {
+            if (parsed.pathname === '/v1/querybatch') {
+              const { queries } = JSON.parse(String(init?.body)) as { queries: unknown[] };
+              return Response.json({ results: queries.map(() => ({})) });
+            }
+            return Response.json({});
+          }
+          if (parsed.hostname === 'api.deps.dev') {
+            if (parsed.pathname === '/v3alpha/versionbatch') {
+              const { requests } = JSON.parse(String(init?.body)) as {
+                requests: Array<{ versionKey: { system: string; name: string; version: string } }>;
+              };
+              return Response.json({
+                responses: requests.map((request) => ({ request })),
+                nextPageToken: '',
+              });
+            }
+            return new Response('not found', { status: 404 });
+          }
+          if (parsed.hostname === 'rubygems.org') {
+            entered.resolve();
+            return new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener(
+                'abort',
+                () => {
+                  abortedUpstream = true;
+                  reject(init.signal?.reason);
+                },
+                { once: true },
+              );
+            });
+          }
+          throw new Error(`Unexpected request: ${parsed.href}`);
+        }),
+      );
+      return { entered: entered.promise, wasAborted: () => abortedUpstream };
+    };
+
+    initDepsDevService();
+    const p1 = stubStalledRubyGems();
+    const c1 = new AbortController();
+    const h1 = osvQueryPackage.handler(
+      osvQueryPackage.input.parse({
+        name: 'sorbet-static',
+        ecosystem: 'RubyGems',
+        version: '0.6.13793-x86_64-linux',
+      }),
+      createMockContext({ errors: osvQueryPackage.errors, signal: c1.signal }),
+    );
+    const h1Check = expect(h1).rejects.toBe(reason);
+    await p1.entered;
+    c1.abort(reason);
+    await h1Check;
+    expect(p1.wasAborted()).toBe(true);
+
+    initDepsDevService();
+    const p2 = stubStalledRubyGems();
+    const c2 = new AbortController();
+    const r2Promise = runToolContract(
+      osvQueryPackage,
+      { name: 'sorbet-static', ecosystem: 'RubyGems', version: '0.6.13793-x86_64-linux' },
+      { context: { signal: c2.signal } },
+    );
+    await p2.entered;
+    c2.abort(reason);
+    const r2 = await r2Promise;
+    expect(r2.isError).toBe(true);
+    expect(r2.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.RequestCancelled },
+    });
+    expect(p2.wasAborted()).toBe(true);
+
+    initDepsDevService();
+    const p3 = stubStalledRubyGems();
+    const c3 = new AbortController();
+    const h3 = osvQueryBatch.handler(
+      osvQueryBatch.input.parse({
+        packages: [
+          { name: 'sorbet-static', ecosystem: 'RubyGems', version: '0.6.13793-x86_64-linux' },
+        ],
+      }),
+      createMockContext({ errors: osvQueryBatch.errors, signal: c3.signal }),
+    );
+    const h3Check = expect(h3).rejects.toBe(reason);
+    await p3.entered;
+    c3.abort(reason);
+    await h3Check;
+    expect(p3.wasAborted()).toBe(true);
+
+    initDepsDevService();
+    const p4 = stubStalledRubyGems();
+    const c4 = new AbortController();
+    const r4Promise = runToolContract(
+      osvQueryBatch,
+      {
+        packages: [
+          { name: 'sorbet-static', ecosystem: 'RubyGems', version: '0.6.13793-x86_64-linux' },
+        ],
+      },
+      { context: { signal: c4.signal } },
+    );
+    await p4.entered;
+    c4.abort(reason);
+    const r4 = await r4Promise;
+    expect(r4.isError).toBe(true);
+    expect(r4.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.RequestCancelled },
+    });
+    expect(p4.wasAborted()).toBe(true);
   });
 });

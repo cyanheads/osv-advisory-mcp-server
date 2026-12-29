@@ -12,7 +12,8 @@ import { osvQueryCommit } from '@/mcp-server/tools/definitions/osv-query-commit.
 import { osvQueryPackage } from '@/mcp-server/tools/definitions/osv-query-package.tool.js';
 import { initDepsDevService } from '@/services/deps-dev/deps-dev-service.js';
 import { initOsvApiService } from '@/services/osv-api/osv-api-service.js';
-import { encodeQueryCursor } from '@/services/osv-api/query-cursor.js';
+import { packageBody, resolvePackage } from '@/services/osv-api/package-identifier.js';
+import { encodeQueryCursor, encodeSourceCursor } from '@/services/osv-api/query-cursor.js';
 import { contentText, scanMarkdown } from '../helpers/markdown.js';
 import { defaultCisaKevResponse, defaultDepsDevResponse } from '../helpers/osv-fixtures.js';
 
@@ -544,5 +545,163 @@ describe('alias groups across continuation segments (#71)', () => {
       expect(description).toContain('nextCursor');
       expect(description).toContain('do not add up');
     }
+  });
+});
+
+describe('GIT multi-target continuations and advisory field paging (#106)', () => {
+  const hdf5 = {
+    name: 'HTTPS://GitHub.com/HDFGroup/hdf5',
+    ecosystem: 'GIT',
+    version: '1.14.3',
+  };
+  const mixedVuln = {
+    id: 'OSV-2023-104',
+    summary: 'HDF5 OSS-Fuzz finding',
+    affected: [
+      {
+        ranges: [
+          { type: 'GIT', repo: 'https://github.com/HDFGroup/hdf5', events: [{ introduced: '0' }] },
+        ],
+      },
+    ],
+  };
+  const lowerVuln = {
+    id: 'CVE-2024-29157',
+    summary: 'HDF5 CVE finding',
+    affected: [
+      {
+        ranges: [
+          { type: 'GIT', repo: 'https://github.com/hdfgroup/hdf5', events: [{ introduced: '0' }] },
+        ],
+      },
+    ],
+  };
+
+  it('resumes a capped mixed-case GIT package query and serves page.advisoryId without Ubuntu sourceNames', async () => {
+    initOsvApiService({ maxQueryPages: 1 });
+    const fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const parsed = new URL(String(url));
+      if (parsed.hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+      if (parsed.pathname === '/v1/vulns/OSV-2023-104') return Response.json(mixedVuln);
+      const body = JSON.parse(String(init?.body)) as { package: { name: string } };
+      return body.package.name === 'https://github.com/HDFGroup/hdf5'
+        ? Response.json({ vulns: [mixedVuln] })
+        : Response.json({ vulns: [lowerVuln] });
+    });
+    vi.stubGlobal('fetch', fetch);
+
+    const first = await runToolContract(osvQueryPackage, hdf5);
+    const firstOut = osvQueryPackage.output.parse(first.structuredContent);
+    expect(firstOut).toMatchObject({
+      truncated: true,
+      nextCursor: expect.any(String),
+      vulns: [{ id: 'OSV-2023-104' }],
+      queryMeta: { package: hdf5.name, ecosystem: 'GIT', version: '1.14.3' },
+    });
+    expect(firstOut.queryMeta).not.toHaveProperty('sourceNames');
+    expect(firstOut.queryMeta).not.toHaveProperty('sourceResolutionUnavailable');
+    expect(contentText(first)).toContain(String(firstOut.nextCursor));
+    expect(contentText(first)).not.toContain('Ubuntu source names');
+
+    const second = await runToolContract(osvQueryPackage, { ...hdf5, cursor: firstOut.nextCursor });
+    const secondOut = osvQueryPackage.output.parse(second.structuredContent);
+    expect(secondOut).toMatchObject({
+      truncated: false,
+      vulns: [{ id: 'CVE-2024-29157' }],
+      queryMeta: { package: hdf5.name, ecosystem: 'GIT', version: '1.14.3' },
+    });
+    expect(secondOut.queryMeta).not.toHaveProperty('sourceNames');
+    expect(contentText(second)).toContain('CVE-2024-29157');
+    expect(contentText(second)).not.toContain('Ubuntu source names');
+
+    const field = await runToolContract(osvQueryPackage, {
+      ...hdf5,
+      cursor: firstOut.nextCursor,
+      page: { advisoryId: 'OSV-2023-104', path: '/affectedRanges' },
+    });
+    expect(field.structuredContent).toMatchObject({
+      page: { entries: [{ value: { repo: 'https://github.com/HDFGroup/hdf5' } }] },
+    });
+    expect(contentText(field)).toContain('https://github.com/HDFGroup/hdf5');
+
+    const pastEnd = await runToolContract(osvQueryPackage, {
+      ...hdf5,
+      cursor: firstOut.nextCursor,
+      page: { advisoryId: 'OSV-2023-104', path: '/affectedRanges', offset: 2 },
+    });
+    expect(pastEnd.structuredContent).toMatchObject({
+      page: { entries: [], nextOffset: null },
+    });
+
+    const callsBeforeBad = fetch.mock.calls.length;
+    const tampered = encodeSourceCursor(
+      packageBody(resolvePackage(hdf5)),
+      [
+        { name: 'https://github.com/HDFGroup/hdf5', token: null },
+        { name: 'https://github.com/hdfgroup/hdf5' },
+      ],
+      true,
+    );
+    const rejected = await runToolContract(osvQueryPackage, {
+      ...hdf5,
+      cursor: tampered,
+      page: { advisoryId: 'OSV-2023-104', path: '/affectedRanges' },
+    });
+    expect(rejected.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_cursor' } },
+    });
+    expect(contentText(rejected)).toContain('invalid_cursor');
+    expect(fetch.mock.calls.length).toBe(callsBeforeBad);
+  });
+
+  it('resumes a capped mixed-case GIT batch row through osv_query_package without calling an unfinished row clean', async () => {
+    initOsvApiService({ maxQueryPages: 1 });
+    const fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const parsed = new URL(String(url));
+      if (parsed.hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+      if (parsed.pathname === '/v1/querybatch') {
+        return Response.json({ results: [{}] });
+      }
+      const body = JSON.parse(String(init?.body)) as { package: { name: string } };
+      if (body.package.name === 'https://github.com/imagemagick/imagemagick') {
+        return Response.json({ vulns: [{ id: 'CVE-IM-1', summary: 'ImageMagick vuln' }] });
+      }
+      return Response.json({});
+    });
+    vi.stubGlobal('fetch', fetch);
+
+    const im = {
+      name: 'https://github.com/ImageMagick/ImageMagick',
+      ecosystem: 'GIT',
+      version: '7.1.0-0',
+    };
+    const batch = await runToolContract(osvQueryBatch, { packages: [im] });
+    const batchOut = osvQueryBatch.output.parse(batch.structuredContent);
+    expect(batchOut).toMatchObject({
+      results: [
+        {
+          name: im.name,
+          vulnerable: false,
+          truncated: true,
+          nextCursor: expect.any(String),
+          error: null,
+        },
+      ],
+      summary: { cleanCount: 0, truncatedCount: 1, truncatedRows: [0] },
+    });
+    expect(batchOut.results?.[0]).not.toHaveProperty('sourceNames');
+    expect(contentText(batch)).not.toContain('— clean');
+    expect(contentText(batch)).toContain(String(batchOut.results?.[0]?.nextCursor));
+
+    const resumed = await runToolContract(osvQueryPackage, {
+      ...im,
+      cursor: batchOut.results?.[0]?.nextCursor,
+    });
+    expect(resumed.structuredContent).toMatchObject({
+      truncated: false,
+      vulns: [{ id: 'CVE-IM-1' }],
+      queryMeta: { package: im.name, vulnCount: 1 },
+    });
+    expect(contentText(resumed)).toContain('CVE-IM-1');
   });
 });

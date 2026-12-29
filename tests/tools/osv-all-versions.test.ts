@@ -134,6 +134,16 @@ it.each([
     'Ubuntu:Nvidia-BlueField:24.04:LTS',
     'Ubuntu:24.04',
   ],
+  [
+    { purl: 'pkg:deb/ubuntu/libssl?distro=esm-infra%2Fxenial' },
+    'Ubuntu:Pro:16.04:LTS',
+    'Ubuntu:16.04',
+  ],
+  [
+    { purl: 'pkg:deb/ubuntu/libssl?distro=fips-updates/jammy' },
+    'Ubuntu:Pro:FIPS-updates:22.04:LTS',
+    'Ubuntu:22.04',
+  ],
 ] as const)('resumes Ubuntu sources for %j', async (input, ecosystem, release) => {
   const mapping = { results: [{ source_names: ['openssl'] }] };
   const fetch = vi
@@ -192,7 +202,16 @@ it.each([
   [{ purl: 'pkg:npm/lodash@1.0.0', all_versions: true }, 'invalid_purl_version'],
   [{ purl: 'pkg:npm/lodash@%20', all_versions: true }, 'invalid_purl_version'],
   [{ purl: 'not-a-purl', all_versions: true }, 'invalid_purl'],
-  [{ purl: 'pkg:github/owner/name', all_versions: true }, 'unsupported_purl'],
+  [{ purl: 'pkg:docker/library/nginx', all_versions: true }, 'unsupported_purl'],
+  [{ purl: 'pkg:gitlab/GNOME/libxml2', all_versions: true }, 'unsupported_purl'],
+  [{ purl: 'pkg:bitbucket/foo/bar', all_versions: true }, 'unsupported_purl'],
+  [{ purl: 'pkg:github/curl', all_versions: true }, 'invalid_purl'],
+  [{ purl: 'pkg:github/a/b/c', all_versions: true }, 'invalid_purl'],
+  [{ purl: 'pkg:github/./curl', all_versions: true }, 'invalid_purl'],
+  [
+    { purl: 'pkg:github/curl/curl?repository_url=https://ghe.example.com', all_versions: true },
+    'unsupported_purl',
+  ],
   [{ name: 'x', ecosystem: 'Alpine', all_versions: true }, 'alpine_release_required'],
   [{ name: 'x', ecosystem: 'Debian', all_versions: true }, 'release_required'],
   [{ purl: 'pkg:deb/debian/x', all_versions: true }, 'release_required'],
@@ -222,6 +241,18 @@ it.each([
   [{ purl: 'pkg:deb/ubuntu/x?distro=LTS%3A22.04', all_versions: true }, 'invalid_ecosystem_suffix'],
   [
     { purl: 'pkg:deb/ubuntu/x?distro=Pro%3A%3A22.04', all_versions: true },
+    'invalid_ecosystem_suffix',
+  ],
+  [
+    { purl: 'pkg:deb/ubuntu/x?distro=esm-infra%2Foracular', all_versions: true },
+    'invalid_ecosystem_suffix',
+  ],
+  [
+    { purl: 'pkg:deb/ubuntu/x?distro=ros-esm/jammy', all_versions: true },
+    'invalid_ecosystem_suffix',
+  ],
+  [
+    { name: 'x', ecosystem: 'Ubuntu:esm-infra/xenial', all_versions: true },
     'invalid_ecosystem_suffix',
   ],
 ] as const)('rejects %j before lookup', async (input, reason) => {
@@ -420,6 +451,7 @@ it('propagates unverifiedEcosystemSuffix for unpopulated Ubuntu variant-release 
   for (const input of [
     { name: 'libssl3', ecosystem: 'Ubuntu:Pro:FIPS:22.04' },
     { purl: 'pkg:deb/ubuntu/libssl3?distro=Pro%3AFIPS%3A22.04' },
+    { purl: 'pkg:deb/ubuntu/libssl3?distro=fips%2Fjammy' },
   ]) {
     const fetch = vi
       .fn()
@@ -458,5 +490,39 @@ it('propagates unverifiedEcosystemSuffix for unpopulated Ubuntu variant-release 
   expect(upperFetch.mock.calls.map(([, init]) => JSON.parse(String(init.body)))).toEqual([
     { ecosystem: 'Ubuntu:22.04', binary_names: ['libssl3'] },
     { package: { name: 'openssl', ecosystem: 'Ubuntu:22.04' } },
+  ]);
+});
+
+it('dispatches versionless pkg:github with all_versions: true as GIT and omits unverifiedGitTag (#107)', async () => {
+  initOsvApiService({ maxQueryPages: 10 });
+  const fetch = vi.fn(async (_url: string | URL, _init?: RequestInit) => Response.json({}));
+  vi.stubGlobal('fetch', fetch);
+
+  const lower = await monitor({ purl: 'pkg:github/curl/curl' });
+  expect(lower.queryMeta).toMatchObject({
+    package: 'https://github.com/curl/curl',
+    ecosystem: 'GIT',
+    version: null,
+    purl: 'pkg:github/curl/curl',
+    vulnCount: 0,
+  });
+  expect(lower.queryMeta).not.toHaveProperty('unverifiedGitTag');
+  expect(fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
+    { package: { name: 'https://github.com/curl/curl', ecosystem: 'GIT' } },
+  ]);
+
+  fetch.mockClear();
+  const mixed = await monitor({ purl: 'pkg:github/ImageMagick/ImageMagick' });
+  expect(mixed.queryMeta).toMatchObject({
+    package: 'https://github.com/ImageMagick/ImageMagick',
+    ecosystem: 'GIT',
+    version: null,
+    purl: 'pkg:github/ImageMagick/ImageMagick',
+    vulnCount: 0,
+  });
+  expect(mixed.queryMeta).not.toHaveProperty('unverifiedGitTag');
+  expect(fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
+    { package: { name: 'https://github.com/ImageMagick/ImageMagick', ecosystem: 'GIT' } },
+    { package: { name: 'https://github.com/imagemagick/imagemagick', ecosystem: 'GIT' } },
   ]);
 });

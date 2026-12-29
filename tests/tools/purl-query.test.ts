@@ -755,7 +755,9 @@ describe('PURL package queries', () => {
 
   it.each([
     [{ purl: 'not-a-purl' }, 'invalid_purl'],
-    [{ purl: 'pkg:github/owner/repo@1' }, 'unsupported_purl'],
+    [{ purl: 'pkg:docker/library/nginx@1.25' }, 'unsupported_purl'],
+    [{ purl: 'pkg:gitlab/GNOME/libxml2@2.12.0' }, 'unsupported_purl'],
+    [{ purl: 'pkg:bitbucket/foo/bar@1.0.0' }, 'unsupported_purl'],
     [{ purl: 'pkg:pypi/jinja2' }, 'invalid_purl_version'],
     [{ purl: 'pkg:pypi/jinja2@1', version: '1' }, 'invalid_purl_version'],
   ])('returns actionable typed validation for %j', async (input, reason) => {
@@ -1292,6 +1294,251 @@ describe('padded PURL components (#67)', () => {
     expect(batchOut.results?.[0]?.error).toContain('distro=22.04:LTS');
     expect(batchOut.results?.[0]?.error).not.toContain('Use Ubuntu:');
     expect(batchOut.results?.[1]?.error).toContain('Use Ubuntu:22.04:LTS.');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('rejects non-LTS, unknown, and tuple-side Canonical slash-form Ubuntu qualifiers without I/O (#100, #104)', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    initOsvApiService();
+
+    const nonLtsReply = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:deb/ubuntu/openssl@3.0.13-0ubuntu3?distro=esm-infra%2Foracular',
+    });
+    expect(nonLtsReply.isError).toBe(true);
+    expect(nonLtsReply.structuredContent).toMatchObject({
+      error: {
+        message: expect.stringContaining('distro=24.10 for this non-LTS release'),
+        data: { reason: 'invalid_ecosystem_suffix' },
+      },
+    });
+    expect(contentText(nonLtsReply)).not.toContain('Use Ubuntu:');
+    expect(contentText(nonLtsReply)).not.toContain('Pro:24.10');
+
+    const unknownWide = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:deb/ubuntu/openssl?distro=cis/jammy',
+      all_versions: true,
+    });
+    expect(unknownWide.isError).toBe(true);
+    expect(unknownWide.structuredContent).toMatchObject({
+      error: {
+        message: expect.stringContaining('Ubuntu PURL distro qualifier "cis/jammy"'),
+        data: { reason: 'invalid_ecosystem_suffix' },
+      },
+    });
+    expect(contentText(unknownWide)).not.toContain('Use Ubuntu:');
+
+    const tupleSlash = await runToolContract(osvQueryPackage, {
+      name: 'openssl',
+      ecosystem: 'Ubuntu:fips-updates/jammy',
+      version: '3.0.2-0ubuntu1',
+    });
+    expect(tupleSlash.isError).toBe(true);
+    expect(tupleSlash.structuredContent).toMatchObject({
+      error: {
+        message: expect.stringContaining('Ecosystem "Ubuntu:fips-updates/jammy"'),
+        data: { reason: 'invalid_ecosystem_suffix' },
+      },
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('resolves pkg:github PURLs to GIT tuples with dual-case lookup, subpath/padding handling, and advisoryId paging (#107)', async () => {
+    const imRecord = {
+      id: 'CVE-IM-2024-1',
+      summary: 'ImageMagick GIT advisory',
+      affected: [
+        {
+          package: { name: 'https://github.com/imagemagick/imagemagick', ecosystem: 'GIT' },
+          ranges: [
+            { type: 'ECOSYSTEM' as const, events: [{ introduced: '0' }, { fixed: '7.1.0-1' }] },
+          ],
+        },
+      ],
+    };
+    const curlRecord = {
+      id: 'CURL-CVE-2024-0853',
+      summary: 'curl GIT advisory',
+      affected: [],
+    };
+    const sent: Array<{
+      package: { name?: string; ecosystem?: string; purl?: string };
+      version?: string;
+    }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'api.deps.dev') return defaultDepsDevResponse(parsed, init);
+        if (parsed.pathname === '/v1/vulns/CVE-IM-2024-1') return Response.json(imRecord);
+        if (parsed.pathname === '/v1/vulns/CURL-CVE-2024-0853') return Response.json(curlRecord);
+        if (parsed.pathname === '/v1/querybatch') {
+          const { queries } = JSON.parse(String(init?.body)) as { queries: typeof sent };
+          sent.push(...queries);
+          return Response.json({
+            results: queries.map((q) => {
+              if (q.package.name === 'https://github.com/imagemagick/imagemagick') {
+                return { vulns: [{ id: 'CVE-IM-2024-1' }] };
+              }
+              if (q.package.name === 'https://github.com/curl/curl') {
+                return { vulns: [{ id: 'CURL-CVE-2024-0853' }] };
+              }
+              return {};
+            }),
+          });
+        }
+        const body = JSON.parse(String(init?.body)) as (typeof sent)[number];
+        sent.push(body);
+        if (body.package.name === 'https://github.com/imagemagick/imagemagick') {
+          return Response.json({ vulns: [imRecord] });
+        }
+        if (body.package.name === 'https://github.com/curl/curl') {
+          return Response.json({ vulns: [curlRecord] });
+        }
+        return Response.json({});
+      }),
+    );
+    initOsvApiService();
+    initDepsDevService();
+
+    // 1. Lowercase pkg:github with #subpath -> 1 OSV call, unverifiedGitTag omitted when vulns found
+    const curlPurl = 'pkg:github/curl/curl@8.5.0#src/lib';
+    const curlReply = await runToolContract(osvQueryPackage, { purl: curlPurl });
+    const curlOut = osvQueryPackage.output.parse(curlReply.structuredContent);
+    expect(curlOut).toMatchObject({
+      vulns: [{ id: 'CURL-CVE-2024-0853' }],
+      queryMeta: {
+        package: 'https://github.com/curl/curl',
+        ecosystem: 'GIT',
+        version: '8.5.0',
+        purl: curlPurl,
+        vulnCount: 1,
+      },
+    });
+    expect(curlOut.queryMeta).not.toHaveProperty('unverifiedGitTag');
+    expect(contentText(curlReply)).toContain(curlPurl);
+    expect(sent).toEqual([
+      { package: { name: 'https://github.com/curl/curl', ecosystem: 'GIT' }, version: '8.5.0' },
+    ]);
+
+    // 2. Mixed-case padded pkg:github -> inherits #106 dual-case lookup (2 OSV calls), echoes original purl
+    sent.length = 0;
+    const imPurl = 'pkg:github/%20ImageMagick/%20ImageMagick@%207.1.0-0';
+    const imReply = await runToolContract(osvQueryPackage, { purl: imPurl });
+    const imOut = osvQueryPackage.output.parse(imReply.structuredContent);
+    expect(imOut).toMatchObject({
+      vulns: [{ id: 'CVE-IM-2024-1', fixedVersions: ['7.1.0-1'] }],
+      queryMeta: {
+        package: 'https://github.com/ImageMagick/ImageMagick',
+        ecosystem: 'GIT',
+        version: '7.1.0-0',
+        purl: imPurl,
+        vulnCount: 1,
+      },
+    });
+    expect(imOut.queryMeta).not.toHaveProperty('unverifiedGitTag');
+    expect(contentText(imReply)).toContain(imPurl);
+    expect(contentText(imReply)).toContain('Fixed in 7.1.0-1');
+    expect(sent).toEqual([
+      {
+        package: { name: 'https://github.com/ImageMagick/ImageMagick', ecosystem: 'GIT' },
+        version: '7.1.0-0',
+      },
+      {
+        package: { name: 'https://github.com/imagemagick/imagemagick', ecosystem: 'GIT' },
+        version: '7.1.0-0',
+      },
+    ]);
+
+    // 3. page.advisoryId works on mixed-case pkg:github
+    const field = await runToolContract(osvQueryPackage, {
+      purl: imPurl,
+      page: { advisoryId: 'CVE-IM-2024-1', path: '/fixedVersions' },
+    });
+    expect(field.structuredContent).toMatchObject({ page: { entries: [{ value: '7.1.0-1' }] } });
+    expect(contentText(field)).toContain('7.1.0-1');
+
+    // 4. Batch rides mixed-case pkg:github dual targets in one preflight
+    sent.length = 0;
+    const batch = await runToolContract(osvQueryBatch, {
+      packages: [{ purl: 'pkg:github/ImageMagick/ImageMagick@7.1.0-0' }, { purl: curlPurl }],
+    });
+    expect(batch.structuredContent).toMatchObject({
+      results: [
+        {
+          name: 'https://github.com/ImageMagick/ImageMagick',
+          ecosystem: 'GIT',
+          version: '7.1.0-0',
+          purl: 'pkg:github/ImageMagick/ImageMagick@7.1.0-0',
+          vulnCount: 1,
+          vulns: [{ id: 'CVE-IM-2024-1' }],
+        },
+        {
+          name: 'https://github.com/curl/curl',
+          ecosystem: 'GIT',
+          version: '8.5.0',
+          purl: curlPurl,
+          vulnCount: 1,
+          vulns: [{ id: 'CURL-CVE-2024-0853' }],
+        },
+      ],
+      summary: { vulnerableCount: 2, cleanCount: 0, errorCount: 0 },
+    });
+    expect(sent).toEqual([
+      {
+        package: { name: 'https://github.com/ImageMagick/ImageMagick', ecosystem: 'GIT' },
+        version: '7.1.0-0',
+      },
+      {
+        package: { name: 'https://github.com/imagemagick/imagemagick', ecosystem: 'GIT' },
+        version: '7.1.0-0',
+      },
+      { package: { name: 'https://github.com/curl/curl', ecosystem: 'GIT' }, version: '8.5.0' },
+    ]);
+  });
+
+  it('refuses full commit hashes on pkg:github and GIT tuples before I/O with osv_query_commit recovery (#107)', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    initOsvApiService();
+    const sha1 = '395365ad2d9a6c3f1a35d5e268a6af2824129832';
+    const sha256 = 'A'.repeat(64);
+    for (const input of [
+      { purl: `pkg:github/curl/curl@${sha1}` },
+      { purl: 'pkg:github/curl/curl', version: sha256 },
+      { name: 'https://github.com/curl/curl', ecosystem: 'GIT', version: sha1 },
+      { name: 'https://github.com/curl/curl', ecosystem: 'GIT', version: sha256 },
+    ]) {
+      const reply = await runToolContract(osvQueryPackage, input);
+      expect(reply.isError).toBe(true);
+      expect(reply.structuredContent).toMatchObject({
+        error: {
+          message: expect.stringContaining('osv_query_commit'),
+          data: {
+            reason: 'invalid_version',
+            recovery: {
+              hint: 'Call osv_query_commit with this full commit hash, or pass a release tag instead.',
+            },
+          },
+        },
+      });
+      const text = contentText(reply);
+      expect(text).toContain('osv_query_commit');
+      expect(text).not.toContain('resolved version from the lockfile');
+    }
+
+    for (const [input, reason] of [
+      [{ purl: 'pkg:github/curl@8.5.0' }, 'invalid_purl'],
+      [{ purl: 'pkg:github/a/b/c@1.0.0' }, 'invalid_purl'],
+      [
+        { purl: 'pkg:github/curl/curl@8.5.0?repository_url=https://ghe.example.com' },
+        'unsupported_purl',
+      ],
+    ] as const) {
+      const reply = await runToolContract(osvQueryPackage, input);
+      expect(reply.isError).toBe(true);
+      expect(reply.structuredContent).toMatchObject({ error: { data: { reason } } });
+    }
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });

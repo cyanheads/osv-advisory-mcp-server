@@ -642,3 +642,281 @@ describe('GitHub Actions rows matched locally (#69)', () => {
     await expect(resume('40.2.3')).rejects.toMatchObject({ data: { reason: 'invalid_cursor' } });
   });
 });
+
+describe('GIT repository URL case handling in native batch (#106)', () => {
+  it('rides both mixed-case GIT targets in one POST /v1/querybatch call alongside single-target GIT rows, deduplicating IDs and omitting sourceNames', async () => {
+    const batchCalls: Array<
+      Array<{ package: { name: string; ecosystem: string }; version?: string }>
+    > = [];
+    const detailCalls: string[] = [];
+    const records: Record<string, RawOsvVulnerability> = {
+      'CVE-IM-1': { id: 'CVE-IM-1', summary: 'ImageMagick advisory' },
+      'OSV-HDF-1': { id: 'OSV-HDF-1', summary: 'HDF5 mixed-case advisory' },
+      'CVE-HDF-SHARED': { id: 'CVE-HDF-SHARED', summary: 'Shared across both spellings' },
+      'CVE-HDF-2': { id: 'CVE-HDF-2', summary: 'HDF5 lowercase advisory' },
+      'CURL-CVE-1': { id: 'CURL-CVE-1', summary: 'curl advisory' },
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+        if (parsed.pathname === '/v1/querybatch') {
+          const { queries } = JSON.parse(String(init?.body)) as {
+            queries: Array<{ package: { name: string; ecosystem: string }; version?: string }>;
+          };
+          batchCalls.push(queries);
+          return Response.json({
+            results: queries.map((q) => {
+              if (q.package.name === 'https://github.com/imagemagick/imagemagick') {
+                return { vulns: [{ id: 'CVE-IM-1' }] };
+              }
+              if (q.package.name === 'https://github.com/HDFGroup/hdf5') {
+                return { vulns: [{ id: 'OSV-HDF-1' }, { id: 'CVE-HDF-SHARED' }] };
+              }
+              if (q.package.name === 'https://github.com/hdfgroup/hdf5') {
+                return { vulns: [{ id: 'CVE-HDF-SHARED' }, { id: 'CVE-HDF-2' }] };
+              }
+              if (
+                q.package.name === 'https://github.com/curl/curl' ||
+                q.package.name === 'https://github.com/curl/curl.git'
+              ) {
+                return { vulns: [{ id: 'CURL-CVE-1' }] };
+              }
+              return {};
+            }),
+          });
+        }
+        if (parsed.pathname.startsWith('/v1/vulns/')) {
+          const id = decodeURIComponent(parsed.pathname.slice('/v1/vulns/'.length));
+          detailCalls.push(id);
+          return Response.json(records[id]);
+        }
+        throw new Error(`Unexpected request: ${parsed.pathname}`);
+      }),
+    );
+
+    const rows = await new OsvApiService().queryBatch(
+      [
+        {
+          name: 'https://github.com/ImageMagick/ImageMagick',
+          ecosystem: 'GIT',
+          version: '7.1.0-0',
+        },
+        { name: 'HTTPS://GitHub.com/HDFGroup/hdf5', ecosystem: 'GIT', version: '1.14.3' },
+        { name: 'HTTPS://GitHub.com/curl/curl', ecosystem: 'GIT', version: '8.5.0' },
+        { name: 'https://github.com/curl/curl.GIT', ecosystem: 'GIT', version: '8.5.0' },
+      ],
+      createMockContext(),
+    );
+
+    expect(batchCalls).toHaveLength(1);
+    expect(batchCalls[0]).toEqual([
+      {
+        package: { name: 'https://github.com/ImageMagick/ImageMagick', ecosystem: 'GIT' },
+        version: '7.1.0-0',
+      },
+      {
+        package: { name: 'https://github.com/imagemagick/imagemagick', ecosystem: 'GIT' },
+        version: '7.1.0-0',
+      },
+      {
+        package: { name: 'https://github.com/HDFGroup/hdf5', ecosystem: 'GIT' },
+        version: '1.14.3',
+      },
+      {
+        package: { name: 'https://github.com/hdfgroup/hdf5', ecosystem: 'GIT' },
+        version: '1.14.3',
+      },
+      { package: { name: 'https://github.com/curl/curl', ecosystem: 'GIT' }, version: '8.5.0' },
+      { package: { name: 'https://github.com/curl/curl.git', ecosystem: 'GIT' }, version: '8.5.0' },
+    ]);
+    // Shared CVE-HDF-SHARED and CURL-CVE-1 each hydrated once across targets/rows.
+    expect(detailCalls.sort()).toEqual([
+      'CURL-CVE-1',
+      'CVE-HDF-2',
+      'CVE-HDF-SHARED',
+      'CVE-IM-1',
+      'OSV-HDF-1',
+    ]);
+    expect(
+      rows.map((r) => ({
+        name: r.name,
+        ids: r.vulns.map((v) => v.id),
+        error: r.error,
+        truncated: r.truncated,
+      })),
+    ).toEqual([
+      {
+        name: 'https://github.com/ImageMagick/ImageMagick',
+        ids: ['CVE-IM-1'],
+        error: null,
+        truncated: false,
+      },
+      {
+        name: 'HTTPS://GitHub.com/HDFGroup/hdf5',
+        ids: ['OSV-HDF-1', 'CVE-HDF-SHARED', 'CVE-HDF-2'],
+        error: null,
+        truncated: false,
+      },
+      {
+        name: 'HTTPS://GitHub.com/curl/curl',
+        ids: ['CURL-CVE-1'],
+        error: null,
+        truncated: false,
+      },
+      {
+        name: 'https://github.com/curl/curl.GIT',
+        ids: ['CURL-CVE-1'],
+        error: null,
+        truncated: false,
+      },
+    ]);
+    for (const row of rows) {
+      expect(row).not.toHaveProperty('sourceNames');
+      expect(row).not.toHaveProperty('sourceResolutionUnavailable');
+    }
+  });
+
+  it('fails the GIT batch row if either target errors', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+        if (parsed.pathname === '/v1/querybatch') {
+          const { queries } = JSON.parse(String(init?.body)) as { queries: unknown[] };
+          if (queries.length === 2) {
+            return Response.json(
+              { code: 3, message: 'error in query at index 1: bad target' },
+              { status: 400 },
+            );
+          }
+          return Response.json({ results: [{ vulns: [{ id: 'OSV-HDF-1' }] }] });
+        }
+        if (parsed.pathname === '/v1/vulns/OSV-HDF-1') {
+          return Response.json({ id: 'OSV-HDF-1', summary: 'ok' });
+        }
+        throw new Error(`Unexpected request: ${parsed.pathname}`);
+      }),
+    );
+
+    const [row] = await new OsvApiService().queryBatch(
+      [{ name: 'https://github.com/HDFGroup/hdf5', ecosystem: 'GIT', version: '1.14.3' }],
+      createMockContext(),
+    );
+    expect(row).toMatchObject({
+      name: 'https://github.com/HDFGroup/hdf5',
+      vulns: [],
+      error: 'error in query at index 1: bad target',
+    });
+    expect(row).not.toHaveProperty('sourceNames');
+  });
+
+  it('emits a validated v2 cursor for capped mixed-case GIT rows and v1 cursor for capped host-only GIT rows', async () => {
+    const queryBodies: unknown[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+        if (parsed.pathname === '/v1/querybatch') {
+          const { queries } = JSON.parse(String(init?.body)) as {
+            queries: Array<{ package: { name: string } }>;
+          };
+          queryBodies.push(queries);
+          return Response.json({
+            results: queries.map((q) =>
+              q.package.name === 'https://github.com/curl/curl'
+                ? { vulns: [{ id: 'CURL-1' }], next_page_token: 'curl-p2' }
+                : {},
+            ),
+          });
+        }
+        if (parsed.pathname === '/v1/vulns/CURL-1') return Response.json({ id: 'CURL-1' });
+        if (parsed.pathname === '/v1/query') {
+          const body = JSON.parse(String(init?.body)) as { package: { name: string } };
+          queryBodies.push(body);
+          if (body.package.name === 'https://github.com/imagemagick/imagemagick') {
+            return Response.json({ vulns: [{ id: 'CVE-IM-1' }] });
+          }
+          return Response.json({ vulns: [{ id: 'CURL-2' }] });
+        }
+        throw new Error(`Unexpected request: ${parsed.pathname}`);
+      }),
+    );
+
+    const capped = new OsvApiService({ timeoutMs: 5000, maxQueryPages: 1 });
+    const rows = await capped.queryBatch(
+      [
+        {
+          name: 'https://github.com/ImageMagick/ImageMagick',
+          ecosystem: 'GIT',
+          version: '7.1.0-0',
+        },
+        { name: 'HTTPS://GitHub.com/curl/curl', ecosystem: 'GIT', version: '8.5.0' },
+      ],
+      createMockContext(),
+    );
+    expect(rows[0]).toMatchObject({
+      name: 'https://github.com/ImageMagick/ImageMagick',
+      vulns: [],
+      truncated: true,
+      error: null,
+      nextCursor: expect.any(String),
+    });
+    expect(rows[1]).toMatchObject({
+      name: 'HTTPS://GitHub.com/curl/curl',
+      vulns: [{ id: 'CURL-1' }],
+      truncated: true,
+      error: null,
+      nextCursor: expect.any(String),
+    });
+
+    const resumedIm = await capped.queryPackage(
+      'https://github.com/ImageMagick/ImageMagick',
+      'GIT',
+      '7.1.0-0',
+      createMockContext(),
+      undefined,
+      rows[0]!.nextCursor,
+    );
+    expect(resumedIm.invalid).toBe(false);
+    if (!resumedIm.invalid) {
+      expect(resumedIm.truncated).toBe(false);
+      expect(resumedIm.vulns.map((v) => v.id)).toEqual(['CVE-IM-1']);
+    }
+
+    const resumedCurl = await capped.queryPackage(
+      'HTTPS://GitHub.com/curl/curl',
+      'GIT',
+      '8.5.0',
+      createMockContext(),
+      undefined,
+      rows[1]!.nextCursor,
+    );
+    expect(resumedCurl.invalid).toBe(false);
+    if (!resumedCurl.invalid) {
+      expect(resumedCurl.truncated).toBe(false);
+      expect(resumedCurl.vulns.map((v) => v.id)).toEqual(['CURL-2']);
+    }
+    expect(queryBodies).toEqual([
+      [
+        {
+          package: { name: 'https://github.com/ImageMagick/ImageMagick', ecosystem: 'GIT' },
+          version: '7.1.0-0',
+        },
+        { package: { name: 'https://github.com/curl/curl', ecosystem: 'GIT' }, version: '8.5.0' },
+      ],
+      {
+        package: { name: 'https://github.com/imagemagick/imagemagick', ecosystem: 'GIT' },
+        version: '7.1.0-0',
+      },
+      {
+        package: { name: 'https://github.com/curl/curl', ecosystem: 'GIT' },
+        version: '8.5.0',
+        page_token: 'curl-p2',
+      },
+    ]);
+  });
+});
