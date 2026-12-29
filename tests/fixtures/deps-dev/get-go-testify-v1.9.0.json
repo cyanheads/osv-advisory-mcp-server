@@ -1,0 +1,31 @@
+{
+  "versionKey": {
+    "system": "GO",
+    "name": "github.com/stretchr/testify",
+    "version": "v1.9.0"
+  },
+  "publishedAt": "2024-02-29T14:36:18Z",
+  "isDefault": false,
+  "isDeprecated": false,
+  "deprecatedReason": "",
+  "licenses": ["MIT"],
+  "advisoryKeys": [],
+  "links": [
+    {
+      "label": "SOURCE_REPO",
+      "url": "https://github.com/stretchr/testify"
+    }
+  ],
+  "slsaProvenances": [],
+  "attestations": [],
+  "registries": [],
+  "relatedProjects": [
+    {
+      "projectKey": {
+        "id": "github.com/stretchr/testify"
+      },
+      "relationProvenance": "GO_ORIGIN",
+      "relationType": "SOURCE_REPO"
+    }
+  ]
+}

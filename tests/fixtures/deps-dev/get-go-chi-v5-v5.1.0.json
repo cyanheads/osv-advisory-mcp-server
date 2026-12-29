@@ -1,0 +1,38 @@
+{
+  "versionKey": {
+    "system": "GO",
+    "name": "github.com/go-chi/chi/v5",
+    "version": "v5.1.0"
+  },
+  "publishedAt": "2024-06-28T14:29:27Z",
+  "isDefault": false,
+  "isDeprecated": false,
+  "deprecatedReason": "",
+  "licenses": ["MIT"],
+  "advisoryKeys": [
+    { "id": "GHSA-j6qf-3m9c-vwj3" },
+    { "id": "GHSA-rjr7-jggh-pgcp" },
+    { "id": "GHSA-vrw8-fxc6-2r93" },
+    { "id": "GO-2026-5775" },
+    { "id": "GO-2026-5777" },
+    { "id": "GO-2026-6824" }
+  ],
+  "links": [
+    {
+      "label": "SOURCE_REPO",
+      "url": "https://github.com/go-chi/chi"
+    }
+  ],
+  "slsaProvenances": [],
+  "attestations": [],
+  "registries": [],
+  "relatedProjects": [
+    {
+      "projectKey": {
+        "id": "github.com/go-chi/chi"
+      },
+      "relationProvenance": "GO_ORIGIN",
+      "relationType": "SOURCE_REPO"
+    }
+  ]
+}

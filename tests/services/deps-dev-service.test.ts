@@ -17,6 +17,12 @@ function loadFixture(file: string): Record<string, unknown> {
   ) as Record<string, unknown>;
 }
 
+function loadRubyGemsFixture(file: string): Record<string, unknown> {
+  return JSON.parse(
+    readFileSync(new URL(`../fixtures/rubygems/${file}`, import.meta.url), 'utf8'),
+  ) as Record<string, unknown>;
+}
+
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -815,5 +821,728 @@ describe('DepsDevService caching, coalescing, deadlines, and cancellation', () =
     c3.abort(reason);
     await r3;
     expect(batchAborted).toBe(true);
+  });
+});
+
+describe('DepsDevService RubyGems v2 platform fallback (#103)', () => {
+  it('settles deps.dev not_found for platform-only gems via RubyGems v2, validates echoes, maps yanked/timestamps, and records OTel metrics', async () => {
+    const recorded: Array<{ value: number; attributes: Record<string, unknown> }> = [];
+    const fakeHistogram = {
+      record: vi.fn((value: number, attributes: Record<string, unknown>) => {
+        recorded.push({ value, attributes });
+      }),
+    };
+    vi.spyOn(metrics, 'getMeterProvider').mockReturnValue({
+      getMeter: () => ({ createHistogram: () => fakeHistogram }),
+    } as unknown as ReturnType<typeof metrics.getMeterProvider>);
+
+    const sorbetLinux = loadRubyGemsFixture('get-sorbet-static-0.6.13793-x86_64-linux.json');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'api.deps.dev') return new Response('not found', { status: 404 });
+        if (parsed.hostname === 'rubygems.org') {
+          if (
+            parsed.pathname === '/api/v2/rubygems/sorbet-static/versions/0.6.13793.json' &&
+            parsed.searchParams.get('platform') === 'x86_64-linux'
+          ) {
+            return Response.json(sorbetLinux);
+          }
+          if (
+            parsed.pathname === '/api/v2/rubygems/yanked-gem/versions/1.0.0.json' &&
+            parsed.searchParams.get('platform') === 'java'
+          ) {
+            // Sparse payload: omits version_created_at and version, supplies number + created_at + yanked: true
+            return Response.json({
+              name: 'yanked-gem',
+              number: '1.0.0',
+              platform: 'java',
+              created_at: '2024-02-03T04:05:06Z',
+              yanked: true,
+            });
+          }
+          return new Response('This version could not be found.', { status: 404 });
+        }
+        throw new Error(`Unexpected request: ${parsed.href}`);
+      }),
+    );
+
+    const service = new DepsDevService();
+    const ctx = createMockContext();
+
+    expect(
+      await service.verifyRelease(
+        { ecosystem: 'RubyGems', name: 'sorbet-static', version: '0.6.13793-X86_64-LINUX' },
+        ctx,
+      ),
+    ).toEqual({ status: 'found', publishedAt: '2026-12-18T06:39:07.986Z' });
+
+    expect(
+      await service.verifyRelease(
+        { ecosystem: 'RubyGems', name: 'yanked-gem', version: '1.0.0-java' },
+        ctx,
+      ),
+    ).toEqual({
+      status: 'found',
+      publishedAt: '2024-02-03T04:05:06Z',
+      deprecated: true,
+      deprecatedReason: 'yanked',
+    });
+
+    expect(
+      await service.verifyRelease(
+        { ecosystem: 'RubyGems', name: 'sorbet-static', version: '0.6.13793-arm64-darwin' },
+        ctx,
+      ),
+    ).toEqual({ status: 'not_found' });
+
+    expect(recorded).toContainEqual(
+      expect.objectContaining({
+        attributes: {
+          'http.request.method': 'GET',
+          'server.address': 'rubygems.org',
+          'http.response.status_code': 200,
+        },
+      }),
+    );
+    expect(recorded).toContainEqual(
+      expect.objectContaining({
+        attributes: {
+          'http.request.method': 'GET',
+          'server.address': 'rubygems.org',
+          'http.response.status_code': 404,
+        },
+      }),
+    );
+  });
+
+  it('uses platform-scoped cache TTLs (1h found, 5m not_found, 0 unchecked) and skips 5m deps.dev 404s on warm platform found hits', async () => {
+    let clock = 1_000_000;
+    const service = new DepsDevService({ now: () => clock });
+    const ctx = createMockContext();
+    let depsCalls = 0;
+    let rgCalls = 0;
+    const sorbetLinux = loadRubyGemsFixture('get-sorbet-static-0.6.13793-x86_64-linux.json');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'api.deps.dev') {
+          depsCalls++;
+          return new Response('not found', { status: 404 });
+        }
+        if (parsed.hostname === 'rubygems.org') {
+          rgCalls++;
+          if (parsed.searchParams.get('platform') === 'x86_64-linux') {
+            return Response.json(sorbetLinux);
+          }
+          return new Response('This version could not be found.', { status: 404 });
+        }
+        throw new Error(`Unexpected request: ${parsed.href}`);
+      }),
+    );
+
+    const validTarget = {
+      ecosystem: 'RubyGems',
+      name: 'sorbet-static',
+      version: '0.6.13793-x86_64-linux',
+    };
+    expect(await service.verifyRelease(validTarget, ctx)).toEqual({
+      status: 'found',
+      publishedAt: '2026-12-18T06:39:07.986Z',
+    });
+    expect(depsCalls).toBe(1);
+    expect(rgCalls).toBe(1);
+
+    // At +6 min: deps.dev 5m not_found expired, but 1h platform found is still warm -> 0 deps.dev & 0 RubyGems calls!
+    clock += 360_000;
+    expect(await service.verifyRelease(validTarget, ctx)).toEqual({
+      status: 'found',
+      publishedAt: '2026-12-18T06:39:07.986Z',
+    });
+    expect(depsCalls).toBe(1);
+    expect(rgCalls).toBe(1);
+
+    // At +1 h total: platform found expired -> re-fetches both.
+    clock += 3_240_000;
+    expect(await service.verifyRelease(validTarget, ctx)).toEqual({
+      status: 'found',
+      publishedAt: '2026-12-18T06:39:07.986Z',
+    });
+    expect(depsCalls).toBe(2);
+    expect(rgCalls).toBe(2);
+
+    // Platform not_found caches for 5 min (300_000 ms) without poisoning valid platform.
+    const badPlat = {
+      ecosystem: 'RubyGems',
+      name: 'sorbet-static',
+      version: '0.6.13793-mswin64',
+    };
+    expect(await service.verifyRelease(badPlat, ctx)).toEqual({ status: 'not_found' });
+    expect(depsCalls).toBe(2); // reused cached deps.dev not_found!
+    expect(rgCalls).toBe(3);
+
+    clock += 299_999;
+    expect(await service.verifyRelease(badPlat, ctx)).toEqual({ status: 'not_found' });
+    expect(rgCalls).toBe(3);
+
+    clock += 1;
+    expect(await service.verifyRelease(badPlat, ctx)).toEqual({ status: 'not_found' });
+    expect(depsCalls).toBe(3);
+    expect(rgCalls).toBe(4);
+  });
+
+  it('degrades to unchecked without caching on RubyGems 429/5xx, echo mismatches, malformed JSON, >5 redirects, >2 MiB bodies, and timeouts', async () => {
+    const service = new DepsDevService({ requestTimeoutMs: 500 });
+    const ctx = createMockContext();
+
+    const failCases: Array<[string, (name: string) => Promise<Response>]> = [
+      ['429', async () => new Response('rate limited', { status: 429 })],
+      ['500', async () => new Response('server error', { status: 500 })],
+      ['invalid JSON', async () => new Response('not-json', { status: 200 })],
+      [
+        'name mismatch',
+        async () =>
+          Response.json({
+            name: 'other-gem',
+            version: '1.0.0',
+            number: '1.0.0',
+            platform: 'java',
+          }),
+      ],
+      [
+        'version mismatch',
+        async (name) =>
+          Response.json({
+            name,
+            version: '1.0.1',
+            number: '1.0.1',
+            platform: 'java',
+          }),
+      ],
+      [
+        'number vs version mismatch',
+        async (name) =>
+          Response.json({
+            name,
+            version: '1.0.0',
+            number: '9.9.9',
+            platform: 'java',
+          }),
+      ],
+      ['missing version and number', async (name) => Response.json({ name, platform: 'java' })],
+      [
+        'platform mismatch (arbitrary build)',
+        async (name) =>
+          Response.json({
+            name,
+            version: '1.0.0',
+            number: '1.0.0',
+            platform: 'x86_64-linux',
+          }),
+      ],
+      [
+        '>2 MiB response body',
+        async (name) =>
+          new Response(
+            JSON.stringify({
+              name,
+              version: '1.0.0',
+              platform: 'java',
+              info: 'x'.repeat(2 * 1024 * 1024 + 1024),
+            }),
+            { status: 200 },
+          ),
+      ],
+      [
+        '>5 redirects',
+        async () =>
+          new Response(null, {
+            status: 302,
+            headers: { location: 'https://rubygems.org/redirect-loop' },
+          }),
+      ],
+      [
+        'network error',
+        async () => {
+          throw new TypeError('offline');
+        },
+      ],
+    ];
+
+    for (const [index, [, rgResponder]] of failCases.entries()) {
+      let rgHits = 0;
+      const name = `fail-${index}`;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string | URL) => {
+          const parsed = new URL(String(url));
+          if (parsed.hostname === 'api.deps.dev') return new Response('not found', { status: 404 });
+          rgHits++;
+          return rgResponder(name);
+        }),
+      );
+      const target = { ecosystem: 'RubyGems', name, version: '1.0.0-java' };
+      expect(await service.verifyRelease(target, ctx)).toEqual({ status: 'unchecked' });
+      const firstHits = rgHits;
+      // Second call must hit RubyGems again because unchecked is never cached.
+      expect(await service.verifyRelease(target, ctx)).toEqual({ status: 'unchecked' });
+      expect(rgHits).toBeGreaterThan(firstHits);
+    }
+
+    // Never calls RubyGems when deps.dev itself degraded to unchecked (503).
+    let rgCalledOnDepsDown = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'api.deps.dev') return new Response('down', { status: 503 });
+        rgCalledOnDepsDown++;
+        return Response.json({});
+      }),
+    );
+    expect(
+      await service.verifyRelease(
+        { ecosystem: 'RubyGems', name: 'sorbet-static', version: '0.6.13793-x86_64-linux' },
+        ctx,
+      ),
+    ).toEqual({ status: 'unchecked' });
+    expect(rgCalledOnDepsDown).toBe(0);
+  });
+
+  it('caps batch RubyGems fallback at <=20 uncached GETs, concurrency <=4, and short-circuits immediately on HTTP 429', async () => {
+    let active = 0;
+    let peak = 0;
+    let rgCalls = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'api.deps.dev' && parsed.pathname === '/v3alpha/versionbatch') {
+          const { requests } = JSON.parse(String(init?.body)) as {
+            requests: Array<{ versionKey: { system: string; name: string; version: string } }>;
+          };
+          return Response.json({
+            responses: requests.map((request) => ({ request })),
+            nextPageToken: '',
+          });
+        }
+        if (parsed.hostname === 'rubygems.org') {
+          rgCalls++;
+          active++;
+          peak = Math.max(peak, active);
+          await new Promise((resolve) => setTimeout(resolve, 2));
+          active--;
+          const match = /^\/api\/v2\/rubygems\/([^/]+)\/versions\/([^/]+)\.json$/.exec(
+            parsed.pathname,
+          );
+          return Response.json({
+            name: decodeURIComponent(match?.[1] ?? ''),
+            version: decodeURIComponent(match?.[2] ?? ''),
+            number: decodeURIComponent(match?.[2] ?? ''),
+            platform: parsed.searchParams.get('platform') ?? '',
+            version_created_at: '2026-01-01T00:00:00Z',
+            yanked: false,
+          });
+        }
+        throw new Error(`Unexpected request: ${parsed.href}`);
+      }),
+    );
+
+    // 25 unique uncached platform-only gems (plus 5 duplicates -> still 25 unique)
+    const service = new DepsDevService({ batchConcurrency: 10 });
+    const targets = [
+      ...Array.from({ length: 25 }, (_, i) => ({
+        ecosystem: 'RubyGems',
+        name: `gem-${i}`,
+        version: '1.0.0-x86_64-linux',
+      })),
+      ...Array.from({ length: 5 }, (_, i) => ({
+        ecosystem: 'RubyGems',
+        name: `gem-${i}`,
+        version: '1.0.0-x86_64-linux',
+      })),
+    ];
+
+    const results = await service.verifyBatch(targets, createMockContext());
+    expect(rgCalls).toBe(20);
+    expect(peak).toBeLessThanOrEqual(4);
+    expect(results.slice(0, 20).every((r) => r?.status === 'found')).toBe(true);
+    expect(results.slice(20, 25).every((r) => r?.status === 'unchecked')).toBe(true);
+    expect(results.slice(25, 30).every((r) => r?.status === 'found')).toBe(true);
+
+    // HTTP 429 short-circuits the rest of the batch immediately.
+    let rg429Calls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'api.deps.dev' && parsed.pathname === '/v3alpha/versionbatch') {
+          const { requests } = JSON.parse(String(init?.body)) as {
+            requests: Array<{ versionKey: { system: string; name: string; version: string } }>;
+          };
+          return Response.json({
+            responses: requests.map((request) => ({ request })),
+            nextPageToken: '',
+          });
+        }
+        if (parsed.hostname === 'rubygems.org') {
+          rg429Calls++;
+          return new Response('Too Many Requests', { status: 429 });
+        }
+        throw new Error(`Unexpected request: ${parsed.href}`);
+      }),
+    );
+
+    const rateLimitedService = new DepsDevService();
+    const rateLimitedTargets = Array.from({ length: 15 }, (_, i) => ({
+      ecosystem: 'RubyGems',
+      name: `rl-gem-${i}`,
+      version: '1.0.0-java',
+    }));
+    const rlResults = await rateLimitedService.verifyBatch(rateLimitedTargets, createMockContext());
+    expect(rlResults.every((r) => r?.status === 'unchecked')).toBe(true);
+    // At most the initial concurrency wave (<= 4) could be in-flight before 429 short-circuits the rest.
+    expect(rg429Calls).toBeLessThanOrEqual(4);
+  });
+
+  it('serves cached platform hits without counting against the 20-GET cap, skips deps.dev on warm batch found hits, and handles explicit platform/sparse payloads/5 redirects', async () => {
+    let clock = 1_000_000;
+    const service = new DepsDevService({ now: () => clock });
+    const ctx = createMockContext();
+    let depsCalls = 0;
+    let rgCalls = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'api.deps.dev') {
+          depsCalls++;
+          if (parsed.pathname === '/v3alpha/versionbatch') {
+            const { requests } = JSON.parse(String(init?.body)) as {
+              requests: Array<{ versionKey: { system: string; name: string; version: string } }>;
+            };
+            return Response.json({
+              responses: requests.map((request) => ({ request })),
+              nextPageToken: '',
+            });
+          }
+          return new Response('not found', { status: 404 });
+        }
+        if (parsed.hostname === 'rubygems.org') {
+          rgCalls++;
+          if (parsed.pathname === '/api/v2/rubygems/RedCloth/versions/4.3.2.json') {
+            // Sparse payload with no timestamps and no yanked flag
+            return Response.json({
+              name: 'RedCloth',
+              version: '4.3.2',
+              platform: 'x86_64-linux',
+            });
+          }
+          if (parsed.pathname === '/api/v2/rubygems/redir-gem/versions/1.0.0.json') {
+            return new Response(null, {
+              status: 302,
+              headers: { location: 'https://rubygems.org/redir-hop/1' },
+            });
+          }
+          const hop = /^\/redir-hop\/(\d+)$/.exec(parsed.pathname);
+          if (hop) {
+            const n = Number(hop[1]);
+            if (n < 5) {
+              return new Response(null, {
+                status: 302,
+                headers: { location: `https://rubygems.org/redir-hop/${n + 1}` },
+              });
+            }
+            return Response.json({
+              name: 'redir-gem',
+              version: '1.0.0',
+              number: '1.0.0',
+              platform: 'java',
+            });
+          }
+          const match = /^\/api\/v2\/rubygems\/([^/]+)\/versions\/([^/]+)\.json$/.exec(
+            parsed.pathname,
+          );
+          const name = decodeURIComponent(match?.[1] ?? '');
+          if (name.startsWith('cached-nf-')) {
+            return new Response('not found', { status: 404 });
+          }
+          return Response.json({
+            name,
+            version: decodeURIComponent(match?.[2] ?? ''),
+            number: decodeURIComponent(match?.[2] ?? ''),
+            platform: parsed.searchParams.get('platform') ?? '',
+            version_created_at: '2026-01-01T00:00:00Z',
+          });
+        }
+        throw new Error(`Unexpected request: ${parsed.href}`);
+      }),
+    );
+
+    // 1. Explicit platform + case-sensitive gem name + sparse payload (omits publishedAt/deprecated)
+    expect(
+      await service.verifyRelease(
+        { ecosystem: 'RubyGems', name: 'RedCloth', version: '4.3.2', platform: 'X86_64-LINUX' },
+        ctx,
+      ),
+    ).toEqual({ status: 'found' });
+
+    // 2. Exactly 5 redirects succeeds
+    expect(
+      await service.verifyRelease(
+        { ecosystem: 'RubyGems', name: 'redir-gem', version: '1.0.0', platform: 'java' },
+        ctx,
+      ),
+    ).toEqual({ status: 'found' });
+
+    // 3. Dot-segment gem name guard avoids path collapse on rubygems.org (0 RubyGems calls)
+    const beforeDot = rgCalls;
+    expect(
+      await service.verifyRelease(
+        { ecosystem: 'RubyGems', name: '..', version: '1.0.0', platform: 'java' },
+        ctx,
+      ),
+    ).toEqual({ status: 'not_found' });
+    expect(rgCalls).toBe(beforeDot);
+
+    // 4. Warm platform `found` hit in verifyBatch skips deps.dev after 5-min deps.dev TTL expires
+    clock += 360_000;
+    const beforeWarmBatchDeps = depsCalls;
+    const beforeWarmBatchRg = rgCalls;
+    expect(
+      await service.verifyBatch(
+        [{ ecosystem: 'RubyGems', name: 'RedCloth', version: '4.3.2', platform: 'x86_64-linux' }],
+        ctx,
+      ),
+    ).toEqual([{ status: 'found' }]);
+    expect(depsCalls).toBe(beforeWarmBatchDeps);
+    expect(rgCalls).toBe(beforeWarmBatchRg);
+
+    // 5. Warm cached not_found entries do NOT consume the 20-GET uncached batch cap
+    for (let i = 0; i < 3; i++) {
+      expect(
+        await service.verifyRelease(
+          { ecosystem: 'RubyGems', name: `cached-nf-${i}`, version: '1.0.0-java' },
+          ctx,
+        ),
+      ).toEqual({ status: 'not_found' });
+    }
+    const beforeCapBatchRg = rgCalls;
+    const capTargets = [
+      ...Array.from({ length: 3 }, (_, i) => ({
+        ecosystem: 'RubyGems',
+        name: `cached-nf-${i}`,
+        version: '1.0.0-java',
+      })),
+      ...Array.from({ length: 22 }, (_, i) => ({
+        ecosystem: 'RubyGems',
+        name: `fresh-gem-${i}`,
+        version: '1.0.0-java',
+      })),
+    ];
+    const capResults = await service.verifyBatch(capTargets, ctx);
+    expect(rgCalls - beforeCapBatchRg).toBe(20);
+    expect(capResults.slice(0, 3)).toEqual([
+      { status: 'not_found' },
+      { status: 'not_found' },
+      { status: 'not_found' },
+    ]);
+    expect(capResults.slice(3, 23).every((r) => r?.status === 'found')).toBe(true);
+    expect(capResults.slice(23, 25)).toEqual([{ status: 'unchecked' }, { status: 'unchecked' }]);
+  });
+
+  it('coalesces concurrent RubyGems fallback loads across batch and single calls, isolates caller abort, and enforces stalled-stream timeout and shared batchBudgetMs', async () => {
+    const sorbetLinux = loadRubyGemsFixture('get-sorbet-static-0.6.13793-x86_64-linux.json');
+    const rgEntered = Promise.withResolvers<void>();
+    const rgGate = Promise.withResolvers<Response>();
+    let rgFetches = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'api.deps.dev') {
+          if (parsed.pathname === '/v3alpha/versionbatch') {
+            const { requests } = JSON.parse(String(init?.body)) as {
+              requests: Array<{ versionKey: { system: string; name: string; version: string } }>;
+            };
+            return Response.json({
+              responses: requests.map((request) => ({ request })),
+              nextPageToken: '',
+            });
+          }
+          return new Response('not found', { status: 404 });
+        }
+        rgFetches++;
+        rgEntered.resolve();
+        return rgGate.promise;
+      }),
+    );
+
+    const service = new DepsDevService();
+    const callerA = new AbortController();
+    const callerB = new AbortController();
+    const reasonA = new DOMException('Caller A cancelled', 'AbortError');
+
+    const batchA = service.verifyBatch(
+      [{ ecosystem: 'RubyGems', name: 'sorbet-static', version: '0.6.13793-x86_64-linux' }],
+      createMockContext({ signal: callerA.signal }),
+    );
+    await rgEntered.promise;
+    const singleB = service.verifyRelease(
+      {
+        ecosystem: 'RubyGems',
+        name: 'sorbet-static',
+        version: '0.6.13793',
+        platform: 'x86_64-linux',
+      },
+      createMockContext({ signal: callerB.signal }),
+    );
+    // Let singleB finish its cached deps.dev read and attach to the in-flight RubyGems load.
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+    expect(rgFetches).toBe(1);
+
+    const aRejected = expect(batchA).rejects.toBe(reasonA);
+    callerA.abort(reasonA);
+    await aRejected;
+
+    rgGate.resolve(Response.json(sorbetLinux));
+    expect(await singleB).toEqual({
+      status: 'found',
+      publishedAt: '2026-12-18T06:39:07.986Z',
+    });
+
+    // Stalled RubyGems 200 stream degrades to unchecked on requestTimeoutMs and cancels the stream
+    vi.useFakeTimers();
+    let streamCancelled = false;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'api.deps.dev') return new Response('not found', { status: 404 });
+        const stream = new ReadableStream<Uint8Array>({
+          start() {},
+          cancel() {
+            streamCancelled = true;
+          },
+        });
+        return new Response(stream, { status: 200 });
+      }),
+    );
+    const timeoutService = new DepsDevService({ requestTimeoutMs: 400 });
+    const stalled = timeoutService.verifyRelease(
+      { ecosystem: 'RubyGems', name: 'stalled-rg', version: '1.0.0-java' },
+      createMockContext(),
+    );
+    await vi.advanceTimersByTimeAsync(400);
+    expect(await stalled).toEqual({ status: 'unchecked' });
+    expect(streamCancelled).toBe(true);
+
+    // Shared batchBudgetMs: slow deps.dev consumes budget -> RubyGems degrades to unchecked within shared ceiling
+    let rgBudgetCalls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'api.deps.dev') {
+          const { requests } = JSON.parse(String(init?.body)) as {
+            requests: Array<{ versionKey: { system: string; name: string; version: string } }>;
+          };
+          return new Promise<Response>((resolve) =>
+            setTimeout(
+              () =>
+                resolve(
+                  Response.json({
+                    responses: requests.map((request) => ({ request })),
+                    nextPageToken: '',
+                  }),
+                ),
+              900,
+            ),
+          );
+        }
+        rgBudgetCalls++;
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+            once: true,
+          });
+        });
+      }),
+    );
+    const budgetService = new DepsDevService({ requestTimeoutMs: 5_000, batchBudgetMs: 1_000 });
+    const budgetPending = budgetService.verifyBatch(
+      [{ ecosystem: 'RubyGems', name: 'budget-rg', version: '1.0.0-java' }],
+      createMockContext(),
+    );
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await budgetPending).toEqual([{ status: 'unchecked' }]);
+    expect(rgBudgetCalls).toBe(1);
+  });
+
+  it('clones cached ReleaseVerification objects so caller mutations never poison the cache', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string | URL) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'api.deps.dev') {
+          if (parsed.pathname === '/v3alpha/versionbatch') {
+            return Promise.resolve(
+              Response.json({
+                responses: [
+                  {
+                    request: {
+                      versionKey: { system: 'RUBYGEMS', name: 'iso-gem', version: '1.0.0' },
+                    },
+                  },
+                ],
+              }),
+            );
+          }
+          return Promise.resolve(new Response('not found', { status: 404 }));
+        }
+        return Promise.resolve(
+          Response.json({
+            name: 'iso-gem',
+            version: '1.0.0',
+            platform: 'x86_64-linux',
+            version_created_at: '2026-03-03T00:00:00Z',
+          }),
+        );
+      }),
+    );
+
+    const svc = new DepsDevService();
+    const first = await svc.verifyRelease(
+      { ecosystem: 'RubyGems', name: 'iso-gem', version: '1.0.0-x86_64-linux' },
+      createMockContext(),
+    );
+    expect(first).toEqual({ status: 'found', publishedAt: '2026-03-03T00:00:00Z' });
+    if (first) {
+      first.status = 'not_found';
+      first.publishedAt = 'MUTATED';
+    }
+
+    const second = await svc.verifyRelease(
+      { ecosystem: 'RubyGems', name: 'iso-gem', version: '1.0.0-x86_64-linux' },
+      createMockContext(),
+    );
+    expect(second).toEqual({ status: 'found', publishedAt: '2026-03-03T00:00:00Z' });
+
+    const batch = await svc.verifyBatch(
+      [
+        { ecosystem: 'RubyGems', name: 'iso-gem', version: '1.0.0-x86_64-linux' },
+        { ecosystem: 'RubyGems', name: 'iso-gem', version: '1.0.0-x86_64-linux' },
+      ],
+      createMockContext(),
+    );
+    expect(batch).toEqual([
+      { status: 'found', publishedAt: '2026-03-03T00:00:00Z' },
+      { status: 'found', publishedAt: '2026-03-03T00:00:00Z' },
+    ]);
+    expect(batch[0]).not.toBe(batch[1]);
   });
 });

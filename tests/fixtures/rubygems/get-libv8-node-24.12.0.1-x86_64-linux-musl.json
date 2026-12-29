@@ -1,0 +1,63 @@
+{
+  "name": "libv8-node",
+  "downloads": 24073919,
+  "version": "24.12.0.1",
+  "version_created_at": "2025-12-26T04:59:49.476Z",
+  "version_downloads": 28622,
+  "platform": "x86_64-linux-musl",
+  "ruby_abi": null,
+  "authors": "",
+  "info": "Node.JS's V8 JavaScript engine for multiplatform goodness",
+  "licenses": ["MIT"],
+  "metadata": {
+    "rubygems_mfa_required": "true"
+  },
+  "yanked": false,
+  "sha": "7563175534c40893815bfd28e8fe27e12ff1656700c7208f53de06d14001712b",
+  "spec_sha": "31a44421e629bf5079a8f8e806cc534813c3dd2d0783da6cfc7d2bce89b78df1",
+  "project_uri": "https://rubygems.org/gems/libv8-node",
+  "gem_uri": "https://rubygems.org/gems/libv8-node-24.12.0.1-x86_64-linux-musl.gem",
+  "homepage_uri": "https://github.com/rubyjs/libv8-node",
+  "wiki_uri": null,
+  "documentation_uri": "https://www.rubydoc.info/gems/libv8-node/24.12.0.1",
+  "mailing_list_uri": null,
+  "source_code_uri": null,
+  "bug_tracker_uri": null,
+  "changelog_uri": null,
+  "funding_uri": null,
+  "dependencies": {
+    "development": [
+      {
+        "name": "base64",
+        "requirements": ">= 0"
+      },
+      {
+        "name": "logger",
+        "requirements": ">= 0"
+      },
+      {
+        "name": "mutex_m",
+        "requirements": ">= 0"
+      },
+      {
+        "name": "rake",
+        "requirements": "~> 12"
+      },
+      {
+        "name": "rubocop",
+        "requirements": ">= 1.8.0"
+      }
+    ],
+    "runtime": []
+  },
+  "built_at": "1980-01-02T00:00:00.000Z",
+  "created_at": "2025-12-26T04:59:49.476Z",
+  "description": "Node.JS's V8 JavaScript engine for multiplatform goodness",
+  "downloads_count": 28622,
+  "number": "24.12.0.1",
+  "summary": "Node.JS's V8 JavaScript engine",
+  "rubygems_version": ">= 0",
+  "ruby_version": ">= 0",
+  "prerelease": false,
+  "requirements": []
+}

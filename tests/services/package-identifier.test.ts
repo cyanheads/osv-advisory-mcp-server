@@ -156,37 +156,95 @@ describe('OSV wire package coordinates', () => {
     ['Nvidia-BlueField:24.04:LTS', 'Ubuntu:Nvidia-BlueField:24.04:LTS', false],
     ['Pro:FIPS:22.04:LTS', 'Ubuntu:Pro:FIPS:22.04:LTS', true],
     ['ESM:16.04', 'Ubuntu:ESM:16.04', true],
+    // Canonical slash-form Ubuntu PURL distro qualifiers (#100): all 26 published pairs + extra Pro LTS + case variants
+    ['trusty/esm', 'Ubuntu:Pro:14.04:LTS', false],
+    ['TRUSTY/ESM', 'Ubuntu:Pro:14.04:LTS', false],
+    ['esm-infra/xenial', 'Ubuntu:Pro:16.04:LTS', false],
+    ['ESM-INFRA/XENIAL', 'Ubuntu:Pro:16.04:LTS', false],
+    ['esm-infra/bionic', 'Ubuntu:Pro:18.04:LTS', false],
+    ['esm-infra/focal', 'Ubuntu:Pro:20.04:LTS', false],
+    ['esm-infra/jammy', 'Ubuntu:Pro:22.04:LTS', false],
+    ['esm-infra-legacy/trusty', 'Ubuntu:Pro:14.04:LTS', false],
+    ['esm-infra-legacy/xenial', 'Ubuntu:Pro:16.04:LTS', false],
+    ['esm-apps/xenial', 'Ubuntu:Pro:16.04:LTS', false],
+    ['esm-apps/bionic', 'Ubuntu:Pro:18.04:LTS', false],
+    ['esm-apps/focal', 'Ubuntu:Pro:20.04:LTS', false],
+    ['esm-apps/jammy', 'Ubuntu:Pro:22.04:LTS', false],
+    ['esm-apps/noble', 'Ubuntu:Pro:24.04:LTS', false],
+    ['esm-apps/resolute', 'Ubuntu:Pro:26.04:LTS', false],
+    ['esm-apps-legacy/xenial', 'Ubuntu:Pro:16.04:LTS', false],
+    ['fips/xenial', 'Ubuntu:Pro:FIPS:16.04:LTS', false],
+    ['fips/bionic', 'Ubuntu:Pro:FIPS:18.04:LTS', false],
+    ['fips/focal', 'Ubuntu:Pro:FIPS:20.04:LTS', false],
+    ['fips-updates/xenial', 'Ubuntu:Pro:FIPS-updates:16.04:LTS', false],
+    ['fips-updates/bionic', 'Ubuntu:Pro:FIPS-updates:18.04:LTS', false],
+    ['fips-updates/focal', 'Ubuntu:Pro:FIPS-updates:20.04:LTS', false],
+    ['fips-updates/jammy', 'Ubuntu:Pro:FIPS-updates:22.04:LTS', false],
+    ['FIPS-UPDATES/JAMMY', 'Ubuntu:Pro:FIPS-updates:22.04:LTS', false],
+    ['fips-updates/noble', 'Ubuntu:Pro:FIPS-updates:24.04:LTS', false],
+    ['fips-preview/jammy', 'Ubuntu:Pro:FIPS-preview:22.04:LTS', false],
+    ['realtime/jammy', 'Ubuntu:Pro:Realtime:22.04:LTS', false],
+    ['realtime/noble', 'Ubuntu:Pro:Realtime:24.04:LTS', false],
+    ['bluefield/jammy', 'Ubuntu:Nvidia-BlueField:22.04:LTS', false],
+    ['bluefield/noble', 'Ubuntu:Nvidia-BlueField:24.04:LTS', false],
+    // Unpopulated LTS variant slash pairs normalize to :LTS with unverifiedEcosystemSuffix (#100)
+    ['fips/jammy', 'Ubuntu:Pro:FIPS:22.04:LTS', true],
+    ['fips/noble', 'Ubuntu:Pro:FIPS:24.04:LTS', true],
+    ['fips/trusty', 'Ubuntu:Pro:FIPS:14.04:LTS', true],
+    ['realtime/focal', 'Ubuntu:Pro:Realtime:20.04:LTS', true],
+    ['bluefield/focal', 'Ubuntu:Nvidia-BlueField:20.04:LTS', true],
+    ['fips-preview/focal', 'Ubuntu:Pro:FIPS-preview:20.04:LTS', true],
+    ['fips-preview/noble', 'Ubuntu:Pro:FIPS-preview:24.04:LTS', true],
+    ['fips-updates/resolute', 'Ubuntu:Pro:FIPS-updates:26.04:LTS', true],
   ] as const)(
-    'scopes exact Ubuntu PURL distro %s to release tuple %s (#94, #93)',
+    'scopes exact Ubuntu PURL distro %s to release tuple %s (#94, #93, #100)',
     (distro, ecosystem, unverified) => {
-      const encoded = encodeURIComponent(distro);
-      const embeddedPurl = `pkg:deb/ubuntu/libssl3@3.0.2-0ubuntu1?distro=${encoded}`;
-      const embedded = resolvePackage({ purl: embeddedPurl });
-      expect(embedded).toMatchObject({
-        name: 'libssl3',
-        ecosystem,
-        version: '3.0.2-0ubuntu1',
-        purl: embeddedPurl,
-        embeddedVersion: true,
-      });
-      expect(embedded.wirePurl).toBeUndefined();
-      if (unverified) expect(embedded.unverifiedEcosystemSuffix).toBe(true);
-      else expect(embedded).not.toHaveProperty('unverifiedEcosystemSuffix');
-      expect(packageBody(embedded)).toEqual({
-        package: { name: 'libssl3', ecosystem },
-        version: '3.0.2-0ubuntu1',
-      });
+      const forms = distro.includes('/')
+        ? [encodeURIComponent(distro), distro]
+        : [encodeURIComponent(distro)];
+      for (const encoded of forms) {
+        const embeddedPurl = `pkg:deb/ubuntu/libssl3@3.0.2-0ubuntu1?distro=${encoded}`;
+        const embedded = resolvePackage({ purl: embeddedPurl });
+        expect(embedded).toMatchObject({
+          name: 'libssl3',
+          ecosystem,
+          version: '3.0.2-0ubuntu1',
+          purl: embeddedPurl,
+          embeddedVersion: true,
+        });
+        expect(embedded.wirePurl).toBeUndefined();
+        if (unverified) expect(embedded.unverifiedEcosystemSuffix).toBe(true);
+        else expect(embedded).not.toHaveProperty('unverifiedEcosystemSuffix');
+        expect(packageBody(embedded)).toEqual({
+          package: { name: 'libssl3', ecosystem },
+          version: '3.0.2-0ubuntu1',
+        });
 
-      const separatePurl = `pkg:deb/ubuntu/libssl3?distro=${encoded}`;
-      const separate = resolvePackage({ purl: separatePurl, version: '3.0.2-0ubuntu1' });
-      expect(separate).toMatchObject({
-        name: 'libssl3',
-        ecosystem,
-        version: '3.0.2-0ubuntu1',
-        purl: separatePurl,
-        embeddedVersion: false,
-      });
-      expect(separate.wirePurl).toBeUndefined();
+        const separatePurl = `pkg:deb/ubuntu/libssl3?distro=${encoded}`;
+        const separate = resolvePackage({ purl: separatePurl, version: '3.0.2-0ubuntu1' });
+        expect(separate).toMatchObject({
+          name: 'libssl3',
+          ecosystem,
+          version: '3.0.2-0ubuntu1',
+          purl: separatePurl,
+          embeddedVersion: false,
+        });
+        expect(separate.wirePurl).toBeUndefined();
+        if (unverified) expect(separate.unverifiedEcosystemSuffix).toBe(true);
+        else expect(separate).not.toHaveProperty('unverifiedEcosystemSuffix');
+
+        const wide = resolvePackage({ purl: separatePurl, version: null });
+        expect(wide).toMatchObject({
+          name: 'libssl3',
+          ecosystem,
+          version: null,
+          purl: separatePurl,
+          embeddedVersion: false,
+        });
+        expect(wide.wirePurl).toBeUndefined();
+        if (unverified) expect(wide.unverifiedEcosystemSuffix).toBe(true);
+        else expect(wide).not.toHaveProperty('unverifiedEcosystemSuffix');
+      }
     },
   );
 
@@ -205,8 +263,26 @@ describe('OSV wire package coordinates', () => {
     'Pro:24.10:LTS',
     'Pro::22.04',
     'Pro:FIPS-updates:24.10:LTS',
+    'Pro:FIPS:noble',
+    'Pro:Realtime:focal',
+    'Pro:FIPS:44.04:',
+    'oracular:lts',
+    'Pro:oracular:lts',
+    'esm-infra/oracular',
+    'esm-apps/questing',
+    'fips/oracular',
+    'bluefield/oracular',
+    'ros-esm/jammy',
+    'cis/jammy',
+    'esm/xenial',
+    'xenial/esm',
+    'fips-updates/22.04',
+    'fips/unknown',
+    'fips/jammy/extra',
+    'fips/',
+    '/jammy',
   ])(
-    'rejects malformed exact Ubuntu PURL distro %s with non-looping qualifier phrasing (#94, #93)',
+    'rejects malformed exact Ubuntu PURL distro %s with non-looping qualifier phrasing (#94, #93, #100, #104)',
     (distro) => {
       let caught: unknown;
       try {
@@ -234,22 +310,95 @@ describe('OSV wire package coordinates', () => {
     },
   );
 
-  it('scopes padded exact Ubuntu codename PURL while echoing original PURL (#94)', () => {
-    const purl = 'pkg:deb/ubuntu/libssl3@3.0.2-0ubuntu1?distro=%20jammy';
-    const resolved = resolvePackage({ purl });
-    expect(resolved).toMatchObject({
-      name: 'libssl3',
-      ecosystem: 'Ubuntu:22.04:LTS',
-      version: '3.0.2-0ubuntu1',
-      purl,
-      embeddedVersion: true,
-    });
-    expect(resolved.wirePurl).toBeUndefined();
-    expect(packageBody(resolved)).toEqual({
-      package: { name: 'libssl3', ecosystem: 'Ubuntu:22.04:LTS' },
-      version: '3.0.2-0ubuntu1',
-    });
-  });
+  it.each([
+    [
+      'Pro:FIPS:jammy',
+      ['distro=Pro:FIPS-updates:22.04:LTS', 'distro=Pro:FIPS-preview:22.04:LTS'],
+      ['20.04:LTS', 'Pro:FIPS:22.04:LTS'],
+    ],
+    ['Pro:FIPS:noble', ['distro=Pro:FIPS-updates:24.04:LTS'], ['20.04:LTS', 'Pro:FIPS:24.04:LTS']],
+    [
+      'Pro:Realtime:focal',
+      ['distro=20.04', 'distro=Pro:20.04:LTS'],
+      ['22.04:LTS', 'Pro:Realtime:20.04:LTS'],
+    ],
+    [
+      'Pro:FIPS-updates:24.10:LTS',
+      ['distro=24.10 for this non-LTS release'],
+      ['22.04:LTS', 'Pro:FIPS-updates:24.10'],
+    ],
+    ['Pro:FIPS:44.04:', ['distro=44.04', 'distro=Pro:44.04'], ['20.04:LTS']],
+    ['oracular:lts', ['distro=24.10 for this non-LTS release'], ['22.04:LTS']],
+    ['Pro:oracular:lts', ['distro=Pro:24.10 for this non-LTS release'], ['22.04:LTS']],
+    ['esm-infra/oracular', ['distro=24.10 for this non-LTS release'], ['Pro:24.10', '22.04:LTS']],
+    [
+      'esm-infra-legacy/oracular',
+      ['distro=24.10 for this non-LTS release'],
+      ['Pro:24.10', '22.04:LTS'],
+    ],
+    ['esm-apps/questing', ['distro=25.10 for this non-LTS release'], ['Pro:25.10', '22.04:LTS']],
+    [
+      'esm-apps-legacy/plucky',
+      ['distro=25.04 for this non-LTS release'],
+      ['Pro:25.04', '22.04:LTS'],
+    ],
+    ['fips/oracular', ['distro=24.10 for this non-LTS release'], ['20.04:LTS', '22.04:LTS']],
+    ['fips-updates/oracular', ['distro=24.10 for this non-LTS release'], ['22.04:LTS']],
+    ['fips-preview/oracular', ['distro=24.10 for this non-LTS release'], ['22.04:LTS']],
+    ['realtime/questing', ['distro=25.10 for this non-LTS release'], ['22.04:LTS']],
+    ['bluefield/oracular', ['distro=24.10 for this non-LTS release'], ['22.04:LTS']],
+  ] as const)(
+    'preserves the named release in Ubuntu PURL qualifier hints for %s (#100, #104)',
+    (distro, expected, forbidden) => {
+      const forms = distro.includes('/')
+        ? [encodeURIComponent(distro), distro]
+        : [encodeURIComponent(distro)];
+      for (const encoded of forms) {
+        let caught: unknown;
+        try {
+          resolvePackage({
+            purl: `pkg:deb/ubuntu/libssl3@3.0.2-0ubuntu1?distro=${encoded}`,
+          });
+        } catch (error) {
+          caught = error;
+        }
+        expect(caught).toMatchObject({ data: { reason: 'invalid_ecosystem_suffix' } });
+        const message = (caught as Error).message;
+        expect(message).not.toContain('Use Ubuntu:');
+        expect(message).not.toContain('Ecosystem "Ubuntu:');
+        const guidance = message.slice(message.indexOf('Use '));
+        for (const fragment of expected) expect(guidance).toContain(fragment);
+        for (const bad of forbidden) expect(guidance).not.toContain(bad);
+      }
+    },
+  );
+
+  it.each([
+    ['pkg:deb/ubuntu/libssl3@3.0.2-0ubuntu1?distro=%20jammy', 'Ubuntu:22.04:LTS'],
+    [
+      'pkg:deb/ubuntu/libssl1.0.0@1.0.2g-1ubuntu4.20?distro=%20esm-infra%2Fxenial',
+      'Ubuntu:Pro:16.04:LTS',
+    ],
+    [
+      'pkg:deb/ubuntu/libssl1.0.0@1.0.2g-1ubuntu4.20?distro=%20esm-infra/xenial%20',
+      'Ubuntu:Pro:16.04:LTS',
+    ],
+  ])(
+    'scopes padded exact Ubuntu PURL %s to %s while echoing original PURL (#94, #100)',
+    (purl, ecosystem) => {
+      const resolved = resolvePackage({ purl });
+      expect(resolved).toMatchObject({
+        ecosystem,
+        purl,
+        embeddedVersion: true,
+      });
+      expect(resolved.wirePurl).toBeUndefined();
+      expect(packageBody(resolved)).toEqual({
+        package: { name: resolved.name, ecosystem },
+        version: resolved.version,
+      });
+    },
+  );
 
   it.each([
     ['ubuntu-6.06', 'Ubuntu:6.06'],
@@ -618,38 +767,100 @@ describe('tuple ecosystem suffixes', () => {
   );
 
   it.each([
-    ['Ubuntu:LTS:22.04', 'Ubuntu:22.04:LTS'],
-    ['Ubuntu:Pro:LTS:22.04', 'Ubuntu:Pro:22.04:LTS'],
-    ['Ubuntu:Pro:Pro:22.04:LTS', 'Ubuntu:Pro:22.04:LTS'],
-    ['Ubuntu:Ubuntu:22.04:LTS', 'Ubuntu:22.04:LTS'],
-    ['Ubuntu:Ubuntu:22.04', 'Ubuntu:22.04'],
-    ['Ubuntu:Ubuntu:jammy', 'Ubuntu:22.04:LTS'],
-    ['Ubuntu:Pro:Ubuntu:22.04:LTS', 'Ubuntu:Pro:22.04:LTS'],
-    ['Ubuntu:Ubuntu:Pro:22.04:LTS', 'Ubuntu:Pro:22.04:LTS'],
-    ['Ubuntu:Ubuntu:Pro:FIPS:20.04:LTS', 'Ubuntu:Pro:FIPS:20.04:LTS'],
-    ['Ubuntu:xenial:Pro', 'Ubuntu:Pro:16.04:LTS'],
-    ['Ubuntu:22.04:LTS:extra', 'Ubuntu:22.04:LTS'],
-    ['Ubuntu:22.04:extra', 'Ubuntu:22.04'],
-    ['Ubuntu:Pro:22.04:LTS:extra', 'Ubuntu:Pro:22.04:LTS'],
-    ['Ubuntu:Pro::22.04', 'Ubuntu:Pro:22.04:LTS'],
-    ['Ubuntu:Pro:FIPS', 'Ubuntu:Pro:FIPS:20.04:LTS'],
-    ['Ubuntu:Pro:FIPS:jammy', 'Ubuntu:Pro:FIPS:20.04:LTS'],
-    ['Ubuntu:Pro:FIPS:focal', 'Ubuntu:Pro:FIPS:20.04:LTS'],
-    ['Ubuntu:Pro:FIPS:20.04:', 'Ubuntu:Pro:FIPS:20.04:LTS'],
-    ['Ubuntu:Pro:FIPS:22.04:', 'Ubuntu:Pro:FIPS:20.04:LTS'],
-    ['Ubuntu:Pro:FIPS-updates', 'Ubuntu:Pro:FIPS-updates:22.04:LTS'],
-    ['Ubuntu:Pro:FIPS:22.4', 'Ubuntu:Pro:FIPS:20.04:LTS'],
-    ['Ubuntu:Pro:FIPS-preview:noble', 'Ubuntu:Pro:FIPS-preview:22.04:LTS'],
-    ['Ubuntu:Pro:Realtime:focal', 'Ubuntu:Pro:Realtime:22.04:LTS'],
-    ['Ubuntu:Nvidia-BlueField:focal', 'Ubuntu:Nvidia-BlueField:22.04:LTS'],
-    ['Ubuntu:Nvidia-BlueField:jammy', 'Ubuntu:Nvidia-BlueField:22.04:LTS'],
-    ['Ubuntu:Pro:FIPS-updates:24.10:LTS', 'Ubuntu:Pro:FIPS-updates:22.04:LTS'],
-    ['Ubuntu:Pro:FIPS-updates::24.10:LTS', 'Ubuntu:Pro:FIPS-updates:22.04:LTS'],
-    ['Ubuntu:ESM::16.04', 'Ubuntu:16.04'],
-    ['Ubuntu:ESM:24.10:LTS', 'Ubuntu:22.04:LTS'],
-  ])(
-    'rejects malformed Ubuntu suffix %s naming verified key %s (#88, #93)',
-    (ecosystem, canonical) => {
+    ['Ubuntu:LTS:22.04', 'Ubuntu:22.04:LTS', []],
+    ['Ubuntu:Pro:LTS:22.04', 'Ubuntu:Pro:22.04:LTS', []],
+    ['Ubuntu:Pro:Pro:22.04:LTS', 'Ubuntu:Pro:22.04:LTS', []],
+    ['Ubuntu:Ubuntu:22.04:LTS', 'Ubuntu:22.04:LTS', []],
+    ['Ubuntu:Ubuntu:22.04', 'Ubuntu:22.04', []],
+    ['Ubuntu:Ubuntu:jammy', 'Ubuntu:22.04:LTS', []],
+    ['Ubuntu:Pro:Ubuntu:22.04:LTS', 'Ubuntu:Pro:22.04:LTS', []],
+    ['Ubuntu:Ubuntu:Pro:22.04:LTS', 'Ubuntu:Pro:22.04:LTS', []],
+    ['Ubuntu:Ubuntu:Pro:FIPS:20.04:LTS', 'Ubuntu:Pro:FIPS:20.04:LTS', []],
+    [
+      'Ubuntu:Ubuntu:Pro:FIPS:22.04:LTS',
+      'Ubuntu:Pro:FIPS-updates:22.04:LTS or Ubuntu:Pro:FIPS-preview:22.04:LTS',
+      ['20.04:LTS', 'Ubuntu:Pro:FIPS:22.04:LTS'],
+    ],
+    ['Ubuntu:xenial:Pro', 'Ubuntu:Pro:16.04:LTS', []],
+    ['Ubuntu:22.04:LTS:extra', 'Ubuntu:22.04:LTS', []],
+    ['Ubuntu:22.04:extra', 'Ubuntu:22.04', []],
+    ['Ubuntu:Pro:22.04:LTS:extra', 'Ubuntu:Pro:22.04:LTS', []],
+    ['Ubuntu:Pro::22.04', 'Ubuntu:Pro:22.04:LTS', []],
+    ['Ubuntu:Pro:FIPS', 'Ubuntu:Pro:FIPS:20.04:LTS', []],
+    [
+      'Ubuntu:Pro:FIPS:jammy',
+      'Ubuntu:Pro:FIPS-updates:22.04:LTS or Ubuntu:Pro:FIPS-preview:22.04:LTS',
+      ['20.04:LTS', 'Ubuntu:Pro:FIPS:22.04:LTS'],
+    ],
+    ['Ubuntu:Pro:FIPS:focal', 'Ubuntu:Pro:FIPS:20.04:LTS', []],
+    ['Ubuntu:Pro:FIPS:20.04:', 'Ubuntu:Pro:FIPS:20.04:LTS', []],
+    [
+      'Ubuntu:Pro:FIPS:22.04:',
+      'Ubuntu:Pro:FIPS-updates:22.04:LTS or Ubuntu:Pro:FIPS-preview:22.04:LTS',
+      ['20.04:LTS', 'Ubuntu:Pro:FIPS:22.04:LTS'],
+    ],
+    [
+      'Ubuntu:Pro:FIPS:22.04:LTS:',
+      'Ubuntu:Pro:FIPS-updates:22.04:LTS or Ubuntu:Pro:FIPS-preview:22.04:LTS',
+      ['20.04:LTS', 'Ubuntu:Pro:FIPS:22.04:LTS'],
+    ],
+    [
+      'Ubuntu:Pro:FIPS:22.04.1',
+      'Ubuntu:Pro:FIPS-updates:22.04:LTS or Ubuntu:Pro:FIPS-preview:22.04:LTS',
+      ['20.04:LTS', 'Ubuntu:Pro:FIPS:22.04:LTS'],
+    ],
+    ['Ubuntu:Pro:FIPS:noble', 'Ubuntu:Pro:FIPS-updates:24.04:LTS', ['20.04:LTS']],
+    ['Ubuntu:Pro:FIPS-updates', 'Ubuntu:Pro:FIPS-updates:22.04:LTS', []],
+    ['Ubuntu:Pro:FIPS:22.4', 'Ubuntu:Pro:FIPS:20.04:LTS', []],
+    ['Ubuntu:Pro:FIPS:unknown', 'Ubuntu:Pro:FIPS:20.04:LTS', []],
+    ['Ubuntu:Pro:FIPS-preview:noble', 'Ubuntu:Pro:FIPS-updates:24.04:LTS', ['22.04:LTS']],
+    [
+      'Ubuntu:Pro:FIPS-preview:focal',
+      'Ubuntu:Pro:FIPS:20.04:LTS or Ubuntu:Pro:FIPS-updates:20.04:LTS',
+      ['22.04:LTS'],
+    ],
+    [
+      'Ubuntu:Pro:FIPS-preview:bionic',
+      'Ubuntu:Pro:FIPS:18.04:LTS or Ubuntu:Pro:FIPS-updates:18.04:LTS',
+      ['22.04:LTS'],
+    ],
+    [
+      'Ubuntu:Pro:FIPS-preview:xenial',
+      'Ubuntu:Pro:FIPS:16.04:LTS or Ubuntu:Pro:FIPS-updates:16.04:LTS',
+      ['22.04:LTS'],
+    ],
+    ['Ubuntu:Pro:Realtime:focal', 'Ubuntu:20.04 or Ubuntu:Pro:20.04:LTS', ['22.04:LTS']],
+    ['Ubuntu:Pro:Realtime:20.04:', 'Ubuntu:20.04 or Ubuntu:Pro:20.04:LTS', ['22.04:LTS']],
+    ['Ubuntu:Nvidia-BlueField:focal', 'Ubuntu:20.04 or Ubuntu:Pro:20.04:LTS', ['22.04:LTS']],
+    ['Ubuntu:Nvidia-BlueField:jammy', 'Ubuntu:Nvidia-BlueField:22.04:LTS', []],
+    ['Ubuntu:Pro:FIPS:trusty', 'Ubuntu:14.04 or Ubuntu:Pro:14.04:LTS', ['20.04:LTS']],
+    ['Ubuntu:Pro:FIPS-updates:resolute', 'Ubuntu:26.04 or Ubuntu:Pro:26.04:LTS', ['22.04:LTS']],
+    [
+      'Ubuntu:Pro:FIPS-updates:24.10:LTS',
+      'Ubuntu:24.10 for this non-LTS release',
+      ['22.04:LTS', 'Ubuntu:Pro:FIPS-updates:24.10'],
+    ],
+    [
+      'Ubuntu:Pro:FIPS-updates::24.10:LTS',
+      'Ubuntu:24.10 for this non-LTS release',
+      ['22.04:LTS', 'Ubuntu:Pro:FIPS-updates:24.10'],
+    ],
+    [
+      'Ubuntu:Pro:FIPS:oracular',
+      'Ubuntu:24.10 for this non-LTS release',
+      ['20.04:LTS', '22.04:LTS'],
+    ],
+    ['Ubuntu:Pro:FIPS:24.10:', 'Ubuntu:24.10 for this non-LTS release', ['20.04:LTS']],
+    ['Ubuntu:Pro:Realtime:questing', 'Ubuntu:25.10 for this non-LTS release', ['22.04:LTS']],
+    ['Ubuntu:Nvidia-BlueField:oracular', 'Ubuntu:24.10 for this non-LTS release', ['22.04:LTS']],
+    ['Ubuntu:Pro:FIPS:44.04:', 'Ubuntu:44.04 or Ubuntu:Pro:44.04', ['20.04:LTS']],
+    ['Ubuntu:Pro:FIPS:44.04:extra', 'Ubuntu:44.04 or Ubuntu:Pro:44.04', ['20.04:LTS']],
+    ['Ubuntu:ESM::16.04', 'Ubuntu:16.04', []],
+    ['Ubuntu:ESM:24.10:LTS', 'Ubuntu:24.10 for this non-LTS release', ['22.04:LTS']],
+    ['Ubuntu:ESM:oracular:LTS', 'Ubuntu:24.10 for this non-LTS release', ['22.04:LTS']],
+  ] as const)(
+    'rejects malformed Ubuntu suffix %s naming verified key %s (#88, #93, #104)',
+    (ecosystem, canonical, forbidden) => {
       let caught: unknown;
       try {
         resolvePackage(tuple(ecosystem));
@@ -661,6 +872,7 @@ describe('tuple ecosystem suffixes', () => {
         data: { reason: 'invalid_ecosystem_suffix' },
       });
       const guidance = (caught as Error).message.slice((caught as Error).message.indexOf('Use '));
+      for (const bad of forbidden) expect(guidance).not.toContain(bad);
       const recommended = guidance.match(/Ubuntu:[A-Za-z0-9:.-]+/g) ?? [];
       expect(recommended.length).toBeGreaterThan(0);
       for (const key of recommended) {
@@ -672,9 +884,31 @@ describe('tuple ecosystem suffixes', () => {
   );
 
   it.each([
+    'Ubuntu:trusty/esm',
+    'Ubuntu:esm-infra/xenial',
+    'Ubuntu:esm-infra-legacy/trusty',
+    'Ubuntu:esm-apps/jammy',
+    'Ubuntu:esm-apps-legacy/xenial',
+    'Ubuntu:fips/focal',
+    'Ubuntu:fips-updates/jammy',
+    'Ubuntu:fips-preview/jammy',
+    'Ubuntu:realtime/noble',
+    'Ubuntu:bluefield/jammy',
+  ])('rejects Canonical slash-form suffix %s on tuple ecosystems (#100)', (ecosystem) => {
+    expect(() => resolvePackage(tuple(ecosystem))).toThrow(
+      expect.objectContaining({
+        message: expect.stringContaining(`Ecosystem "${ecosystem}"`),
+        data: { reason: 'invalid_ecosystem_suffix' },
+      }),
+    );
+  });
+
+  it.each([
     ['Ubuntu:fictional-release', 'Ubuntu:22.04:LTS'],
-    ['Ubuntu:24.10:LTS', 'Ubuntu:24.10'],
-    ['Ubuntu:oracular:lts', 'Ubuntu:22.04:LTS'],
+    ['Ubuntu:24.10:LTS', 'Ubuntu:24.10 for this non-LTS release'],
+    ['Ubuntu:oracular:lts', 'Ubuntu:24.10 for this non-LTS release'],
+    ['Ubuntu:Pro:oracular:lts', 'Ubuntu:Pro:24.10 for this non-LTS release'],
+    ['Ubuntu:Pro:ESM:oracular:LTS', 'Ubuntu:24.10 for this non-LTS release'],
     ['AlmaLinux:fictional-release', 'AlmaLinux:9'],
     ['openEuler:22.03', 'openEuler:22.03-LTS-SP1'],
     ['Echo:pypi', 'Echo:PyPi'],
@@ -1457,4 +1691,490 @@ describe('linear version and name scans', () => {
     },
     0,
   );
+});
+
+describe('Go #subpath releaseName preservation (#102)', () => {
+  it.each([
+    [
+      { purl: 'pkg:golang/github.com/gin-gonic/gin@v1.9.1#binding' },
+      'github.com/gin-gonic/gin/binding',
+      'github.com/gin-gonic/gin',
+      'v1.9.1',
+    ],
+    [
+      { purl: 'pkg:golang/github.com/gin-gonic/gin@v1.9.1#binding/json' },
+      'github.com/gin-gonic/gin/binding/json',
+      'github.com/gin-gonic/gin',
+      'v1.9.1',
+    ],
+    [
+      { purl: 'pkg:golang/github.com/gin-gonic/gin@v1.9.1#/binding/' },
+      'github.com/gin-gonic/gin/binding',
+      'github.com/gin-gonic/gin',
+      'v1.9.1',
+    ],
+    [
+      { purl: 'pkg:golang/github.com/gin-gonic/gin#binding', version: 'v1.9.1' },
+      'github.com/gin-gonic/gin/binding',
+      'github.com/gin-gonic/gin',
+      'v1.9.1',
+    ],
+    [
+      { purl: 'pkg:golang/github.com/go-chi/chi/v5@v5.1.0#middleware' },
+      'github.com/go-chi/chi/v5/middleware',
+      'github.com/go-chi/chi/v5',
+      'v5.1.0',
+    ],
+    [
+      { purl: 'pkg:golang/gopkg.in/yaml.v3@v3.0.1#sub' },
+      'gopkg.in/yaml.v3/sub',
+      'gopkg.in/yaml.v3',
+      'v3.0.1',
+    ],
+    [
+      { purl: 'pkg:golang/github.com/docker/docker@v24.0.7%2Bincompatible#client' },
+      'github.com/docker/docker/client',
+      'github.com/docker/docker',
+      'v24.0.7+incompatible',
+    ],
+    [
+      { purl: 'pkg:golang/github.com/%20gin-gonic/gin@v1.9.1?goos=linux#%20binding' },
+      'github.com/gin-gonic/gin/binding',
+      'github.com/gin-gonic/gin',
+      'v1.9.1',
+    ],
+    [{ purl: 'pkg:golang/stdlib@1.99.0#net/http' }, 'stdlib/net/http', 'stdlib', '1.99.0'],
+    [{ purl: 'pkg:golang/toolchain@go1.23.4#cmd/go' }, 'toolchain/cmd/go', 'toolchain', 'go1.23.4'],
+  ] as const)(
+    'retains module releaseName alongside full subpath name for %j',
+    (input, expectedName, expectedReleaseName, expectedVersion) => {
+      const resolved = resolvePackage(input);
+      expect(resolved).toMatchObject({
+        name: expectedName,
+        releaseName: expectedReleaseName,
+        ecosystem: 'Go',
+        version: expectedVersion,
+      });
+    },
+  );
+
+  it('omits releaseName for subpath-less Go PURLs, empty #, bare Go tuples, and non-Go subpath PURLs', () => {
+    for (const input of [
+      { purl: 'pkg:golang/github.com/gin-gonic/gin@v1.9.1' },
+      { purl: 'pkg:golang/github.com/gin-gonic/gin@v1.9.1#' },
+      { name: 'github.com/gin-gonic/gin/binding', ecosystem: 'Go', version: 'v1.9.1' },
+      { name: 'cloud.google.com/go/storage', ecosystem: 'Go', version: 'v1.43.0' },
+      { purl: 'pkg:npm/lodash@4.17.21#fp' },
+      { purl: 'pkg:pypi/requests@2.31.0#api' },
+      { purl: 'pkg:gem/sorbet-static@0.6.13793#lib' },
+    ] as const) {
+      const resolved = resolvePackage(input);
+      expect(resolved).not.toHaveProperty('releaseName');
+    }
+  });
+});
+
+describe('RubyGems rubygemsPlatform preservation (#103)', () => {
+  it.each([
+    [
+      { name: 'sorbet-static', ecosystem: 'RubyGems', version: '0.6.13793-x86_64-linux' },
+      '0.6.13793',
+      'x86_64-linux',
+    ],
+    [
+      { name: 'grpc', ecosystem: 'gem', version: '1.54.0-X86_64-LINUX-GNU' },
+      '1.54.0',
+      'x86_64-linux-gnu',
+    ],
+    [{ name: 'jruby-openssl', ecosystem: 'rubygems', version: '0.15.4-Java' }, '0.15.4', 'java'],
+    [{ purl: 'pkg:gem/sorbet-static@0.6.13793-x86_64-linux' }, '0.6.13793', 'x86_64-linux'],
+    [
+      { purl: 'pkg:gem/%20sorbet-static@0.6.13793-UNIVERSAL-DARWIN%20' },
+      '0.6.13793',
+      'universal-darwin',
+    ],
+    [
+      { purl: 'pkg:gem/sorbet-static', version: '0.6.13793-x86_64-linux' },
+      '0.6.13793',
+      'x86_64-linux',
+    ],
+    [
+      { purl: 'pkg:gem/sorbet-static@0.6.13793?platform=x86_64-linux' },
+      '0.6.13793',
+      'x86_64-linux',
+    ],
+    [
+      { purl: 'pkg:gem/sorbet-static@0.6.13793?platform=%20X86_64-LINUX%20' },
+      '0.6.13793',
+      'x86_64-linux',
+    ],
+    [
+      { purl: 'pkg:gem/sorbet-static?platform=UNIVERSAL-DARWIN', version: '0.6.13793' },
+      '0.6.13793',
+      'universal-darwin',
+    ],
+    [
+      { purl: 'pkg:gem/sorbet-static@0.6.13793-rc1?platform=x86_64-linux' },
+      '0.6.13793-rc1',
+      'x86_64-linux',
+    ],
+    // Precedence when both stripped suffix and ?platform= appear: stripped suffix wins
+    [
+      { purl: 'pkg:gem/sorbet-static@0.6.13793-x86_64-linux?platform=universal-darwin' },
+      '0.6.13793',
+      'x86_64-linux',
+    ],
+    [
+      { purl: 'pkg:gem/sorbet-static@0.6.13793-x86_64-linux?platform=ruby' },
+      '0.6.13793',
+      'x86_64-linux',
+    ],
+  ] as const)(
+    'preserves lowercased non-ruby rubygemsPlatform for %j',
+    (input, expectedVersion, expectedPlatform) => {
+      const resolved = resolvePackage(input);
+      expect(resolved).toMatchObject({
+        ecosystem: 'RubyGems',
+        version: expectedVersion,
+        rubygemsPlatform: expectedPlatform,
+      });
+    },
+  );
+
+  it('omits rubygemsPlatform for absent, ruby, blank, prerelease-only, -ruby-over-qualifier, all_versions, and non-RubyGems inputs', () => {
+    for (const input of [
+      { name: 'sorbet-static', ecosystem: 'RubyGems', version: '0.6.13793' },
+      { name: 'sorbet-static', ecosystem: 'RubyGems', version: '0.6.13793-ruby' },
+      { name: 'sorbet-static', ecosystem: 'RubyGems', version: '0.6.13793-RUBY' },
+      { name: 'openc3', ecosystem: 'RubyGems', version: '7.0.0-rc3' },
+      { purl: 'pkg:gem/sorbet-static@0.6.13793' },
+      { purl: 'pkg:gem/sorbet-static@0.6.13793?platform=ruby' },
+      { purl: 'pkg:gem/sorbet-static@0.6.13793?platform=RUBY' },
+      { purl: 'pkg:gem/sorbet-static@0.6.13793?platform=%20' },
+      // Stripped `-ruby` suffix takes precedence over `?platform=x86_64-linux`
+      { purl: 'pkg:gem/sorbet-static@0.6.13793-ruby?platform=x86_64-linux' },
+      { purl: 'pkg:gem/sorbet-static?platform=x86_64-linux', version: null },
+      { purl: 'pkg:npm/lodash@4.17.21?platform=x86_64-linux' },
+    ] as const) {
+      const resolved = resolvePackage(input);
+      expect(resolved).not.toHaveProperty('rubygemsPlatform');
+    }
+  });
+});
+
+describe('pkg:github PURLs and GIT commit-hash refusal (#107)', () => {
+  const SHA1_LOWER = '395365ad2d9a6c3f1a35d5e268a6af2824129832';
+  const SHA1_UPPER = SHA1_LOWER.toUpperCase();
+  const SHA256_LOWER = 'a'.repeat(64);
+  const SHA256_UPPER = 'A'.repeat(64);
+
+  it.each([
+    'pkg:gitlab/GNOME/libxml2@2.12.0',
+    'pkg:bitbucket/foo/bar@1.0.0',
+    'pkg:docker/library/nginx@1.25',
+  ])('keeps %s rejected as unsupported_purl (characterization)', (purl) => {
+    expect(() => resolvePackage({ purl })).toThrow(
+      expect.objectContaining({ data: { reason: 'unsupported_purl' } }),
+    );
+  });
+
+  it.each([
+    ['GIT', '8.5.0'],
+    ['GIT', 'v8.5.0'],
+    ['GIT', 'curl-8_5_0'],
+    ['GIT', 'release/~nightly'],
+    ['GIT', '395365a'],
+    ['GIT', 'a'.repeat(39)],
+    ['GIT', 'a'.repeat(41)],
+    ['GIT', 'a'.repeat(63)],
+    ['GIT', 'a'.repeat(65)],
+    ['GIT', `v${'a'.repeat(39)}`],
+    ['GIT', `${'a'.repeat(39)}g`],
+    ['GitHub Actions', SHA1_LOWER],
+    ['PyPI', SHA1_LOWER],
+  ])('accepts non-full-commit %s version %s (characterization)', (ecosystem, version) => {
+    const resolved = resolvePackage({ name: 'https://github.com/curl/curl', ecosystem, version });
+    expect(resolved.version).toBe(version);
+  });
+
+  it.each([
+    [
+      { purl: 'pkg:github/curl/curl@8.5.0' },
+      'https://github.com/curl/curl',
+      '8.5.0',
+      'pkg:github/curl/curl@8.5.0',
+    ],
+    [
+      { purl: 'pkg:github/ImageMagick/ImageMagick@7.1.0-0' },
+      'https://github.com/ImageMagick/ImageMagick',
+      '7.1.0-0',
+      'pkg:github/ImageMagick/ImageMagick@7.1.0-0',
+    ],
+    [
+      { purl: 'pkg:github/HDFGroup/hdf5@1.14.3' },
+      'https://github.com/HDFGroup/hdf5',
+      '1.14.3',
+      'pkg:github/HDFGroup/hdf5@1.14.3',
+    ],
+    [
+      { purl: 'pkg:GITHUB/ImageMagick/ImageMagick@7.1.0-0' },
+      'https://github.com/ImageMagick/ImageMagick',
+      '7.1.0-0',
+      'pkg:GITHUB/ImageMagick/ImageMagick@7.1.0-0',
+    ],
+    [
+      { purl: 'pkg:github/ImageMagick/ImageMagick', version: '7.1.0-0' },
+      'https://github.com/ImageMagick/ImageMagick',
+      '7.1.0-0',
+      'pkg:github/ImageMagick/ImageMagick',
+    ],
+    [
+      { purl: 'pkg:github/%20ImageMagick/%20ImageMagick@%207.1.0-0%20' },
+      'https://github.com/ImageMagick/ImageMagick',
+      '7.1.0-0',
+      'pkg:github/%20ImageMagick/%20ImageMagick@%207.1.0-0%20',
+    ],
+    [
+      { purl: 'pkg:github//ImageMagick/ImageMagick@7.1.0-0' },
+      'https://github.com/ImageMagick/ImageMagick',
+      '7.1.0-0',
+      'pkg:github//ImageMagick/ImageMagick@7.1.0-0',
+    ],
+    [
+      { purl: 'pkg:github/ImageMagick//ImageMagick@7.1.0-0' },
+      'https://github.com/ImageMagick/ImageMagick',
+      '7.1.0-0',
+      'pkg:github/ImageMagick//ImageMagick@7.1.0-0',
+    ],
+    [
+      { purl: 'pkg:github/curl/curl@8.5.0#src/lib' },
+      'https://github.com/curl/curl',
+      '8.5.0',
+      'pkg:github/curl/curl@8.5.0#src/lib',
+    ],
+    [
+      { purl: 'pkg:github/curl/curl@8.5.0?foo=bar#src/lib' },
+      'https://github.com/curl/curl',
+      '8.5.0',
+      'pkg:github/curl/curl@8.5.0?foo=bar#src/lib',
+    ],
+    [
+      { purl: 'pkg:github/octocat/.github@1.0.0' },
+      'https://github.com/octocat/.github',
+      '1.0.0',
+      'pkg:github/octocat/.github@1.0.0',
+    ],
+    [
+      { purl: 'pkg:github/my_org/my-repo.git@v1.0.0' },
+      'https://github.com/my_org/my-repo.git',
+      'v1.0.0',
+      'pkg:github/my_org/my-repo.git@v1.0.0',
+    ],
+    [
+      { purl: 'pkg:github/curl/curl@8.5.0?repository_url=https://github.com' },
+      'https://github.com/curl/curl',
+      '8.5.0',
+      'pkg:github/curl/curl@8.5.0?repository_url=https://github.com',
+    ],
+    [
+      { purl: 'pkg:github/curl/curl@8.5.0?repository_url=https://github.com/' },
+      'https://github.com/curl/curl',
+      '8.5.0',
+      'pkg:github/curl/curl@8.5.0?repository_url=https://github.com/',
+    ],
+    [
+      { purl: 'pkg:github/curl/curl@8.5.0?repository_url=http://github.com' },
+      'https://github.com/curl/curl',
+      '8.5.0',
+      'pkg:github/curl/curl@8.5.0?repository_url=http://github.com',
+    ],
+    [
+      { purl: 'pkg:github/curl/curl@8.5.0?repository_url=HTTPS://GITHUB.COM/' },
+      'https://github.com/curl/curl',
+      '8.5.0',
+      'pkg:github/curl/curl@8.5.0?repository_url=HTTPS://GITHUB.COM/',
+    ],
+    [
+      { purl: 'pkg:github/curl/curl@8.5.0?repository_url=https://github.com:443/' },
+      'https://github.com/curl/curl',
+      '8.5.0',
+      'pkg:github/curl/curl@8.5.0?repository_url=https://github.com:443/',
+    ],
+    [
+      { purl: 'pkg:github/curl/curl@8.5.0?repository_url=%20https://github.com%20' },
+      'https://github.com/curl/curl',
+      '8.5.0',
+      'pkg:github/curl/curl@8.5.0?repository_url=%20https://github.com%20',
+    ],
+    [
+      { purl: 'pkg:github/curl/curl@8.5.0?repository_url=https%3A%2F%2Fgithub.com' },
+      'https://github.com/curl/curl',
+      '8.5.0',
+      'pkg:github/curl/curl@8.5.0?repository_url=https%3A%2F%2Fgithub.com',
+    ],
+    [
+      { purl: 'pkg:github/curl/curl@395365a' },
+      'https://github.com/curl/curl',
+      '395365a',
+      'pkg:github/curl/curl@395365a',
+    ],
+  ])(
+    'resolves exact pkg:github %j to GIT tuple %s @ %s',
+    (input, expectedName, expectedVersion, expectedPurl) => {
+      const resolved = resolvePackage(input);
+      expect(resolved).toMatchObject({
+        name: expectedName,
+        ecosystem: 'GIT',
+        version: expectedVersion,
+        purl: expectedPurl,
+      });
+      expect(resolved.wirePurl).toBeUndefined();
+      expect(packageBody(resolved)).toEqual({
+        package: { name: expectedName, ecosystem: 'GIT' },
+        version: expectedVersion,
+      });
+    },
+  );
+
+  it('resolves versionless pkg:github with version: null (all_versions) preserving case and omitting wirePurl', () => {
+    const resolved = resolvePackage({
+      purl: 'pkg:github/ImageMagick/ImageMagick#sub/dir',
+      version: null,
+    });
+    expect(resolved).toMatchObject({
+      name: 'https://github.com/ImageMagick/ImageMagick',
+      ecosystem: 'GIT',
+      version: null,
+      purl: 'pkg:github/ImageMagick/ImageMagick#sub/dir',
+    });
+    expect(resolved.wirePurl).toBeUndefined();
+    expect(packageBody(resolved)).toEqual({
+      package: { name: 'https://github.com/ImageMagick/ImageMagick', ecosystem: 'GIT' },
+    });
+  });
+
+  it.each([
+    'pkg:github/curl@8.5.0',
+    'pkg:github/a/b/c@1.0.0',
+    'pkg:github/owner%2Fsub/repo@1.0.0',
+    'pkg:github/owner/repo%2Fsub@1.0.0',
+    'pkg:github/%20/curl@8.5.0',
+    'pkg:github/Image%20Magick/Repo@1.0.0',
+    'pkg:github/owner/repo%20name@1.0.0',
+    'pkg:github/./curl@8.5.0',
+    'pkg:github/../curl@8.5.0',
+    'pkg:github/curl/.@8.5.0',
+    'pkg:github/curl/..@8.5.0',
+    'pkg:github/curl/curl/@8.5.0',
+    'pkg:github/cu%0arl/curl@8.5.0',
+  ])('rejects malformed pkg:github %s as invalid_purl naming pkg:github/<owner>/<repo>', (purl) => {
+    let caught: unknown;
+    try {
+      resolvePackage({ purl });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toMatchObject({
+      message: expect.stringContaining('pkg:github/<owner>/<repo>'),
+      data: { reason: 'invalid_purl' },
+    });
+  });
+
+  it('uses all_versions-safe phrasing on malformed pkg:github when version is null', () => {
+    for (const purl of ['pkg:github/curl', 'pkg:github/a/b/c', 'pkg:github/./curl']) {
+      let caught: unknown;
+      try {
+        resolvePackage({ purl, version: null });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toMatchObject({
+        message: expect.stringContaining('pkg:github/<owner>/<repo>'),
+        data: { reason: 'invalid_purl' },
+      });
+      expect((caught as Error).message).not.toMatch(/@version|name\/ecosystem\/version/);
+    }
+  });
+
+  it.each([
+    'pkg:github/curl/curl@8.5.0?repository_url=https://ghe.example.com',
+    'pkg:github/curl/curl@8.5.0?repository_url=https://evil.github.com',
+    'pkg:github/curl/curl@8.5.0?repository_url=https://github.com.evil.com',
+    'pkg:github/curl/curl@8.5.0?repository_url=https://github.com/enterprise',
+    'pkg:github/curl/curl@8.5.0?repository_url=https://github.com/?foo=1',
+    'pkg:github/curl/curl@8.5.0?repository_url=https://github.com/%23frag',
+    'pkg:github/curl/curl@8.5.0?repository_url=https://github.com:8443/',
+    'pkg:github/curl/curl@8.5.0?repository_url=https://user@github.com/',
+    'pkg:github/curl/curl@8.5.0?repository_url=ftp://github.com',
+    'pkg:github/curl/curl@8.5.0?repository_url=not-a-url',
+    'pkg:github/curl/curl@8.5.0?REPOSITORY_URL=https://ghe.example.com',
+  ])('rejects non-github.com or invalid repository_url %s as unsupported_purl', (purl) => {
+    let caught: unknown;
+    try {
+      resolvePackage({ purl });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toMatchObject({
+      message: expect.stringContaining('GIT'),
+      data: { reason: 'unsupported_purl' },
+    });
+  });
+
+  it('uses all_versions-safe phrasing on unsupported repository_url when version is null', () => {
+    let caught: unknown;
+    try {
+      resolvePackage({
+        purl: 'pkg:github/curl/curl?repository_url=https://ghe.example.com',
+        version: null,
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toMatchObject({
+      message: expect.stringContaining('GIT'),
+      data: { reason: 'unsupported_purl' },
+    });
+    expect((caught as Error).message).not.toMatch(/@version|name\/ecosystem\/version/);
+  });
+
+  it.each([
+    { purl: 'pkg:github/curl/curl@' },
+    { purl: 'pkg:github/curl/curl' },
+    { purl: 'pkg:github/curl/curl@8.5.0', version: '8.5.0' },
+    { purl: 'pkg:github/curl/curl@8.5.0', version: null },
+  ])('rejects pkg:github version cardinality error %j as invalid_purl_version', (input) => {
+    expect(() => resolvePackage(input)).toThrow(
+      expect.objectContaining({ data: { reason: 'invalid_purl_version' } }),
+    );
+  });
+
+  it.each([
+    { name: 'https://github.com/curl/curl', ecosystem: 'GIT', version: SHA1_LOWER },
+    { name: 'https://github.com/curl/curl', ecosystem: 'git', version: SHA1_UPPER },
+    { name: 'https://github.com/curl/curl', ecosystem: 'GIT', version: SHA256_LOWER },
+    { name: 'https://github.com/curl/curl', ecosystem: 'GIT', version: SHA256_UPPER },
+    { purl: `pkg:github/curl/curl@${SHA1_LOWER}` },
+    { purl: `pkg:github/curl/curl@${SHA1_UPPER}` },
+    { purl: `pkg:github/curl/curl@${SHA256_LOWER}` },
+    { purl: `pkg:github/curl/curl@${SHA256_UPPER}` },
+    { purl: `pkg:github/curl/curl@%20${SHA1_LOWER}%20` },
+    { purl: 'pkg:github/curl/curl', version: SHA1_LOWER },
+  ])('rejects full commit hash %j as invalid_version naming osv_query_commit', (input) => {
+    let caught: unknown;
+    try {
+      resolvePackage(input);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toMatchObject({
+      message: expect.stringContaining('osv_query_commit'),
+      data: {
+        reason: 'invalid_version',
+        recovery: {
+          hint: 'Call osv_query_commit with this full commit hash, or pass a release tag instead.',
+        },
+      },
+    });
+  });
 });

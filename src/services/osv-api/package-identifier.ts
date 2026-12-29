@@ -31,6 +31,10 @@ export interface ResolvedPackage {
   embeddedVersion?: boolean;
   name: string;
   purl?: string;
+  /** Go module path without `#subpath` for deps.dev release checks on `pkg:golang/` subpackage PURLs. */
+  releaseName?: string;
+  /** Lowercased non-`ruby` RubyGems platform preserved for RubyGems.org fallback on deps.dev misses. */
+  rubygemsPlatform?: string;
   /** True when an Ubuntu tuple or PURL used an unverified variant or variant-release suffix. */
   unverifiedEcosystemSuffix?: true;
   version: string;
@@ -50,6 +54,7 @@ const ECOSYSTEMS: Record<string, string> = {
   julia: 'Julia',
   nuget: 'NuGet',
   generic: 'OSS-Fuzz',
+  github: 'GIT',
   pub: 'Pub',
   pypi: 'PyPI',
   gem: 'RubyGems',
@@ -236,6 +241,61 @@ function isAsciiAlnum(code: number): boolean {
   return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
 }
 
+function isAsciiHex(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) || // 0-9
+    (code >= 65 && code <= 70) || // A-F
+    (code >= 97 && code <= 102) // a-f
+  );
+}
+
+/** True when `version` is a full 40-char SHA-1 or 64-char SHA-256 hex Git commit hash. */
+function isFullCommitHash(version: string): boolean {
+  const len = version.length;
+  if (len !== 40 && len !== 64) return false;
+  for (let i = 0; i < len; i++) {
+    if (!isAsciiHex(version.charCodeAt(i))) return false;
+  }
+  return true;
+}
+
+function stripOuterSlashes(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && value.charCodeAt(start) === 47) start++;
+  while (end > start && value.charCodeAt(end - 1) === 47) end--;
+  return value.slice(start, end);
+}
+
+/** Single-segment GitHub owner or repository name: `[A-Za-z0-9._-]+`, never `.` or `..`. */
+function isValidGitHubSegment(value: string): boolean {
+  if (value.length === 0 || value === '.' || value === '..') return false;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (!isAsciiAlnum(code) && code !== 45 && code !== 46 && code !== 95) return false;
+  }
+  return true;
+}
+
+/** True only for `http:` / `https:` URLs pointing at the root of `github.com` with no port, credentials, query, or fragment. */
+function isPublicGitHubRepositoryUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (
+      (url.protocol === 'https:' || url.protocol === 'http:') &&
+      url.hostname.toLowerCase() === 'github.com' &&
+      url.port === '' &&
+      url.username === '' &&
+      url.password === '' &&
+      (url.pathname === '' || url.pathname === '/') &&
+      url.search === '' &&
+      url.hash === ''
+    );
+  } catch {
+    return false;
+  }
+}
+
 function isDottedNumericVersion(value: string): boolean {
   return /^\d+(?:\.\d+)*$/.test(value);
 }
@@ -295,16 +355,25 @@ function isRubySinglePlatformWithVersion(osSegment: string, versionSegment: stri
   return RUBY_VERSIONED_SINGLE_PLATFORMS.has(osSegment) && isDottedNumericVersion(versionSegment);
 }
 
+/** Normalize a RubyGems platform string to trimmed lowercase, omitting blank or `ruby` values. */
+export function normalizeRubyGemsPlatform(platform: string | undefined): string | undefined {
+  const trimmed = platform?.trim();
+  if (!trimmed) return undefined;
+  const lowered = trimmed.toLowerCase();
+  return lowered === 'ruby' ? undefined : lowered;
+}
+
 /**
- * Strip one trailing `Gem::Platform` suffix (1–3 hyphen-separated segments) from a digit-starting
+ * Split one trailing `Gem::Platform` suffix (1–3 hyphen-separated segments) from a digit-starting
  * RubyGems version in linear time via bounded right-to-left segment inspection.
+ * Returns the stripped version plus the lowercased platform suffix when one was removed.
  */
-export function stripRubyGemsPlatform(version: string): string {
-  if (version.length === 0 || !isAsciiDigit(version.charCodeAt(0))) return version;
+export function splitRubyGemsPlatform(version: string): { version: string; platform?: string } {
+  if (version.length === 0 || !isAsciiDigit(version.charCodeAt(0))) return { version };
   const h1 = version.lastIndexOf('-');
-  if (h1 <= 0) return version;
+  if (h1 <= 0) return { version };
   const len1 = version.length - h1 - 1;
-  if (len1 === 0 || len1 > MAX_RUBY_PLATFORM_SEGMENT_LENGTH) return version;
+  if (len1 === 0 || len1 > MAX_RUBY_PLATFORM_SEGMENT_LENGTH) return { version };
   const seg1 = version.slice(h1 + 1).toLowerCase();
 
   const h2 = version.lastIndexOf('-', h1 - 1);
@@ -322,7 +391,7 @@ export function stripRubyGemsPlatform(version: string): string {
         ) {
           const seg3 = version.slice(h3 + 1, h2).toLowerCase();
           if (isRubyPlatformCpu(seg3) && isRubyPlatformOsWithTail(seg2, seg1)) {
-            return version.slice(0, h3);
+            return { version: version.slice(0, h3), platform: `${seg3}-${seg2}-${seg1}` };
           }
         }
       }
@@ -331,20 +400,32 @@ export function stripRubyGemsPlatform(version: string): string {
         ((isRubyPlatformCpu(seg2) && isRubyPlatformOs(seg1)) ||
           isRubySinglePlatformWithVersion(seg2, seg1))
       ) {
-        return version.slice(0, h2);
+        return { version: version.slice(0, h2), platform: `${seg2}-${seg1}` };
       }
     }
   }
 
   if (isAsciiAlnum(version.charCodeAt(h1 - 1)) && isRubySinglePlatform(seg1)) {
-    return version.slice(0, h1);
+    return { version: version.slice(0, h1), platform: seg1 };
   }
-  return version;
+  return { version };
+}
+
+/**
+ * Strip one trailing `Gem::Platform` suffix (1–3 hyphen-separated segments) from a digit-starting
+ * RubyGems version in linear time via bounded right-to-left segment inspection.
+ */
+export function stripRubyGemsPlatform(version: string): string {
+  return splitRubyGemsPlatform(version).version;
 }
 
 /** Reject only constraints whose meaning is established for this ecosystem. */
-function exactVersion(version: string, ecosystem: string): string {
+function exactVersion(
+  version: string,
+  ecosystem: string,
+): { version: string; strippedRubyGemsPlatform?: string } {
   let normalized = version;
+  let strippedRubyGemsPlatform: string | undefined;
   let invalid = false;
   if (ecosystem === 'npm' || ecosystem === 'crates.io') {
     normalized = version.startsWith('==')
@@ -357,16 +438,33 @@ function exactVersion(version: string, ecosystem: string): string {
     invalid = /^[<>=!~]/.test(version);
   } else if (ecosystem === 'RubyGems') {
     invalid = /^[<>=!~]/.test(version);
-    if (!invalid) normalized = stripRubyGemsPlatform(version);
+    if (!invalid) {
+      const split = splitRubyGemsPlatform(version);
+      normalized = split.version;
+      strippedRubyGemsPlatform = split.platform;
+    }
   } else if (ecosystem === 'Maven') {
     invalid = version.startsWith('[') || version.startsWith('(');
+  } else if (ecosystem === 'GIT' && isFullCommitHash(version)) {
+    throw validationError(
+      'GIT package queries match release tags, not full Git commit hashes. Use osv_query_commit to query a full 40-character SHA-1 or 64-character SHA-256 commit hash, or pass a release tag instead.',
+      {
+        reason: 'invalid_version',
+        recovery: {
+          hint: 'Call osv_query_commit with this full commit hash, or pass a release tag instead.',
+        },
+      },
+    );
   }
   if (invalid)
     throw validationError(
       'Pass the exact resolved version from the lockfile, such as 4.17.20, not a range or constraint.',
       { reason: 'invalid_version' },
     );
-  return normalized;
+  return {
+    version: normalized,
+    ...(strippedRubyGemsPlatform === undefined ? {} : { strippedRubyGemsPlatform }),
+  };
 }
 
 const PEP_503_VERSION_ECOSYSTEMS = new Set(['PyPI', 'Echo:PyPI', 'Red Hat Lightwell:PyPI']);
@@ -571,13 +669,19 @@ function resolveTuple(
   input: Omit<TupleIdentifier, 'version'> & { version: string | null },
 ): PackageLookup {
   const { ecosystem, unverifiedEcosystemSuffix } = tupleEcosystem(input.ecosystem);
-  const version = input.version === null ? null : exactVersion(input.version, ecosystem);
+  const resolvedVersion = input.version === null ? null : exactVersion(input.version, ecosystem);
+  const version = resolvedVersion === null ? null : resolvedVersion.version;
+  const rubygemsPlatform =
+    ecosystem === 'RubyGems'
+      ? normalizeRubyGemsPlatform(resolvedVersion?.strippedRubyGemsPlatform)
+      : undefined;
   const name =
     ecosystem === 'Maven' || ecosystem.startsWith('Maven:') ? mavenName(input.name) : input.name;
   return {
     name,
     ecosystem,
     version,
+    ...(rubygemsPlatform === undefined ? {} : { rubygemsPlatform }),
     ...(unverifiedEcosystemSuffix ? { unverifiedEcosystemSuffix } : {}),
   };
 }
@@ -605,6 +709,32 @@ function resolvePurl(input: { purl: string; version?: string | null | undefined 
         : 'This PURL type or namespace is not supported by OSV. Use a supported PURL or the name/ecosystem/version tuple.',
       { reason: 'unsupported_purl' },
     );
+  let githubName: string | undefined;
+  if (parsed.type === 'github') {
+    if (
+      parsed.qualifiers?.repository_url !== undefined &&
+      !isPublicGitHubRepositoryUrl(parsed.qualifiers.repository_url)
+    ) {
+      throw validationError(
+        allVersions
+          ? 'GitHub PURLs only support public github.com repository_url values. Use a name/ecosystem tuple with ecosystem "GIT" and the repository URL instead.'
+          : 'GitHub PURLs only support public github.com repository_url values. Use a name/ecosystem/version tuple with ecosystem "GIT" and the repository URL instead.',
+        { reason: 'unsupported_purl' },
+      );
+    }
+    // packageurl-js lowercases github namespace/name and omits validation; read trimmed pre-normalized segments.
+    const owner = stripOuterSlashes(parts[1] ?? '');
+    const repo = wireName;
+    if (!isValidGitHubSegment(owner) || !isValidGitHubSegment(repo)) {
+      throw validationError(
+        allVersions
+          ? 'Malformed GitHub PURL. Provide pkg:github/<owner>/<repo> with single-segment owner and repository names.'
+          : 'Malformed GitHub PURL. Provide pkg:github/<owner>/<repo>@version (or versionless pkg:github/<owner>/<repo> with a separate version) using single-segment owner and repository names.',
+        { reason: 'invalid_purl' },
+      );
+    }
+    githubName = `https://github.com/${owner}/${repo}`;
+  }
   if (allVersions && original.parts[3] !== undefined) {
     throw validationError('Omit the embedded PURL version with all_versions: true.', {
       reason: 'invalid_purl_version',
@@ -621,6 +751,15 @@ function resolvePurl(input: { purl: string; version?: string | null | undefined 
       { reason: 'invalid_purl_version' },
     );
   }
+  if (githubName !== undefined) {
+    const normalizedVersion = version === null ? null : exactVersion(version, 'GIT').version;
+    return {
+      name: githubName,
+      ecosystem: 'GIT',
+      version: normalizedVersion,
+      purl: input.purl,
+    };
+  }
   let name = parsed.name;
   if (parsed.namespace && ['hex', 'swift', 'golang', 'composer'].includes(parsed.type)) {
     name = `${parsed.namespace}/${name}`;
@@ -628,7 +767,11 @@ function resolvePurl(input: { purl: string; version?: string | null | undefined 
   if (ecosystem === 'Maven') {
     name = mavenName(`${parsed.namespace ?? ''}:${name}`);
   }
-  if (parsed.type === 'golang' && parsed.subpath) name += `/${parsed.subpath}`;
+  let releaseName: string | undefined;
+  if (parsed.type === 'golang' && parsed.subpath) {
+    releaseName = name;
+    name += `/${parsed.subpath}`;
+  }
   const distro = parsed.qualifiers?.distro;
   if (ecosystem === 'Alpine') {
     return { name, ecosystem: `Alpine:${alpineBranch(distro ?? '')}`, version, purl: input.purl };
@@ -664,7 +807,15 @@ function resolvePurl(input: { purl: string; version?: string | null | undefined 
       wirePurl = parsed.toString();
     }
   }
-  const normalizedVersion = version === null ? null : exactVersion(version, ecosystem);
+  const resolvedVersion = version === null ? null : exactVersion(version, ecosystem);
+  const normalizedVersion = resolvedVersion === null ? null : resolvedVersion.version;
+  // Stripped platform suffix wins over `?platform=` when both appear; plain `ruby` and blank omit it.
+  const rubygemsPlatform =
+    ecosystem === 'RubyGems' && normalizedVersion !== null
+      ? normalizeRubyGemsPlatform(
+          resolvedVersion?.strippedRubyGemsPlatform ?? parsed.qualifiers?.platform,
+        )
+      : undefined;
   if (parsed.version && normalizedVersion !== null && normalizedVersion !== version) {
     parsed.version = normalizedVersion;
     wirePurl = parsed.toString();
@@ -674,11 +825,7 @@ function resolvePurl(input: { purl: string; version?: string | null | undefined 
     if (wirePurl === wire) {
       // packageurl-js folds npm names and scopes, but OSV matches the decoded wire case.
       const [, rawScope = ''] = parts;
-      let start = 0;
-      let end = rawScope.length;
-      while (rawScope[start] === '/') start++;
-      while (end > start && rawScope[end - 1] === '/') end--;
-      scope = rawScope.slice(start, end);
+      scope = stripOuterSlashes(rawScope);
       name = wireName;
     }
     if (scope) name = `${scope}/${name}`;
@@ -690,6 +837,8 @@ function resolvePurl(input: { purl: string; version?: string | null | undefined 
     purl: input.purl,
     embeddedVersion: Boolean(parsed.version),
     wirePurl,
+    ...(releaseName === undefined ? {} : { releaseName }),
+    ...(rubygemsPlatform === undefined ? {} : { rubygemsPlatform }),
   };
 }
 

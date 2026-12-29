@@ -2,7 +2,9 @@
  * @fileoverview Isolated deps.dev client for verifying whether 0-advisory OSV releases exist in
  * public package registries. Uses `GET /v3/...` for single lookups and chunked `POST
  * /v3alpha/versionbatch` with automatic `v3` `GET` fallback for batches, backed by a shared
- * `BoundedCache` with per-status TTLs and concurrent in-flight coalescing.
+ * `BoundedCache` with per-status TTLs and concurrent in-flight coalescing. Settles deps.dev
+ * `not_found` results for platform-specific RubyGems releases via a bounded RubyGems.org v2 API
+ * fallback under platform-scoped cache keys.
  * @module services/deps-dev/deps-dev-service
  */
 
@@ -13,13 +15,17 @@ import {
   type DepsDevKey,
   type DepsDevTarget,
   depsDevCacheKey,
-  normalizeDepsDevKey,
+  normalizeDepsDevTarget,
+  rubyGemsPlatformCacheKey,
 } from './deps-dev-normalizer.js';
 
 const DEPS_DEV_HOST = 'api.deps.dev';
+const RUBYGEMS_HOST = 'rubygems.org';
 const DEFAULT_REQUEST_TIMEOUT_MS = 5_000;
 const DEFAULT_BATCH_BUDGET_MS = 10_000;
 const DEFAULT_BATCH_CONCURRENCY = 6;
+const DEFAULT_RUBYGEMS_BATCH_CONCURRENCY = 4;
+const DEFAULT_RUBYGEMS_BATCH_CAP = 20;
 const MAX_VERSIONBATCH_KEYS = 100;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
@@ -59,7 +65,45 @@ const RawVersionBatchResponseSchema = z.object({
   nextPageToken: z.string().optional(),
 });
 
+const RawRubyGemsVersionSchema = z.object({
+  name: z.string().min(1),
+  version: z.string().min(1).optional(),
+  number: z.string().min(1).optional(),
+  platform: z.string().min(1),
+  version_created_at: z.string().nullish(),
+  created_at: z.string().nullish(),
+  yanked: z.boolean().optional(),
+});
+
 type RawDepsDevVersion = z.infer<typeof RawDepsDevVersionSchema>;
+
+function parseRubyGemsFound(
+  text: string,
+  expected: DepsDevKey,
+  expectedPlatform: string,
+): ReleaseVerification | null {
+  let json: unknown;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  const parsed = RawRubyGemsVersionSchema.safeParse(json);
+  if (!parsed.success) return null;
+  const raw = parsed.data;
+  if (raw.name !== expected.name) return null;
+  if (raw.version === undefined && raw.number === undefined) return null;
+  if (raw.version !== undefined && raw.version !== expected.version) return null;
+  if (raw.number !== undefined && raw.number !== expected.version) return null;
+  if (raw.platform.trim().toLowerCase() !== expectedPlatform) return null;
+
+  const publishedAt = raw.version_created_at?.trim() || raw.created_at?.trim() || undefined;
+  return {
+    status: 'found',
+    ...(publishedAt ? { publishedAt } : {}),
+    ...(raw.yanked === true ? { deprecated: true as const, deprecatedReason: 'yanked' } : {}),
+  };
+}
 
 function toFoundRelease(raw: RawDepsDevVersion): ReleaseVerification {
   const publishedAt = raw.publishedAt?.trim();
@@ -167,7 +211,8 @@ async function readResponseTextBounded(
 
 type FetchOutcome = { kind: 'ok'; status: number; text: string | null } | { kind: 'failed' };
 
-async function fetchDepsDev(
+async function fetchUpstream(
+  host: string,
   path: string,
   body: string | undefined,
   timeoutMs: number,
@@ -185,7 +230,7 @@ async function fetchDepsDev(
   let headersMs: number | undefined;
 
   try {
-    let url = `https://${DEPS_DEV_HOST}${path}`;
+    let url = `https://${host}${path}`;
     let currentBody = body;
     let response: Response | undefined;
 
@@ -233,7 +278,7 @@ async function fetchDepsDev(
     clearTimeout(timer);
     requestDuration.record(((headersMs ?? performance.now()) - startedMs) / 1000, {
       'http.request.method': method,
-      'server.address': DEPS_DEV_HOST,
+      'server.address': host,
       ...(status === undefined ? {} : { 'http.response.status_code': status }),
     });
   }
@@ -244,6 +289,15 @@ interface PendingBatchItem {
   reject: (reason: unknown) => void;
   resolve: (value: ReleaseVerification) => void;
   signal: AbortSignal;
+}
+
+interface PendingRubyGemsItem extends PendingBatchItem {
+  platform: string;
+}
+
+interface RubyGemsFetchOutcome {
+  rateLimited: boolean;
+  result: ReleaseVerification;
 }
 
 type VersionBatchChunkOutcome =
@@ -299,7 +353,9 @@ export class DepsDevService {
   }
 
   /**
-   * Verify one package release against `GET /v3/systems/...`.
+   * Verify one package release against `GET /v3/systems/...` and, on deps.dev `not_found` for a
+   * non-`ruby` platform RubyGems release, settle against RubyGems.org API v2 under a
+   * platform-scoped cache key.
    * Returns `undefined` when the package is outside the 7 eligible bare ecosystems or names Go
    * `stdlib`/`toolchain`. Rethrows caller `ctx.signal` aborts; degrades upstream errors/timeouts to
    * `{ status: 'unchecked' }`.
@@ -309,13 +365,41 @@ export class DepsDevService {
     ctx: Context,
   ): Promise<ReleaseVerification | undefined> {
     ctx.signal.throwIfAborted();
-    const key = normalizeDepsDevKey(target);
-    if (key === null) return undefined;
-    return await this.cache.getOrLoad(
+    const normalized = normalizeDepsDevTarget(target);
+    if (normalized === null) return undefined;
+    const { key, rubygemsPlatform } = normalized;
+
+    const platformCacheKey =
+      rubygemsPlatform === undefined ? undefined : rubyGemsPlatformCacheKey(key, rubygemsPlatform);
+    if (platformCacheKey !== undefined) {
+      const cachedPlatform = this.cache.get(platformCacheKey);
+      if (cachedPlatform?.status === 'found') return { ...cachedPlatform };
+    }
+
+    const depsDevResult = await this.cache.getOrLoad(
       depsDevCacheKey(key),
       (loadSignal) => this.fetchSingleGet(key, loadSignal),
       { signal: ctx.signal },
     );
+
+    if (
+      depsDevResult.status !== 'not_found' ||
+      rubygemsPlatform === undefined ||
+      platformCacheKey === undefined
+    ) {
+      return { ...depsDevResult };
+    }
+
+    return {
+      ...(await this.cache.getOrLoad(
+        platformCacheKey,
+        async (loadSignal) =>
+          (
+            await this.fetchRubyGemsVersion(key, rubygemsPlatform, loadSignal)
+          ).result,
+        { signal: ctx.signal },
+      )),
+    };
   }
 
   /**
@@ -324,7 +408,9 @@ export class DepsDevService {
    * and concurrent in-flight keys via `BoundedCache.getOrLoad`, chunks remaining uncached keys into
    * `<= 100`-key `POST /v3alpha/versionbatch` calls under an independent post-OSV budget and
    * concurrency pool, and falls back to `v3` `GET` on HTTP `404`/`405`/`501` or schema/alignment
-   * mismatch.
+   * mismatch. Settles deps.dev `not_found` results for non-`ruby` platform RubyGems releases via a
+   * bounded, deduplicated RubyGems.org v2 pass (`<= 4` concurrency, `<= 20` uncached GETs, instant
+   * HTTP 429 short-circuiting).
    */
   async verifyBatch(
     targets: readonly DepsDevTarget[],
@@ -333,43 +419,128 @@ export class DepsDevService {
     ctx.signal.throwIfAborted();
     if (targets.length === 0) return [];
 
+    const budgetDeadlineMs = this.now() + this.batchBudgetMs;
+    const results: Array<ReleaseVerification | undefined> = new Array(targets.length);
+    const normalizedRows = targets.map((target) => normalizeDepsDevTarget(target));
+
     const uniqueKeys: Array<{ cacheKey: string; key: DepsDevKey }> = [];
     const indexByCacheKey = new Map<string, number>();
-    const rowToUniqueIndex: Array<number | null> = targets.map((target) => {
-      const key = normalizeDepsDevKey(target);
-      if (key === null) return null;
-      const cacheKey = depsDevCacheKey(key);
+    const rowToUniqueIndex: Array<number | null> = normalizedRows.map((normalized, rowIndex) => {
+      if (normalized === null) return null;
+      if (normalized.rubygemsPlatform !== undefined) {
+        const cachedPlatform = this.cache.get(
+          rubyGemsPlatformCacheKey(normalized.key, normalized.rubygemsPlatform),
+        );
+        if (cachedPlatform?.status === 'found') {
+          results[rowIndex] = { ...cachedPlatform };
+          return null;
+        }
+      }
+      const cacheKey = depsDevCacheKey(normalized.key);
       let index = indexByCacheKey.get(cacheKey);
       if (index === undefined) {
         index = uniqueKeys.length;
         indexByCacheKey.set(cacheKey, index);
-        uniqueKeys.push({ cacheKey, key });
+        uniqueKeys.push({ cacheKey, key: normalized.key });
       }
       return index;
     });
 
-    if (uniqueKeys.length === 0) return targets.map(() => undefined);
+    if (uniqueKeys.length > 0) {
+      const toFetch: PendingBatchItem[] = [];
+      const uniquePromises = uniqueKeys.map(({ cacheKey, key }) =>
+        this.cache.getOrLoad(
+          cacheKey,
+          (loadSignal) => {
+            const deferred = Promise.withResolvers<ReleaseVerification>();
+            toFetch.push({ key, signal: loadSignal, ...deferred });
+            return deferred.promise;
+          },
+          { signal: ctx.signal },
+        ),
+      );
 
-    const toFetch: PendingBatchItem[] = [];
-    const uniquePromises = uniqueKeys.map(({ cacheKey, key }) =>
-      this.cache.getOrLoad(
+      // `executeBatchChunks` never rejects; every item in `toFetch` settles in `finally`.
+      // If `ctx.signal` cancels, `Promise.all(uniquePromises)` rejects immediately and signals
+      // items whose last waiter left; surviving concurrent callers keep awaiting their own items.
+      const batchRun =
+        toFetch.length > 0 ? this.executeBatchChunks(toFetch, budgetDeadlineMs) : undefined;
+      const resolved = await Promise.all(uniquePromises);
+      if (batchRun) await batchRun;
+      for (const [rowIndex, uniqueIndex] of rowToUniqueIndex.entries()) {
+        if (uniqueIndex !== null) {
+          const entry = resolved[uniqueIndex];
+          if (entry !== undefined) results[rowIndex] = { ...entry };
+        }
+      }
+    }
+
+    ctx.signal.throwIfAborted();
+
+    const uniqueRubyGems: Array<{ cacheKey: string; key: DepsDevKey; platform: string }> = [];
+    const rgIndexByCacheKey = new Map<string, number>();
+    const rowToRubyGemsIndex: Array<number | null> = normalizedRows.map((normalized, rowIndex) => {
+      if (
+        normalized === null ||
+        normalized.rubygemsPlatform === undefined ||
+        results[rowIndex]?.status !== 'not_found'
+      ) {
+        return null;
+      }
+      const cacheKey = rubyGemsPlatformCacheKey(normalized.key, normalized.rubygemsPlatform);
+      let index = rgIndexByCacheKey.get(cacheKey);
+      if (index === undefined) {
+        index = uniqueRubyGems.length;
+        rgIndexByCacheKey.set(cacheKey, index);
+        uniqueRubyGems.push({
+          cacheKey,
+          key: normalized.key,
+          platform: normalized.rubygemsPlatform,
+        });
+      }
+      return index;
+    });
+
+    if (uniqueRubyGems.length === 0) return results;
+
+    const toFetchRubyGems: PendingRubyGemsItem[] = [];
+    const rgPromises = uniqueRubyGems.map(({ cacheKey, key, platform }) => {
+      const cached = this.cache.get(cacheKey);
+      if (cached !== undefined) return Promise.resolve(cached);
+      if (toFetchRubyGems.length >= DEFAULT_RUBYGEMS_BATCH_CAP) {
+        return Promise.resolve<ReleaseVerification>({ status: 'unchecked' });
+      }
+      return this.cache.getOrLoad(
         cacheKey,
         (loadSignal) => {
           const deferred = Promise.withResolvers<ReleaseVerification>();
-          toFetch.push({ key, signal: loadSignal, ...deferred });
+          toFetchRubyGems.push({ key, platform, signal: loadSignal, ...deferred });
           return deferred.promise;
         },
         { signal: ctx.signal },
-      ),
-    );
+      );
+    });
 
-    // `executeBatchChunks` never rejects; every item in `toFetch` settles in `finally`.
-    // If `ctx.signal` cancels, `Promise.all(uniquePromises)` rejects immediately and signals
-    // items whose last waiter left; surviving concurrent callers keep awaiting their own items.
-    const batchRun = toFetch.length > 0 ? this.executeBatchChunks(toFetch) : undefined;
-    const resolved = await Promise.all(uniquePromises);
-    if (batchRun) await batchRun;
-    return rowToUniqueIndex.map((index) => (index === null ? undefined : resolved[index]));
+    const rgRun =
+      toFetchRubyGems.length > 0
+        ? this.executeRubyGemsBatch(toFetchRubyGems, budgetDeadlineMs)
+        : undefined;
+    const resolvedRubyGems = await Promise.all(rgPromises);
+    if (rgRun) await rgRun;
+
+    for (const [rowIndex, rgIndex] of rowToRubyGemsIndex.entries()) {
+      if (rgIndex !== null) {
+        const entry = resolvedRubyGems[rgIndex];
+        if (entry !== undefined) results[rowIndex] = { ...entry };
+      }
+    }
+    return results;
+  }
+
+  private timeoutWithinBudget(budgetDeadlineMs?: number): number {
+    return budgetDeadlineMs === undefined
+      ? this.requestTimeoutMs
+      : Math.min(this.requestTimeoutMs, budgetDeadlineMs - this.now());
   }
 
   private async fetchSingleGet(
@@ -378,14 +549,11 @@ export class DepsDevService {
     budgetDeadlineMs?: number,
   ): Promise<ReleaseVerification> {
     signal.throwIfAborted();
-    const timeoutMs =
-      budgetDeadlineMs === undefined
-        ? this.requestTimeoutMs
-        : Math.min(this.requestTimeoutMs, budgetDeadlineMs - this.now());
+    const timeoutMs = this.timeoutWithinBudget(budgetDeadlineMs);
     if (timeoutMs <= 0) return { status: 'unchecked' };
 
     const path = `/v3/systems/${encodeURIComponent(key.system)}/packages/${encodeURIComponent(key.name)}/versions/${encodeURIComponent(key.version)}`;
-    const outcome = await fetchDepsDev(path, undefined, timeoutMs, signal);
+    const outcome = await fetchUpstream(DEPS_DEV_HOST, path, undefined, timeoutMs, signal);
     if (outcome.kind === 'failed') return { status: 'unchecked' };
     if (outcome.status === 404) return { status: 'not_found' };
     if (outcome.status !== 200 || outcome.text === null) return { status: 'unchecked' };
@@ -398,19 +566,54 @@ export class DepsDevService {
     }
   }
 
+  private async fetchRubyGemsVersion(
+    key: DepsDevKey,
+    platform: string,
+    signal: AbortSignal,
+    budgetDeadlineMs?: number,
+  ): Promise<RubyGemsFetchOutcome> {
+    signal.throwIfAborted();
+    if (key.name === '.' || key.name === '..') {
+      return { result: { status: 'not_found' }, rateLimited: false };
+    }
+    const timeoutMs = this.timeoutWithinBudget(budgetDeadlineMs);
+    if (timeoutMs <= 0) return { result: { status: 'unchecked' }, rateLimited: false };
+
+    const path = `/api/v2/rubygems/${encodeURIComponent(key.name)}/versions/${encodeURIComponent(key.version)}.json?platform=${encodeURIComponent(platform)}`;
+    const outcome = await fetchUpstream(RUBYGEMS_HOST, path, undefined, timeoutMs, signal);
+    if (outcome.kind === 'failed') return { result: { status: 'unchecked' }, rateLimited: false };
+    if (outcome.status === 404) return { result: { status: 'not_found' }, rateLimited: false };
+    if (outcome.status === 429) return { result: { status: 'unchecked' }, rateLimited: true };
+    if (outcome.status !== 200 || outcome.text === null) {
+      return { result: { status: 'unchecked' }, rateLimited: false };
+    }
+
+    const found = parseRubyGemsFound(outcome.text, key, platform);
+    return {
+      result: found ?? { status: 'unchecked' },
+      rateLimited: false,
+    };
+  }
+
   private async fetchVersionBatchChunk(
     chunk: readonly PendingBatchItem[],
     chunkSignal: AbortSignal,
     budgetDeadlineMs: number,
   ): Promise<VersionBatchChunkOutcome> {
     chunkSignal.throwIfAborted();
-    const timeoutMs = Math.min(this.requestTimeoutMs, budgetDeadlineMs - this.now());
+    const timeoutMs = this.timeoutWithinBudget(budgetDeadlineMs);
     if (timeoutMs <= 0) return { kind: 'unchecked' };
 
     const body = JSON.stringify({
       requests: chunk.map(({ key }) => ({ versionKey: key })),
     });
-    const outcome = await fetchDepsDev('/v3alpha/versionbatch', body, timeoutMs, chunkSignal);
+    const outcome = await fetchUpstream(
+      DEPS_DEV_HOST,
+      '/v3alpha/versionbatch',
+      body,
+      timeoutMs,
+      chunkSignal,
+    );
     if (outcome.kind === 'failed') return { kind: 'unchecked' };
     if (outcome.status === 404 || outcome.status === 405 || outcome.status === 501) {
       return { kind: 'fallback', endpointUnsupported: true };
@@ -445,9 +648,13 @@ export class DepsDevService {
     return { kind: 'ok', results };
   }
 
-  private async runPool<T>(items: readonly T[], run: (item: T) => Promise<void>): Promise<void> {
+  private async runPool<T>(
+    items: readonly T[],
+    concurrency: number,
+    run: (item: T) => Promise<void>,
+  ): Promise<void> {
     let cursor = 0;
-    const width = Math.min(this.batchConcurrency, items.length);
+    const width = Math.min(concurrency, items.length);
     await Promise.all(
       Array.from({ length: width }, async () => {
         while (cursor < items.length) {
@@ -458,8 +665,10 @@ export class DepsDevService {
     );
   }
 
-  private async executeBatchChunks(items: readonly PendingBatchItem[]): Promise<void> {
-    const budgetDeadlineMs = this.now() + this.batchBudgetMs;
+  private async executeBatchChunks(
+    items: readonly PendingBatchItem[],
+    budgetDeadlineMs: number,
+  ): Promise<void> {
     const chunks: PendingBatchItem[][] = [];
     for (let offset = 0; offset < items.length; offset += MAX_VERSIONBATCH_KEYS) {
       chunks.push(items.slice(offset, offset + MAX_VERSIONBATCH_KEYS));
@@ -476,7 +685,7 @@ export class DepsDevService {
     };
 
     try {
-      await this.runPool(chunks, async (chunk) => {
+      await this.runPool(chunks, this.batchConcurrency, async (chunk) => {
         if (chunk.every((item) => item.signal.aborted)) {
           for (const item of chunk) settleItem(item, { status: 'unchecked' });
           return;
@@ -533,7 +742,7 @@ export class DepsDevService {
       });
 
       if (fallbackItems.length > 0) {
-        await this.runPool(fallbackItems, async (item) => {
+        await this.runPool(fallbackItems, this.batchConcurrency, async (item) => {
           if (item.signal.aborted || this.now() >= budgetDeadlineMs) {
             settleItem(item, { status: 'unchecked' });
             return;
@@ -546,6 +755,43 @@ export class DepsDevService {
           }
         });
       }
+    } finally {
+      for (const item of items) settleItem(item, { status: 'unchecked' });
+    }
+  }
+
+  private async executeRubyGemsBatch(
+    items: readonly PendingRubyGemsItem[],
+    budgetDeadlineMs: number,
+  ): Promise<void> {
+    let rateLimited = false;
+    const settled = new Set<PendingRubyGemsItem>();
+    const settleItem = (item: PendingRubyGemsItem, value: ReleaseVerification) => {
+      if (settled.has(item)) return;
+      settled.add(item);
+      if (item.signal.aborted) item.reject(item.signal.reason);
+      else item.resolve(value);
+    };
+
+    try {
+      await this.runPool(items, DEFAULT_RUBYGEMS_BATCH_CONCURRENCY, async (item) => {
+        if (item.signal.aborted || rateLimited || this.now() >= budgetDeadlineMs) {
+          settleItem(item, { status: 'unchecked' });
+          return;
+        }
+        try {
+          const outcome = await this.fetchRubyGemsVersion(
+            item.key,
+            item.platform,
+            item.signal,
+            budgetDeadlineMs,
+          );
+          if (outcome.rateLimited) rateLimited = true;
+          settleItem(item, outcome.result);
+        } catch {
+          settleItem(item, { status: 'unchecked' });
+        }
+      });
     } finally {
       for (const item of items) settleItem(item, { status: 'unchecked' });
     }

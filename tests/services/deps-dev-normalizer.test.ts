@@ -4,7 +4,17 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { depsDevCacheKey, normalizeDepsDevKey } from '@/services/deps-dev/deps-dev-normalizer.js';
+import {
+  depsDevCacheKey,
+  normalizeDepsDevKey,
+  normalizeDepsDevTarget,
+  rubyGemsPlatformCacheKey,
+} from '@/services/deps-dev/deps-dev-normalizer.js';
+import {
+  normalizeRubyGemsPlatform,
+  splitRubyGemsPlatform,
+  stripRubyGemsPlatform,
+} from '@/services/osv-api/package-identifier.js';
 
 describe('normalizeDepsDevKey', () => {
   it.each([
@@ -268,5 +278,102 @@ describe('normalizeDepsDevKey', () => {
     const d = depsDevCacheKey({ system: 'NPM', name: 'x', version: 'y\x001' });
     expect(a).not.toBe(b);
     expect(c).not.toBe(d);
+  });
+});
+
+describe('normalizeDepsDevTarget and RubyGems platform helpers (#103)', () => {
+  it('splits RubyGems platform suffixes while keeping stripRubyGemsPlatform identical', () => {
+    const cases: Array<[string, { version: string; platform?: string }]> = [
+      ['0.6.13793-x86_64-linux', { version: '0.6.13793', platform: 'x86_64-linux' }],
+      ['1.18.9-X86_64-LINUX-GNU', { version: '1.18.9', platform: 'x86_64-linux-gnu' }],
+      ['0.15.4-Java', { version: '0.15.4', platform: 'java' }],
+      ['1.54.0-ruby', { version: '1.54.0', platform: 'ruby' }],
+      ['0.5.11000-universal-darwin-22', { version: '0.5.11000', platform: 'universal-darwin-22' }],
+      ['7.0.0-rc3', { version: '7.0.0-rc3' }],
+      ['1.0.0--java', { version: '1.0.0--java' }],
+      ['x86_64-linux', { version: 'x86_64-linux' }],
+    ];
+    for (const [input, expected] of cases) {
+      expect(splitRubyGemsPlatform(input)).toEqual(expected);
+      expect(stripRubyGemsPlatform(input)).toBe(expected.version);
+    }
+
+    expect(normalizeRubyGemsPlatform(' X86_64-LINUX ')).toBe('x86_64-linux');
+    expect(normalizeRubyGemsPlatform('ruby')).toBeUndefined();
+    expect(normalizeRubyGemsPlatform('  RUBY  ')).toBeUndefined();
+    expect(normalizeRubyGemsPlatform('   ')).toBeUndefined();
+    expect(normalizeRubyGemsPlatform(undefined)).toBeUndefined();
+  });
+
+  it('extracts lowercased non-ruby platform for RUBYGEMS only while keeping DepsDevKey platform-agnostic', () => {
+    expect(
+      normalizeDepsDevTarget({
+        ecosystem: 'RubyGems',
+        name: 'sorbet-static',
+        version: '0.6.13793-X86_64-LINUX',
+      }),
+    ).toEqual({
+      key: { system: 'RUBYGEMS', name: 'sorbet-static', version: '0.6.13793' },
+      rubygemsPlatform: 'x86_64-linux',
+    });
+
+    expect(
+      normalizeDepsDevTarget({
+        ecosystem: 'RubyGems',
+        name: 'RedCloth',
+        version: '4.3.2',
+        platform: '  UNIVERSAL-DARWIN ',
+      }),
+    ).toEqual({
+      key: { system: 'RUBYGEMS', name: 'RedCloth', version: '4.3.2' },
+      rubygemsPlatform: 'universal-darwin',
+    });
+
+    // Stripped suffix wins over explicit platform when both are provided
+    expect(
+      normalizeDepsDevTarget({
+        ecosystem: 'RubyGems',
+        name: 'sorbet-static',
+        version: '0.6.13793-x86_64-linux',
+        platform: 'java',
+      }),
+    ).toEqual({
+      key: { system: 'RUBYGEMS', name: 'sorbet-static', version: '0.6.13793' },
+      rubygemsPlatform: 'x86_64-linux',
+    });
+    expect(
+      normalizeDepsDevTarget({
+        ecosystem: 'RubyGems',
+        name: 'sorbet-static',
+        version: '0.6.13793-ruby',
+        platform: 'x86_64-linux',
+      }),
+    ).toEqual({
+      key: { system: 'RUBYGEMS', name: 'sorbet-static', version: '0.6.13793' },
+    });
+
+    // Plain ruby, blank platform, and non-RubyGems ecosystems omit rubygemsPlatform
+    for (const target of [
+      { ecosystem: 'RubyGems', name: 'sorbet-static', version: '0.6.13793' },
+      { ecosystem: 'RubyGems', name: 'sorbet-static', version: '0.6.13793', platform: 'ruby' },
+      { ecosystem: 'RubyGems', name: 'sorbet-static', version: '0.6.13793', platform: '   ' },
+      { ecosystem: 'npm', name: 'lodash', version: '4.17.21', platform: 'x86_64-linux' },
+      { ecosystem: 'Go', name: 'github.com/gin-gonic/gin', version: 'v1.9.1', platform: 'linux' },
+    ]) {
+      const normalized = normalizeDepsDevTarget(target);
+      expect(normalized).not.toBeNull();
+      expect(normalized).not.toHaveProperty('rubygemsPlatform');
+    }
+  });
+
+  it('keeps platform-scoped cache keys collision-free and disjoint from deps.dev cache keys', () => {
+    const base = { system: 'RUBYGEMS' as const, name: 'sorbet-static', version: '0.6.13793' };
+    const ddKey = depsDevCacheKey(base);
+    const linuxKey = rubyGemsPlatformCacheKey(base, 'x86_64-linux');
+    const darwinKey = rubyGemsPlatformCacheKey(base, 'universal-darwin');
+    const splitA = rubyGemsPlatformCacheKey({ name: 'a:b', version: '1' }, 'c');
+    const splitB = rubyGemsPlatformCacheKey({ name: 'a', version: 'b:1' }, 'c');
+    expect(new Set([ddKey, linuxKey, darwinKey]).size).toBe(3);
+    expect(splitA).not.toBe(splitB);
   });
 });

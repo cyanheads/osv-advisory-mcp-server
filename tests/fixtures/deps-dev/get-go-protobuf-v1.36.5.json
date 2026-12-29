@@ -1,0 +1,23 @@
+{
+  "versionKey": {
+    "system": "GO",
+    "name": "google.golang.org/protobuf",
+    "version": "v1.36.5"
+  },
+  "publishedAt": "2025-02-06T11:23:15Z",
+  "isDefault": false,
+  "isDeprecated": false,
+  "deprecatedReason": "",
+  "licenses": ["BSD-3-Clause"],
+  "advisoryKeys": [],
+  "links": [
+    {
+      "label": "SOURCE_REPO",
+      "url": "https://go.googlesource.com/protobuf"
+    }
+  ],
+  "slsaProvenances": [],
+  "attestations": [],
+  "registries": [],
+  "relatedProjects": []
+}

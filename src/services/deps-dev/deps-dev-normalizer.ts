@@ -5,7 +5,10 @@
  * @module services/deps-dev/deps-dev-normalizer
  */
 
-import { stripRubyGemsPlatform } from '@/services/osv-api/package-identifier.js';
+import {
+  normalizeRubyGemsPlatform,
+  splitRubyGemsPlatform,
+} from '@/services/osv-api/package-identifier.js';
 
 /** Uppercase deps.dev system identifiers accepted by both v3 GET and v3alpha versionbatch. */
 export type DepsDevSystem = 'NPM' | 'PYPI' | 'MAVEN' | 'GO' | 'CARGO' | 'NUGET' | 'RUBYGEMS';
@@ -21,7 +24,16 @@ export interface DepsDevKey {
 export interface DepsDevTarget {
   ecosystem: string;
   name: string;
+  /** Optional RubyGems platform preserved from a stripped suffix or `pkg:gem/?platform=` qualifier. */
+  platform?: string;
   version: string;
+}
+
+/** Normalized platform-agnostic deps.dev coordinate paired with an optional non-`ruby` RubyGems platform. */
+export interface NormalizedDepsDevTarget {
+  key: DepsDevKey;
+  /** Lowercased non-`ruby` RubyGems platform used only for RubyGems.org fallback on deps.dev `not_found`. */
+  rubygemsPlatform?: string;
 }
 
 /** Exact bare-ecosystem mapping only; suffixed and vendor ecosystems must never match. */
@@ -81,12 +93,14 @@ function normalizeNuGetVersion(version: string): string {
 }
 
 /**
- * Normalize an OSV package coordinate into a canonical deps.dev `VersionKey`, or return `null`
- * when the coordinate is outside deps.dev's eligible bare ecosystems, names Go `stdlib`/`toolchain`,
- * or has a blank name/version. Canonicalizes equivalent PyPI, crates.io, and NuGet spellings before
- * batch deduplication and caching so `v3alpha/versionbatch` never collides on echoed keys.
+ * Normalize an OSV package coordinate into a canonical platform-agnostic deps.dev `VersionKey`
+ * plus an optional lowercased non-`ruby` RubyGems platform for RubyGems.org fallback, or return
+ * `null` when the coordinate is outside deps.dev's eligible bare ecosystems, names Go
+ * `stdlib`/`toolchain`, or has a blank name/version. Canonicalizes equivalent PyPI, crates.io,
+ * and NuGet spellings before batch deduplication and caching so `v3alpha/versionbatch` never
+ * collides on echoed keys.
  */
-export function normalizeDepsDevKey(target: DepsDevTarget): DepsDevKey | null {
+export function normalizeDepsDevTarget(target: DepsDevTarget): NormalizedDepsDevTarget | null {
   const system = BARE_ECOSYSTEM_SYSTEMS.get(target.ecosystem);
   if (system === undefined) return null;
 
@@ -107,6 +121,7 @@ export function normalizeDepsDevKey(target: DepsDevTarget): DepsDevKey | null {
   }
 
   let version = rawVersion;
+  let rubygemsPlatform: string | undefined;
   if (system === 'NPM' || system === 'CARGO') {
     if (
       (version.startsWith('v') || version.startsWith('V')) &&
@@ -130,14 +145,53 @@ export function normalizeDepsDevKey(target: DepsDevTarget): DepsDevKey | null {
   } else if (system === 'NUGET') {
     version = normalizeNuGetVersion(version);
   } else if (system === 'RUBYGEMS') {
-    version = stripRubyGemsPlatform(version).trim();
+    const split = splitRubyGemsPlatform(version);
+    version = split.version.trim();
+    // Stripped version suffix takes precedence over explicit platform when both are provided.
+    rubygemsPlatform = normalizeRubyGemsPlatform(split.platform ?? target.platform);
   }
 
   if (version.length === 0) return null;
-  return { system, name, version };
+  return {
+    key: { system, name, version },
+    ...(rubygemsPlatform === undefined ? {} : { rubygemsPlatform }),
+  };
+}
+
+/**
+ * Normalize an OSV package coordinate into a canonical deps.dev `VersionKey`, or return `null`
+ * when the coordinate is outside deps.dev's eligible bare ecosystems, names Go `stdlib`/`toolchain`,
+ * or has a blank name/version.
+ */
+export function normalizeDepsDevKey(target: DepsDevTarget): DepsDevKey | null {
+  return normalizeDepsDevTarget(target)?.key ?? null;
+}
+
+/** Build a {@link DepsDevTarget} from a resolved OSV package coordinate or batch row. */
+export function toDepsDevTarget(pkg: {
+  ecosystem: string;
+  name: string;
+  releaseName?: string | undefined;
+  rubygemsPlatform?: string | undefined;
+  version: string;
+}): DepsDevTarget {
+  return {
+    ecosystem: pkg.ecosystem,
+    name: pkg.releaseName ?? pkg.name,
+    version: pkg.version,
+    ...(pkg.rubygemsPlatform === undefined ? {} : { platform: pkg.rubygemsPlatform }),
+  };
 }
 
 /** Collision-free cache and deduplication key for a normalized deps.dev coordinate. */
 export function depsDevCacheKey(key: DepsDevKey): string {
   return JSON.stringify([key.system, key.name, key.version]);
+}
+
+/** Collision-free cache and deduplication key for a platform-specific RubyGems release lookup. */
+export function rubyGemsPlatformCacheKey(
+  key: Pick<DepsDevKey, 'name' | 'version'>,
+  platform: string,
+): string {
+  return JSON.stringify(['RUBYGEMS_PLATFORM', key.name, key.version, platform]);
 }
