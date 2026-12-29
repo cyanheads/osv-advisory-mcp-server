@@ -812,14 +812,35 @@ it('flags unpopulated named Ubuntu variant-release pairs inconclusive and keeps 
   const noIoFetch = vi.fn();
   vi.stubGlobal('fetch', noIoFetch);
   for (const [badEcosystem, expectedHint, forbiddenHint] of [
-    ['Ubuntu:Pro:FIPS:jammy', 'Ubuntu:Pro:FIPS:20.04:LTS', 'Ubuntu:Pro:FIPS:22.04:LTS'],
+    [
+      'Ubuntu:Pro:FIPS:jammy',
+      'Ubuntu:Pro:FIPS-updates:22.04:LTS or Ubuntu:Pro:FIPS-preview:22.04:LTS',
+      'Ubuntu:Pro:FIPS:20.04:LTS',
+    ],
     ['Ubuntu:Pro:FIPS', 'Ubuntu:Pro:FIPS:20.04:LTS', 'Ubuntu:Pro:FIPS:22.04:LTS'],
-    ['Ubuntu:Pro:FIPS:22.04:', 'Ubuntu:Pro:FIPS:20.04:LTS', 'Ubuntu:Pro:FIPS:22.04:LTS'],
+    [
+      'Ubuntu:Pro:FIPS:22.04:',
+      'Ubuntu:Pro:FIPS-updates:22.04:LTS or Ubuntu:Pro:FIPS-preview:22.04:LTS',
+      'Ubuntu:Pro:FIPS:20.04:LTS',
+    ],
+    ['Ubuntu:Pro:FIPS:noble', 'Ubuntu:Pro:FIPS-updates:24.04:LTS', 'Ubuntu:Pro:FIPS:20.04:LTS'],
+    [
+      'Ubuntu:Pro:Realtime:focal',
+      'Ubuntu:20.04 or Ubuntu:Pro:20.04:LTS',
+      'Ubuntu:Pro:Realtime:22.04:LTS',
+    ],
+    [
+      'Ubuntu:Nvidia-BlueField:focal',
+      'Ubuntu:20.04 or Ubuntu:Pro:20.04:LTS',
+      'Ubuntu:Nvidia-BlueField:22.04:LTS',
+    ],
     [
       'Ubuntu:Pro:FIPS-updates:24.10:LTS',
+      'Ubuntu:24.10 for this non-LTS release',
       'Ubuntu:Pro:FIPS-updates:22.04:LTS',
-      'Ubuntu:Pro:FIPS-updates:24.10',
     ],
+    ['Ubuntu:Pro:FIPS:44.04:', 'Ubuntu:44.04 or Ubuntu:Pro:44.04', 'Ubuntu:Pro:FIPS:20.04:LTS'],
+    ['Ubuntu:oracular:lts', 'Ubuntu:24.10 for this non-LTS release', 'Ubuntu:22.04:LTS'],
   ] as const) {
     const err = await runToolContract(osvQueryPackage, {
       name: 'openssl',
@@ -837,6 +858,7 @@ it('flags unpopulated named Ubuntu variant-release pairs inconclusive and keeps 
     const guidance = text.slice(text.indexOf('Use '));
     expect(guidance).toContain(expectedHint);
     expect(guidance).not.toContain(forbiddenHint);
+    expect(guidance).not.toContain('Ubuntu:Pro:FIPS:22.04:LTS');
   }
   expect(noIoFetch).not.toHaveBeenCalled();
 
@@ -1109,3 +1131,264 @@ it.each([
   }
   expect(fetch).not.toHaveBeenCalled();
 });
+
+it('resolves Canonical slash-form Ubuntu PURLs with binary mapping, stream scoping, unverified flags, and batch error isolation (#100, #104)', async () => {
+  initOsvApiService();
+  const fipsRecord = {
+    id: 'UBUNTU-CVE-2024-12243',
+    affected: [
+      {
+        package: { name: 'gnutls28', ecosystem: 'Ubuntu:22.04:LTS' },
+        severity: [{ type: 'Ubuntu', score: 'low' }],
+        ranges: [
+          { type: 'ECOSYSTEM', events: [{ introduced: '0' }, { fixed: '3.7.3-4ubuntu1.5' }] },
+        ],
+      },
+      {
+        package: { name: 'gnutls28', ecosystem: 'Ubuntu:Pro:FIPS-updates:22.04:LTS' },
+        severity: [{ type: 'Ubuntu', score: 'high' }],
+        ranges: [
+          {
+            type: 'ECOSYSTEM',
+            events: [{ introduced: '0' }, { fixed: '3.7.3-4ubuntu1.5+Fips1' }],
+          },
+        ],
+      },
+    ],
+  };
+  const unpopBigAdvisory = { id: 'UBUNTU-FIPS-UNPOP-BIG', summary: 'y'.repeat(24_000) };
+
+  const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+    const path = new URL(url).pathname;
+    if (path === `/v1/vulns/${fipsRecord.id}`) return Response.json(fipsRecord);
+    if (path === `/v1/vulns/${unpopBigAdvisory.id}`) return Response.json(unpopBigAdvisory);
+    const body = JSON.parse(String(init?.body));
+    if (path === '/v1experimental/ubuntu/binary-to-source') {
+      return Response.json({
+        results: body.binary_names.map((name: string) =>
+          name === 'libgnutls30'
+            ? { source_names: ['gnutls28'] }
+            : name === 'libssl1.0.0'
+              ? { source_names: ['openssl'] }
+              : {},
+        ),
+      });
+    }
+    if (path === '/v1/query') {
+      if (body.package.ecosystem === 'Ubuntu:Pro:FIPS-updates:22.04:LTS') {
+        return Response.json({ vulns: [fipsRecord] });
+      }
+      if (
+        body.package.ecosystem === 'Ubuntu:Pro:Realtime:20.04:LTS' &&
+        body.package.name === 'linux-realtime'
+      ) {
+        return Response.json({ vulns: [unpopBigAdvisory] });
+      }
+      return Response.json({});
+    }
+    if (path === '/v1/querybatch') {
+      return Response.json({
+        results: body.queries.map((q: { package: { ecosystem: string } }) =>
+          q.package.ecosystem === 'Ubuntu:Pro:FIPS-updates:22.04:LTS'
+            ? { vulns: [{ id: fipsRecord.id }] }
+            : {},
+        ),
+      });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  });
+  vi.stubGlobal('fetch', fetch);
+
+  // 1. Populated slash-form PURL (%2F) maps binary → source in 2 requests and scopes fixedVersions/severitySource.
+  const fipsPurl =
+    'pkg:deb/ubuntu/libgnutls30@3.7.3-4ubuntu1.4%2BFips1?distro=fips-updates%2Fjammy';
+  const fipsRes = await runToolContract(osvQueryPackage, { purl: fipsPurl });
+  expect(fipsRes.structuredContent).toMatchObject({
+    queryMeta: {
+      package: 'libgnutls30',
+      ecosystem: 'Ubuntu:Pro:FIPS-updates:22.04:LTS',
+      purl: fipsPurl,
+      sourceNames: ['gnutls28'],
+      vulnCount: 1,
+    },
+    vulns: [
+      {
+        id: fipsRecord.id,
+        fixedVersions: ['3.7.3-4ubuntu1.5+Fips1'],
+        severityLabel: 'HIGH',
+        severitySource: { type: 'Ubuntu', score: 'high' },
+      },
+    ],
+  });
+  expect((fipsRes.structuredContent as { queryMeta?: object }).queryMeta).not.toHaveProperty(
+    'unverifiedEcosystemSuffix',
+  );
+  expect(contentText(fipsRes)).toContain('Fixed in 3.7.3-4ubuntu1.5+Fips1');
+  expect(contentText(fipsRes)).not.toContain('Fixed in 3.7.3-4ubuntu1.5\n');
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(
+    fetch.mock.calls.map(([url, init]) => [
+      new URL(String(url)).pathname,
+      JSON.parse(String(init?.body)),
+    ]),
+  ).toEqual([
+    [
+      '/v1experimental/ubuntu/binary-to-source',
+      { ecosystem: 'Ubuntu:22.04', binary_names: ['libgnutls30'] },
+    ],
+    [
+      '/v1/query',
+      {
+        package: { name: 'gnutls28', ecosystem: 'Ubuntu:Pro:FIPS-updates:22.04:LTS' },
+        version: '3.7.3-4ubuntu1.4+Fips1',
+      },
+    ],
+  ]);
+
+  // 2. Populated clean-eligible slash-form PURL (literal /).
+  const esmPurl = 'pkg:deb/ubuntu/libssl1.0.0@1.0.2g-1ubuntu4.20?distro=esm-infra/xenial';
+  const esmRes = await runToolContract(osvQueryPackage, { purl: esmPurl });
+  expect(esmRes.structuredContent).toMatchObject({
+    queryMeta: {
+      package: 'libssl1.0.0',
+      ecosystem: 'Ubuntu:Pro:16.04:LTS',
+      purl: esmPurl,
+      sourceNames: ['openssl'],
+      vulnCount: 0,
+    },
+    notice: expect.stringContaining('No known vulnerabilities'),
+  });
+  expect((esmRes.structuredContent as { queryMeta?: object }).queryMeta).not.toHaveProperty(
+    'unverifiedEcosystemSuffix',
+  );
+
+  // 3. Unpopulated LTS slash-form PURL marks empty result inconclusive and preserves flag across preview, field, and advisoryId.
+  const unpopFipsPurl = 'pkg:deb/ubuntu/libgnutls30@3.7.3-4ubuntu1.4%2BFips1?distro=fips/jammy';
+  const unpopEmpty = await runToolContract(osvQueryPackage, { purl: unpopFipsPurl });
+  expect(unpopEmpty.structuredContent).toMatchObject({
+    vulns: [],
+    queryMeta: {
+      ecosystem: 'Ubuntu:Pro:FIPS:22.04:LTS',
+      purl: unpopFipsPurl,
+      sourceNames: ['gnutls28'],
+      unverifiedEcosystemSuffix: true,
+    },
+  });
+  expect(unpopEmpty.structuredContent).not.toHaveProperty('notice');
+  expect(contentText(unpopEmpty)).toContain('unverified variant or variant-release stream');
+  expect(contentText(unpopEmpty)).not.toContain('No known vulnerabilities');
+
+  const unpopOverflowPurl = 'pkg:deb/ubuntu/linux-realtime@5.4.0-1?distro=realtime%2Ffocal';
+  const unpopOverflow = await runToolContract(osvQueryPackage, { purl: unpopOverflowPurl });
+  expect(unpopOverflow.structuredContent).toMatchObject({
+    preview: {
+      queryMeta: {
+        ecosystem: 'Ubuntu:Pro:Realtime:20.04:LTS',
+        purl: unpopOverflowPurl,
+        unverifiedEcosystemSuffix: true,
+        vulnCount: 1,
+      },
+    },
+  });
+  expect(contentText(unpopOverflow)).toContain('"unverifiedEcosystemSuffix":true');
+
+  const unpopField = await runToolContract(osvQueryPackage, {
+    purl: unpopOverflowPurl,
+    page: { path: '/queryMeta/unverifiedEcosystemSuffix' },
+  });
+  expect(unpopField.structuredContent).toMatchObject({
+    page: { type: 'scalar', entries: [{ key: '', value: true }] },
+  });
+
+  const unpopAdvisory = await runToolContract(osvQueryPackage, {
+    purl: unpopOverflowPurl,
+    page: { advisoryId: unpopBigAdvisory.id, path: '/id' },
+  });
+  expect(unpopAdvisory.structuredContent).toMatchObject({
+    page: { text: unpopBigAdvisory.id },
+    notice: expect.stringContaining('unverified variant or variant-release stream'),
+  });
+  expect(contentText(unpopAdvisory)).toContain('unverified variant or variant-release stream');
+
+  // 4. Batch mixes populated, unpopulated, non-LTS slash error, unknown slash error, tuple slash error, and #104 hint isolation.
+  const batch = await runToolContract(osvQueryBatch, {
+    packages: [
+      { purl: fipsPurl },
+      { purl: esmPurl },
+      { purl: unpopFipsPurl },
+      { purl: 'pkg:deb/ubuntu/openssl@3.0.13-0ubuntu3?distro=esm-infra/oracular' },
+      { purl: 'pkg:deb/ubuntu/openssl@3.0.13-0ubuntu3?distro=ros-esm/jammy' },
+      { name: 'openssl', ecosystem: 'Ubuntu:esm-infra/xenial', version: '1.0.2g-1ubuntu4.20' },
+      {
+        name: 'libgnutls30',
+        ecosystem: 'Ubuntu:Pro:FIPS:jammy',
+        version: '3.7.3-4ubuntu1.4+Fips1',
+      },
+    ],
+  });
+  const parsedBatch = osvQueryBatch.output.parse(batch.structuredContent);
+  expect(parsedBatch.results).toMatchObject([
+    { ecosystem: 'Ubuntu:Pro:FIPS-updates:22.04:LTS', vulnCount: 1, error: null },
+    { ecosystem: 'Ubuntu:Pro:16.04:LTS', vulnCount: 0, error: null },
+    {
+      ecosystem: 'Ubuntu:Pro:FIPS:22.04:LTS',
+      unverifiedEcosystemSuffix: true,
+      vulnCount: 0,
+      error: null,
+    },
+    { error: expect.stringContaining('distro=24.10 for this non-LTS release') },
+    { error: expect.stringContaining('Ubuntu PURL distro qualifier "ros-esm/jammy"') },
+    { error: expect.stringContaining('Ecosystem "Ubuntu:esm-infra/xenial"') },
+    { error: expect.stringContaining('Ubuntu:Pro:FIPS-updates:22.04:LTS') },
+  ]);
+  expect(parsedBatch.results?.[3]?.error).not.toContain('Use Ubuntu:');
+  expect(parsedBatch.results?.[4]?.error).not.toContain('Use Ubuntu:');
+  expect(parsedBatch.results?.[6]?.error).not.toContain('Ubuntu:Pro:FIPS:20.04:LTS');
+  expect(parsedBatch.summary).toMatchObject({
+    vulnerableCount: 1,
+    cleanCount: 1,
+    errorCount: 4,
+    errorRows: [3, 4, 5, 6],
+    unverifiedEcosystemSuffixRowRanges: '2',
+  });
+  expect(contentText(batch)).toContain('unverifiedEcosystemSuffixRowRanges: 2');
+});
+
+it.each([
+  { purl: 'pkg:deb/ubuntu/libssl1.0.0@1.0.2g-1ubuntu4.20?distro=esm-infra/xenial' },
+  { purl: 'pkg:deb/ubuntu/libssl1.0.0@1.0.2g-1ubuntu4.20?distro=esm-infra%2Fxenial' },
+  {
+    purl: 'pkg:deb/ubuntu/libssl1.0.0?distro=esm-infra/xenial',
+    version: '1.0.2g-1ubuntu4.20',
+  },
+  {
+    purl: 'pkg:deb/ubuntu/libssl1.0.0@1.0.2g-1ubuntu4.20?distro=%20esm-infra%2Fxenial',
+    wirePurl: 'pkg:deb/ubuntu/libssl1.0.0@1.0.2g-1ubuntu4.20?distro=esm-infra%2Fxenial',
+  },
+])(
+  'gives restart guidance for v0.7.1 slash-form Ubuntu PURL cursor ($purl) (#100)',
+  async (input) => {
+    initOsvApiService();
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    const oldBody = {
+      package: { purl: input.wirePurl ?? input.purl },
+      ...(input.version === undefined ? {} : { version: input.version }),
+    };
+    const cursor = encodeQueryCursor(oldBody, 'v071-page');
+    const hint =
+      'Omit cursor and repeat the original Ubuntu PURL query to start over with the requested release.';
+    const request =
+      input.version === undefined
+        ? { purl: input.purl }
+        : { purl: input.purl, version: input.version };
+    for (const page of [undefined, { advisoryId: 'UBUNTU-test', path: '/fixedVersions' }]) {
+      const response = await runToolContract(osvQueryPackage, { ...request, cursor, page });
+      expect(response.structuredContent).toMatchObject({
+        error: { data: { reason: 'invalid_cursor', recovery: { hint } } },
+      });
+      expect(contentText(response)).toContain(hint);
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  },
+);
