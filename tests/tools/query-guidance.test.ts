@@ -131,4 +131,72 @@ describe('query guidance', () => {
     expect(osvQueryBatch.description).toContain('knownExploitedCatalogUnavailable');
     expect(osvQueryBatch.description).toMatch(/absence from CISA KEV does not mean unexploited/i);
   });
+
+  it('advises callers querying GIT repositories to pass project-page casing on package name (#106)', () => {
+    expect(z.toJSONSchema(osvQueryPackage.input)).toHaveProperty(
+      'properties.name.description',
+      expect.stringMatching(/GIT.*project-page casing/i),
+    );
+    expect(z.toJSONSchema(osvQueryBatch.input)).toHaveProperty(
+      'properties.packages.items.properties.name.description',
+      expect.stringMatching(/GIT.*project-page casing/i),
+    );
+  });
+
+  it('documents GHSA/PYSEC malware caveat on maliciousRows (#105) and pkg:github / unverifiedGitTag guidance (#107)', () => {
+    expect(osvQueryBatch.description).toMatch(/GHSA.*PYSEC/i);
+    expect(osvQueryBatch.description).toMatch(/does not rule out malware/i);
+    expect(z.toJSONSchema(osvQueryBatch.output)).toHaveProperty(
+      'properties.summary.properties.maliciousRows.description',
+      expect.stringMatching(/does not rule out malware.*GHSA.*PYSEC.*advisory summaries/i),
+    );
+
+    expect(osvQueryPackage.description).toContain('pkg:github');
+    expect(osvQueryPackage.description).toContain('unverifiedGitTag');
+    expect(osvQueryPackage.description).toContain('osv_query_commit');
+    expect(z.toJSONSchema(osvQueryPackage.output)).toHaveProperty(
+      'properties.vulns.description',
+      expect.stringContaining('unverifiedGitTag'),
+    );
+
+    expect(osvQueryBatch.description).toContain('pkg:github');
+    expect(osvQueryBatch.description).toContain('unverifiedGitTagRowRanges');
+    expect(osvQueryBatch.description).toContain('osv_query_commit');
+    expect(z.toJSONSchema(osvQueryBatch.output)).toHaveProperty(
+      'properties.summary.properties.unverifiedGitTagRowRanges.description',
+      expect.stringContaining('GIT'),
+    );
+  });
+
+  it('documents Canonical slash-form Ubuntu PURLs (#100), Go subpath module checks (#102), RubyGems.org fallback (#103), and server instructions (#105, #107)', () => {
+    const instructions = readFileSync('src/index.ts', 'utf8');
+
+    for (const text of [osvQueryPackage.description, osvQueryBatch.description, instructions]) {
+      expect(text).toContain('esm-infra/xenial');
+      expect(text).toContain('fips-updates/jammy');
+      expect(text).toContain('RubyGems.org');
+      expect(text).toContain('#subpath');
+    }
+
+    expect(z.toJSONSchema(osvQueryBatch.input)).toHaveProperty(
+      'properties.packages.description',
+      expect.stringContaining('esm-infra/xenial'),
+    );
+    expect(z.toJSONSchema(osvQueryPackage.output)).toHaveProperty(
+      'properties.release.description',
+      expect.stringContaining('RubyGems.org'),
+    );
+    expect(z.toJSONSchema(osvQueryPackage.output)).toHaveProperty(
+      'properties.release.properties.status.description',
+      expect.stringContaining('RubyGems.org'),
+    );
+    expect(osvQueryBatch.description).toMatch(/<=20.*429.*unchecked/i);
+
+    expect(instructions).toMatch(/GHSA.*PYSEC/i);
+    expect(instructions).toMatch(/does not rule out malware/i);
+    expect(instructions).toContain('pkg:github');
+    expect(instructions).toContain('unverifiedGitTag');
+    expect(instructions).toContain('unverifiedGitTagRowRanges');
+    expect(instructions).toContain('osv_query_commit');
+  });
 });

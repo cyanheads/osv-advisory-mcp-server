@@ -212,11 +212,12 @@ src/
   services/
     deps-dev/
       deps-dev-normalizer.ts            # Bare-ecosystem normalization & canonical key mapping for deps.dev
-      deps-dev-service.ts               # Isolated deps.dev v3 GET / v3alpha versionbatch client & BoundedCache
+      deps-dev-service.ts               # Isolated deps.dev v3 GET / v3alpha versionbatch client, RubyGems.org v2 fallback & BoundedCache
     osv-api/
       osv-api-service.ts                # OSV query coordination and normalization
       osv-http.ts                       # OSV transport, deadlines, retries and rejection parsing
       cisa-kev.ts                       # CISA KEV catalog client, BoundedCache, and CVE matcher
+      git-url.ts                        # GIT repository URL wire normalization and case-variant target derivation
       affected-match.ts                 # Which affected[] entries match a queried package (fixedVersions, severity scope)
       local-version-match.ts            # SemVer range matching for ecosystems OSV cannot order (GitHub Actions)
       package-identifier.ts             # PURL parsing, RubyGems platform stripping, and OSV package coordinates
