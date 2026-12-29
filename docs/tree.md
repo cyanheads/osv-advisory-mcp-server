@@ -1,6 +1,6 @@
 # osv-advisory-mcp-server - Directory Structure
 
-Generated on: 2026-12-28 20:20:00
+Generated on: 2026-12-29 16:52:26
 
 ```text
 osv-advisory-mcp-server/
@@ -178,6 +178,7 @@ osv-advisory-mcp-server/
 │   │       ├── affected-match.ts
 │   │       ├── cisa-kev.ts
 │   │       ├── ecosystem-catalog.ts
+│   │       ├── git-url.ts
 │   │       ├── local-version-match.ts
 │   │       ├── osv-api-service.ts
 │   │       ├── osv-http.ts
@@ -197,9 +198,12 @@ osv-advisory-mcp-server/
 │   │   ├── deps-dev/
 │   │   │   ├── get-cargo-serde-1.0.210.json
 │   │   │   ├── get-cargo-serde-1.0.229.json
+│   │   │   ├── get-go-chi-v5-v5.1.0.json
 │   │   │   ├── get-go-docker-incompatible.json
 │   │   │   ├── get-go-gin-v1.9.1.json
+│   │   │   ├── get-go-protobuf-v1.36.5.json
 │   │   │   ├── get-go-pseudo.json
+│   │   │   ├── get-go-testify-v1.9.0.json
 │   │   │   ├── get-maven-log4j-core-2.14.1.json
 │   │   │   ├── get-npm-inflight-1.0.6.json
 │   │   │   ├── get-NPM-lodash-4.17.21.json
@@ -211,56 +215,61 @@ osv-advisory-mcp-server/
 │   │   │   ├── get-pypi-torch-2.1.0.json
 │   │   │   ├── get-rubygems-grpc-1.54.0.json
 │   │   │   └── post-v3alpha-versionbatch.json
-│   │   └── osv/
-│   │       ├── CVE-2024-36971.json
-│   │       ├── CVE-2025-31115.json
-│   │       ├── CVE-2026-34743.json
-│   │       ├── DEBIAN-CVE-2024-3094.json
-│   │       ├── DEBIAN-CVE-2025-31115.json
-│   │       ├── GHSA-29mw-wpgm-hmr9.json
-│   │       ├── GHSA-2jv5-9r88-3w3p.json
-│   │       ├── GHSA-46g3-37rh-v698.json
-│   │       ├── GHSA-4x49-vf9v-38px.json
-│   │       ├── GHSA-5xjx-3w67-w9x9.json
-│   │       ├── GHSA-6757-jp84-gxfx.json
-│   │       ├── GHSA-6f4g-xm8v-pgv6.json
-│   │       ├── GHSA-6wcv-rj3c-mhv3.json
-│   │       ├── GHSA-88f4-frh5-gmcr.json
-│   │       ├── GHSA-cpmj-h4f6-r6pq.json
-│   │       ├── GHSA-cxww-7g56-2vh6.json
-│   │       ├── GHSA-g699-3x6g-wm3g.json
-│   │       ├── GHSA-g85v-wf27-67xc.json
-│   │       ├── GHSA-jf3h-8jvx-vcrg.json
-│   │       ├── GHSA-jfh8-c2jp-5v3q.json
-│   │       ├── GHSA-mcph-m25j-8j63.json
-│   │       ├── GHSA-mrrh-fwg8-r2c3.json
-│   │       ├── GHSA-mxr3-8whj-j74r.json
-│   │       ├── GHSA-qmg3-hpqr-gqvc.json
-│   │       ├── GHSA-qw6h-vgh9-j6wx.json
-│   │       ├── GHSA-rm8w-w798-g545.json
-│   │       ├── GHSA-rp9w-3fw7-7cwq.json
-│   │       ├── GHSA-rv95-896h-c2vc.json
-│   │       ├── GHSA-vfv3-9w6v-23jp.json
-│   │       ├── GHSA-vxmw-7h4f-hqxh.json
-│   │       ├── GHSA-whr6-fgpq-fpv9.json
-│   │       ├── GHSA-xcf7-88g6-7xr8.json
-│   │       ├── GO-2022-0969.json
-│   │       ├── HSEC-2023-0001.json
-│   │       ├── MAL-2025-46974.json
-│   │       ├── MAL-2025-47141.json
-│   │       ├── MAL-2025-924.json
-│   │       ├── OESA-2023-1092.json
-│   │       ├── PYSEC-2022-190.json
-│   │       ├── PYSEC-2022-304.json
-│   │       ├── RUSTSEC-2019-0039.json
-│   │       ├── RUSTSEC-2020-0071.json
-│   │       ├── RUSTSEC-2021-0139.json
-│   │       ├── UBUNTU-CVE-2022-1271.json
-│   │       ├── UBUNTU-CVE-2023-4863.json
-│   │       ├── UBUNTU-CVE-2024-3094.json
-│   │       ├── UBUNTU-CVE-2025-31115.json
-│   │       ├── USN-5314-1.json
-│   │       └── V8-FRESHNESS.json
+│   │   ├── osv/
+│   │   │   ├── CVE-2024-36971.json
+│   │   │   ├── CVE-2025-31115.json
+│   │   │   ├── CVE-2026-34743.json
+│   │   │   ├── DEBIAN-CVE-2024-3094.json
+│   │   │   ├── DEBIAN-CVE-2025-31115.json
+│   │   │   ├── GHSA-29mw-wpgm-hmr9.json
+│   │   │   ├── GHSA-2jv5-9r88-3w3p.json
+│   │   │   ├── GHSA-46g3-37rh-v698.json
+│   │   │   ├── GHSA-4x49-vf9v-38px.json
+│   │   │   ├── GHSA-5xjx-3w67-w9x9.json
+│   │   │   ├── GHSA-6757-jp84-gxfx.json
+│   │   │   ├── GHSA-6f4g-xm8v-pgv6.json
+│   │   │   ├── GHSA-6wcv-rj3c-mhv3.json
+│   │   │   ├── GHSA-88f4-frh5-gmcr.json
+│   │   │   ├── GHSA-cpmj-h4f6-r6pq.json
+│   │   │   ├── GHSA-cxww-7g56-2vh6.json
+│   │   │   ├── GHSA-g699-3x6g-wm3g.json
+│   │   │   ├── GHSA-g85v-wf27-67xc.json
+│   │   │   ├── GHSA-jf3h-8jvx-vcrg.json
+│   │   │   ├── GHSA-jfh8-c2jp-5v3q.json
+│   │   │   ├── GHSA-mcph-m25j-8j63.json
+│   │   │   ├── GHSA-mrrh-fwg8-r2c3.json
+│   │   │   ├── GHSA-mxr3-8whj-j74r.json
+│   │   │   ├── GHSA-qmg3-hpqr-gqvc.json
+│   │   │   ├── GHSA-qw6h-vgh9-j6wx.json
+│   │   │   ├── GHSA-rm8w-w798-g545.json
+│   │   │   ├── GHSA-rp9w-3fw7-7cwq.json
+│   │   │   ├── GHSA-rv95-896h-c2vc.json
+│   │   │   ├── GHSA-vfv3-9w6v-23jp.json
+│   │   │   ├── GHSA-vxmw-7h4f-hqxh.json
+│   │   │   ├── GHSA-whr6-fgpq-fpv9.json
+│   │   │   ├── GHSA-xcf7-88g6-7xr8.json
+│   │   │   ├── GO-2022-0969.json
+│   │   │   ├── HSEC-2023-0001.json
+│   │   │   ├── MAL-2025-46974.json
+│   │   │   ├── MAL-2025-47141.json
+│   │   │   ├── MAL-2025-924.json
+│   │   │   ├── OESA-2023-1092.json
+│   │   │   ├── PYSEC-2022-190.json
+│   │   │   ├── PYSEC-2022-304.json
+│   │   │   ├── RUSTSEC-2019-0039.json
+│   │   │   ├── RUSTSEC-2020-0071.json
+│   │   │   ├── RUSTSEC-2021-0139.json
+│   │   │   ├── UBUNTU-CVE-2022-1271.json
+│   │   │   ├── UBUNTU-CVE-2023-4863.json
+│   │   │   ├── UBUNTU-CVE-2024-3094.json
+│   │   │   ├── UBUNTU-CVE-2025-31115.json
+│   │   │   ├── USN-5314-1.json
+│   │   │   └── V8-FRESHNESS.json
+│   │   └── rubygems/
+│   │       ├── get-jruby-openssl-0.15.4-java.json
+│   │       ├── get-libv8-node-24.12.0.1-x86_64-linux-musl.json
+│   │       ├── get-sorbet-static-0.6.13793-universal-darwin.json
+│   │       └── get-sorbet-static-0.6.13793-x86_64-linux.json
 │   ├── helpers/
 │   │   ├── argument-rejection.ts
 │   │   ├── markdown.ts

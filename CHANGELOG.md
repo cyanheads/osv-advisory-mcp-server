@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.3](changelog/0.7.x/0.7.3.md) — 2026-12-29
+
+Map Canonical slash-form Ubuntu PURL qualifiers and pkg:github PURLs, flag unverified 0-advisory GIT tags, normalize and dual-query mixed-case GIT URLs, and fix Go subpath and platform-only RubyGems release verification.
+
 ## [0.7.2](changelog/0.7.x/0.7.2.md) — 2026-12-28
 
 Add deps.dev release checks, inline CISA KEV flagging, batch maliciousRows, and 404 alias recovery; fix Ubuntu variant verification, Ubuntu PURL distro scoping, and RubyGems platform stripping.
