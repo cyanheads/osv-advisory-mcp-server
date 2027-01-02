@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.4](changelog/0.7.x/0.7.4.md) — 2027-01-01
+
+Expand Go #subpath PURLs and pkg:github GitHub Actions lookups, match package-less GIT ranges for fixedVersions and severity, return base advisories with release verification on plain Ubuntu:Pro queries, and ignore mismatched page revisions at offset 0.
+
 ## [0.7.3](changelog/0.7.x/0.7.3.md) — 2026-12-29
 
 Map Canonical slash-form Ubuntu PURL qualifiers and pkg:github PURLs, flag unverified 0-advisory GIT tags, normalize and dual-query mixed-case GIT URLs, and fix Go subpath and platform-only RubyGems release verification.
