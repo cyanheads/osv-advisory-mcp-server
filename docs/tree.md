@@ -1,6 +1,6 @@
 # osv-advisory-mcp-server - Directory Structure
 
-Generated on: 2026-12-29 16:52:26
+Generated on: 2027-01-02 00:53:25
 
 ```text
 osv-advisory-mcp-server/
@@ -216,22 +216,33 @@ osv-advisory-mcp-server/
 │   │   │   ├── get-rubygems-grpc-1.54.0.json
 │   │   │   └── post-v3alpha-versionbatch.json
 │   │   ├── osv/
+│   │   │   ├── CURL-CVE-2024-0853.json
+│   │   │   ├── CURL-CVE-2024-11053.json
+│   │   │   ├── CURL-CVE-2024-2004.json
+│   │   │   ├── CVE-2016-0718.json
 │   │   │   ├── CVE-2024-36971.json
+│   │   │   ├── CVE-2025-14524.json
+│   │   │   ├── CVE-2025-30066.json
 │   │   │   ├── CVE-2025-31115.json
+│   │   │   ├── CVE-2025-59844.json
 │   │   │   ├── CVE-2026-34743.json
 │   │   │   ├── DEBIAN-CVE-2024-3094.json
 │   │   │   ├── DEBIAN-CVE-2025-31115.json
 │   │   │   ├── GHSA-29mw-wpgm-hmr9.json
+│   │   │   ├── GHSA-2c4m-59x9-fr2g.json
 │   │   │   ├── GHSA-2jv5-9r88-3w3p.json
 │   │   │   ├── GHSA-46g3-37rh-v698.json
 │   │   │   ├── GHSA-4x49-vf9v-38px.json
 │   │   │   ├── GHSA-5xjx-3w67-w9x9.json
+│   │   │   ├── GHSA-5xq9-5g24-4g6f.json
 │   │   │   ├── GHSA-6757-jp84-gxfx.json
 │   │   │   ├── GHSA-6f4g-xm8v-pgv6.json
 │   │   │   ├── GHSA-6wcv-rj3c-mhv3.json
 │   │   │   ├── GHSA-88f4-frh5-gmcr.json
+│   │   │   ├── GHSA-9g5q-2w5x-hmxf.json
 │   │   │   ├── GHSA-cpmj-h4f6-r6pq.json
 │   │   │   ├── GHSA-cxww-7g56-2vh6.json
+│   │   │   ├── GHSA-f79p-9c5r-xg88.json
 │   │   │   ├── GHSA-g699-3x6g-wm3g.json
 │   │   │   ├── GHSA-g85v-wf27-67xc.json
 │   │   │   ├── GHSA-jf3h-8jvx-vcrg.json
@@ -239,6 +250,7 @@ osv-advisory-mcp-server/
 │   │   │   ├── GHSA-mcph-m25j-8j63.json
 │   │   │   ├── GHSA-mrrh-fwg8-r2c3.json
 │   │   │   ├── GHSA-mxr3-8whj-j74r.json
+│   │   │   ├── GHSA-p756-rfxh-x63h.json
 │   │   │   ├── GHSA-qmg3-hpqr-gqvc.json
 │   │   │   ├── GHSA-qw6h-vgh9-j6wx.json
 │   │   │   ├── GHSA-rm8w-w798-g545.json
@@ -248,14 +260,22 @@ osv-advisory-mcp-server/
 │   │   │   ├── GHSA-vxmw-7h4f-hqxh.json
 │   │   │   ├── GHSA-whr6-fgpq-fpv9.json
 │   │   │   ├── GHSA-xcf7-88g6-7xr8.json
+│   │   │   ├── GO-2021-0052.json
 │   │   │   ├── GO-2022-0969.json
+│   │   │   ├── GO-2023-1737.json
+│   │   │   ├── GO-2024-2687.json
+│   │   │   ├── GO-2026-5775.json
+│   │   │   ├── GO-2026-5777.json
 │   │   │   ├── HSEC-2023-0001.json
+│   │   │   ├── LSN-0118-1.json
 │   │   │   ├── MAL-2025-46974.json
 │   │   │   ├── MAL-2025-47141.json
 │   │   │   ├── MAL-2025-924.json
 │   │   │   ├── OESA-2023-1092.json
+│   │   │   ├── OSV-2023-104.json
 │   │   │   ├── PYSEC-2022-190.json
 │   │   │   ├── PYSEC-2022-304.json
+│   │   │   ├── PYSEC-2025-62.json
 │   │   │   ├── RUSTSEC-2019-0039.json
 │   │   │   ├── RUSTSEC-2020-0071.json
 │   │   │   ├── RUSTSEC-2021-0139.json
@@ -263,7 +283,9 @@ osv-advisory-mcp-server/
 │   │   │   ├── UBUNTU-CVE-2023-4863.json
 │   │   │   ├── UBUNTU-CVE-2024-3094.json
 │   │   │   ├── UBUNTU-CVE-2025-31115.json
+│   │   │   ├── UBUNTU-CVE-2026-120667.json
 │   │   │   ├── USN-5314-1.json
+│   │   │   ├── USN-6859-1.json
 │   │   │   └── V8-FRESHNESS.json
 │   │   └── rubygems/
 │   │       ├── get-jruby-openssl-0.15.4-java.json
