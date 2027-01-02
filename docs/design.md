@@ -608,7 +608,7 @@ z.object({
 
 ## Known Limitations
 
-- **Native batch needs advisory enrichment.** `/v1/querybatch` returns only IDs and modification timestamps. The service retrieves unique raw advisories to preserve aliases and remediation context; a detail failure leaves dependent rows failed rather than apparently clean, except that a GitHub Actions row re-reads its package through `/v1/query` when the record answers 404.
+- **Native batch needs advisory enrichment.** `/v1/querybatch` returns only IDs and modification timestamps. The service retrieves unique raw advisories to preserve aliases and remediation context; a detail failure leaves dependent rows failed rather than apparently clean, except that a `GitHub Actions` target (including one expanded from `pkg:github`) re-reads its package through `/v1/query` when the record answers 404.
 - **No ecosystem listing via API.** `POST /v1/vulns` with an ecosystem filter does not exist (live-confirmed: returns `{ code: 404, message: "The current request is not defined by this API." }`). `osv_list_ecosystems` returns a static list that may drift from the live supported set; `bun run check:ecosystems` reports base-name drift and suffixed keys found in the record exports.
 - **Severity absent for some records.** Some records (e.g. `PYSEC-2022-190`, many `USN-` notices) carry neither `database_specific.severity` nor any severity entry; `severityLabel` and `severitySource` are null for them. A record whose only entries are `CVSS_V2`, malformed vectors, or unrecognized Ubuntu priorities is null too.
 - **No CVSS score field.** OSV carries CVSS as vector strings only (`"CVSS:3.1/AV:N/AC:L/..."`); the service scores them with `@turingpointde/cvss.js` and reports the result as `severitySource.computedScore`.
