@@ -12,6 +12,7 @@ import { initOsvApiService, OsvApiService } from '@/services/osv-api/osv-api-ser
 import { packageBody } from '@/services/osv-api/package-identifier.js';
 import { encodeQueryCursor, encodeSourceCursor } from '@/services/osv-api/query-cursor.js';
 import { contentText } from '../helpers/markdown.js';
+import { defaultCisaKevResponse, loadOsvRecord } from '../helpers/osv-fixtures.js';
 
 const binary = { name: 'libssl3', ecosystem: 'Ubuntu:22.04:LTS', version: '3.0.2-0ubuntu1' };
 const source = { ...binary, name: 'openssl' };
@@ -114,7 +115,12 @@ it('deduplicates batch names by release and keeps one row per input across sourc
         sourceNames: ['openssl', 'openssl-fips'],
         vulns: [{ id: 'UBUNTU-mapped' }],
       },
-      { name: pro.name, sourceNames: ['openssl', 'openssl-fips'], vulns: [] },
+      {
+        name: pro.name,
+        ecosystem: pro.ecosystem,
+        sourceNames: ['openssl', 'openssl-fips'],
+        vulns: [],
+      },
     ],
     summary: { cleanCount: 1, vulnerableRows: [0] },
   });
@@ -125,7 +131,7 @@ it('deduplicates batch names by release and keeps one row per input across sourc
     binary_names: ['libssl3'],
   });
   expect(JSON.parse(fetch.mock.calls[1]?.[1].body)).toMatchObject({
-    queries: [binary, pro].flatMap(({ ecosystem }) =>
+    queries: [binary.ecosystem, 'Ubuntu:22.04'].flatMap((ecosystem) =>
       ['openssl', 'openssl-fips'].map((name) => ({ package: { name, ecosystem } })),
     ),
   });
@@ -839,7 +845,7 @@ it('flags unpopulated named Ubuntu variant-release pairs inconclusive and keeps 
       'Ubuntu:24.10 for this non-LTS release',
       'Ubuntu:Pro:FIPS-updates:22.04:LTS',
     ],
-    ['Ubuntu:Pro:FIPS:44.04:', 'Ubuntu:44.04 or Ubuntu:Pro:44.04', 'Ubuntu:Pro:FIPS:20.04:LTS'],
+    ['Ubuntu:Pro:FIPS:44.04:', 'Ubuntu:44.04', 'Ubuntu:Pro:44.04'],
     ['Ubuntu:oracular:lts', 'Ubuntu:24.10 for this non-LTS release', 'Ubuntu:22.04:LTS'],
   ] as const) {
     const err = await runToolContract(osvQueryPackage, {
@@ -1392,3 +1398,615 @@ it.each([
     expect(fetch).not.toHaveBeenCalled();
   },
 );
+
+it('queries Ubuntu:<MM.YY> for plain Ubuntu:Pro exact lookups, echoes Ubuntu:Pro, and populates base-release fixes and severity (#111)', async () => {
+  initOsvApiService();
+  const usn = loadOsvRecord('USN-6859-1');
+  const lsn = loadOsvRecord('LSN-0118-1');
+  const baseWithAffectedSeverity = {
+    id: 'UBUNTU-BASE-SEV-1',
+    summary: 'Base release advisory with affected-level severity',
+    affected: [
+      {
+        package: { name: 'openssh', ecosystem: 'Ubuntu:22.04:LTS' },
+        severity: [{ type: 'Ubuntu', score: 'low' }],
+        ranges: [
+          { type: 'ECOSYSTEM', events: [{ introduced: '0' }, { fixed: '1:8.9p1-3ubuntu0.10' }] },
+        ],
+      },
+      {
+        package: { name: 'openssh', ecosystem: 'Ubuntu:24.04:LTS' },
+        severity: [{ type: 'Ubuntu', score: 'high' }],
+        ranges: [
+          { type: 'ECOSYSTEM', events: [{ introduced: '0' }, { fixed: '1:9.6p1-3ubuntu13.3' }] },
+        ],
+      },
+      {
+        package: { name: 'openssh', ecosystem: 'Ubuntu:Pro:FIPS-updates:24.04:LTS' },
+        severity: [{ type: 'Ubuntu', score: 'critical' }],
+        ranges: [
+          {
+            type: 'ECOSYSTEM',
+            events: [{ introduced: '0' }, { fixed: '1:9.6p1-3ubuntu13.3+fips1' }],
+          },
+        ],
+      },
+    ],
+  };
+
+  const recordsById = new Map<string, unknown>([
+    [usn.id, usn],
+    [lsn.id, lsn],
+    [baseWithAffectedSeverity.id, baseWithAffectedSeverity],
+  ]);
+
+  const osvCalls: Array<{ path: string; body: unknown }> = [];
+  const fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
+    const parsed = new URL(String(url));
+    if (parsed.hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+    if (parsed.pathname.startsWith('/v1/vulns/')) {
+      const id = decodeURIComponent(parsed.pathname.slice('/v1/vulns/'.length));
+      osvCalls.push({ path: parsed.pathname, body: undefined });
+      return Response.json(recordsById.get(id));
+    }
+    const body = JSON.parse(String(init?.body));
+    osvCalls.push({ path: parsed.pathname, body });
+    if (parsed.pathname === '/v1experimental/ubuntu/binary-to-source') {
+      return Response.json({ results: body.binary_names.map(() => ({})) });
+    }
+    if (parsed.pathname === '/v1/query') {
+      if (body.package.name === 'openssh' && body.package.ecosystem === 'Ubuntu:24.04') {
+        return Response.json({ vulns: [usn, baseWithAffectedSeverity] });
+      }
+      if (
+        body.package.name === 'linux' &&
+        (body.package.ecosystem === 'Ubuntu:20.04' || body.package.ecosystem === 'Ubuntu:25.10')
+      ) {
+        return Response.json({ vulns: [lsn] });
+      }
+      return Response.json({});
+    }
+    if (parsed.pathname === '/v1/querybatch') {
+      return Response.json({
+        results: body.queries.map((q: { package: { name: string; ecosystem: string } }) => {
+          if (q.package.name === 'openssh' && q.package.ecosystem === 'Ubuntu:24.04') {
+            return { vulns: [{ id: usn.id }, { id: baseWithAffectedSeverity.id }] };
+          }
+          if (
+            q.package.name === 'linux' &&
+            (q.package.ecosystem === 'Ubuntu:20.04' || q.package.ecosystem === 'Ubuntu:25.10')
+          ) {
+            return { vulns: [{ id: lsn.id }] };
+          }
+          return {};
+        }),
+      });
+    }
+    throw new Error(`Unexpected request: ${parsed.toString()}`);
+  });
+  vi.stubGlobal('fetch', fetch);
+
+  // 1. esm-infra/jammy dispatches Ubuntu:22.04 with 0 extra OSV requests and echoes Ubuntu:Pro:22.04:LTS.
+  const jammyPurl = 'pkg:deb/ubuntu/openssl@3.0.2-0ubuntu1?distro=esm-infra/jammy';
+  const jammy = await runToolContract(osvQueryPackage, { purl: jammyPurl });
+  expect(jammy.structuredContent).toMatchObject({
+    queryMeta: {
+      package: 'openssl',
+      ecosystem: 'Ubuntu:Pro:22.04:LTS',
+      purl: jammyPurl,
+      vulnCount: 0,
+    },
+    notice: expect.stringContaining('No known vulnerabilities'),
+  });
+  expect((jammy.structuredContent as { queryMeta?: object }).queryMeta).not.toHaveProperty(
+    'unverifiedEcosystemSuffix',
+  );
+  expect(osvCalls).toEqual([
+    {
+      path: '/v1experimental/ubuntu/binary-to-source',
+      body: { ecosystem: 'Ubuntu:22.04', binary_names: ['openssl'] },
+    },
+    {
+      path: '/v1/query',
+      body: {
+        package: { name: 'openssl', ecosystem: 'Ubuntu:22.04' },
+        version: '3.0.2-0ubuntu1',
+      },
+    },
+  ]);
+
+  // 2. esm-infra/noble dispatches Ubuntu:24.04 (2 OSV requests), surfaces base USN-6859-1 fixes and affected-level severity.
+  osvCalls.length = 0;
+  const noblePurl = 'pkg:deb/ubuntu/openssh@1:9.6p1-3ubuntu13?distro=esm-infra/noble';
+  const noble = await runToolContract(osvQueryPackage, { purl: noblePurl });
+  expect(noble.structuredContent).toMatchObject({
+    queryMeta: {
+      package: 'openssh',
+      ecosystem: 'Ubuntu:Pro:24.04:LTS',
+      purl: noblePurl,
+      vulnCount: 2,
+    },
+    vulns: [
+      { id: usn.id, fixedVersions: ['1:9.6p1-3ubuntu13.3'] },
+      {
+        id: baseWithAffectedSeverity.id,
+        fixedVersions: ['1:9.6p1-3ubuntu13.3'],
+        severityLabel: 'HIGH',
+        severitySource: { type: 'Ubuntu', score: 'high' },
+      },
+    ],
+  });
+  expect(contentText(noble)).toContain('Ubuntu:Pro:24.04:LTS');
+  expect(contentText(noble)).toContain('**Fix:** Fixed in 1:9.6p1-3ubuntu13.3\n');
+  expect(contentText(noble)).not.toMatch(
+    /\*\*Fix:\*\*.*(?:1:8\.9p1-3ubuntu0\.10|1:9\.6p1-3ubuntu13\.3\+fips1)/,
+  );
+  expect(osvCalls).toEqual([
+    {
+      path: '/v1experimental/ubuntu/binary-to-source',
+      body: { ecosystem: 'Ubuntu:24.04', binary_names: ['openssh'] },
+    },
+    {
+      path: '/v1/query',
+      body: {
+        package: { name: 'openssh', ecosystem: 'Ubuntu:24.04' },
+        version: '1:9.6p1-3ubuntu13',
+      },
+    },
+  ]);
+
+  // 3. page.advisoryId retains base-release fixedVersions and severitySource for plain Ubuntu:Pro.
+  const usnFixPage = await runToolContract(osvQueryPackage, {
+    purl: noblePurl,
+    page: { advisoryId: usn.id, path: '/fixedVersions' },
+  });
+  expect(usnFixPage.structuredContent).toMatchObject({
+    page: { entries: [{ key: '0', value: '1:9.6p1-3ubuntu13.3' }] },
+  });
+  expect(contentText(usnFixPage)).toContain('1:9.6p1-3ubuntu13.3');
+
+  const sevPage = await runToolContract(osvQueryPackage, {
+    purl: noblePurl,
+    page: { advisoryId: baseWithAffectedSeverity.id, path: '/severitySource' },
+  });
+  expect(sevPage.structuredContent).toMatchObject({
+    page: {
+      entries: [
+        { key: 'type', value: 'Ubuntu' },
+        { key: 'score', value: 'high' },
+      ],
+    },
+  });
+  expect(contentText(sevPage)).toContain('{"key":"score","value":"high"}');
+
+  // 4. Ubuntu:Pro:20.04:LTS and Ubuntu:Pro:25.10 dispatch Ubuntu:20.04 / Ubuntu:25.10 and match LSN-0118-1 Pro entries.
+  for (const [ecosystem, wireEcosystem, version, expectedFix] of [
+    ['Ubuntu:Pro:20.04:LTS', 'Ubuntu:20.04', '5.4.0-224.244', '5.4.0-225.245'],
+    ['Ubuntu:Pro:25.10', 'Ubuntu:25.10', '6.17.0-11.11', '6.17.0-12.12'],
+  ] as const) {
+    osvCalls.length = 0;
+    const res = await runToolContract(osvQueryPackage, { name: 'linux', ecosystem, version });
+    expect(res.structuredContent).toMatchObject({
+      preview: {
+        queryMeta: { package: 'linux', ecosystem, vulnCount: 1 },
+        vulns: [{ id: lsn.id, fixedVersions: [expectedFix] }],
+      },
+    });
+    expect(
+      (res.structuredContent as { preview?: { queryMeta?: object } }).preview?.queryMeta,
+    ).not.toHaveProperty('unverifiedEcosystemSuffix');
+    expect(contentText(res)).toContain(expectedFix);
+    expect(contentText(res)).toContain(ecosystem);
+    expect(osvCalls).toEqual([
+      {
+        path: '/v1experimental/ubuntu/binary-to-source',
+        body: { ecosystem: wireEcosystem, binary_names: ['linux'] },
+      },
+      {
+        path: '/v1/query',
+        body: { package: { name: 'linux', ecosystem: wireEcosystem }, version },
+      },
+    ]);
+  }
+
+  // 5. Batch uses 1 slot per source with Ubuntu:<MM.YY> on the wire while echoing Ubuntu:Pro on every row.
+  osvCalls.length = 0;
+  const batch = await runToolContract(osvQueryBatch, {
+    packages: [
+      { purl: jammyPurl },
+      { purl: noblePurl },
+      { name: 'linux', ecosystem: 'Ubuntu:Pro:20.04:LTS', version: '5.4.0-224.244' },
+      { name: 'linux', ecosystem: 'Ubuntu:Pro:25.10', version: '6.17.0-11.11' },
+    ],
+  });
+  expect(batch.structuredContent).toMatchObject({
+    results: [
+      { name: 'openssl', ecosystem: 'Ubuntu:Pro:22.04:LTS', vulnCount: 0, error: null },
+      {
+        name: 'openssh',
+        ecosystem: 'Ubuntu:Pro:24.04:LTS',
+        vulnCount: 2,
+        vulns: [
+          { id: usn.id, fixedVersions: ['1:9.6p1-3ubuntu13.3'] },
+          {
+            id: baseWithAffectedSeverity.id,
+            fixedVersions: ['1:9.6p1-3ubuntu13.3'],
+            severityLabel: 'HIGH',
+            severitySource: { type: 'Ubuntu', score: 'high' },
+          },
+        ],
+      },
+      {
+        name: 'linux',
+        ecosystem: 'Ubuntu:Pro:20.04:LTS',
+        vulnCount: 1,
+        vulns: [{ id: lsn.id, fixedVersions: ['5.4.0-225.245'] }],
+      },
+      {
+        name: 'linux',
+        ecosystem: 'Ubuntu:Pro:25.10',
+        vulnCount: 1,
+        vulns: [{ id: lsn.id, fixedVersions: ['6.17.0-12.12'] }],
+      },
+    ],
+    summary: { vulnerableCount: 3, cleanCount: 1, errorCount: 0 },
+  });
+  expect(contentText(batch)).toContain('(Ubuntu:Pro:22.04:LTS) — clean');
+  expect(contentText(batch)).toContain('Ubuntu:Pro:24.04:LTS');
+  expect(contentText(batch)).toContain('Ubuntu:Pro:25.10');
+  const queryBatchCall = osvCalls.find((c) => c.path === '/v1/querybatch');
+  expect(queryBatchCall?.body).toEqual({
+    queries: [
+      { package: { name: 'openssl', ecosystem: 'Ubuntu:22.04' }, version: '3.0.2-0ubuntu1' },
+      { package: { name: 'openssh', ecosystem: 'Ubuntu:24.04' }, version: '1:9.6p1-3ubuntu13' },
+      { package: { name: 'linux', ecosystem: 'Ubuntu:20.04' }, version: '5.4.0-224.244' },
+      { package: { name: 'linux', ecosystem: 'Ubuntu:25.10' }, version: '6.17.0-11.11' },
+    ],
+  });
+});
+
+it('keeps named, passthrough, bare, and non-Pro Ubuntu ecosystems isolated and binds plain Ubuntu:Pro cursors (#111)', async () => {
+  initOsvApiService();
+  const cve120667 = loadOsvRecord('UBUNTU-CVE-2026-120667');
+  const multiStream = {
+    id: 'UBUNTU-STREAM-ISOLATION',
+    summary: 'Distinct stream fixes',
+    affected: [
+      {
+        package: { name: 'openssl', ecosystem: 'Ubuntu:22.04:LTS' },
+        ranges: [{ type: 'ECOSYSTEM', events: [{ introduced: '0' }, { fixed: '3.0.2-base' }] }],
+      },
+      {
+        package: { name: 'openssl', ecosystem: 'Ubuntu:Pro:22.04:LTS' },
+        ranges: [{ type: 'ECOSYSTEM', events: [{ introduced: '0' }, { fixed: '3.0.2-pro' }] }],
+      },
+      {
+        package: { name: 'openssl', ecosystem: 'Ubuntu:Pro:FIPS-updates:22.04:LTS' },
+        ranges: [{ type: 'ECOSYSTEM', events: [{ introduced: '0' }, { fixed: '3.0.2-fips' }] }],
+      },
+    ],
+  };
+
+  const sentQueries: Array<{ name: string; ecosystem: string }> = [];
+  const fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
+    const parsed = new URL(String(url));
+    if (parsed.hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+    if (parsed.pathname === `/v1/vulns/${multiStream.id}`) return Response.json(multiStream);
+    if (parsed.pathname === `/v1/vulns/${cve120667.id}`) return Response.json(cve120667);
+    const body = JSON.parse(String(init?.body));
+    if (parsed.pathname === '/v1experimental/ubuntu/binary-to-source') {
+      return Response.json({ results: body.binary_names.map(() => ({})) });
+    }
+    if (parsed.pathname === '/v1/query') {
+      sentQueries.push(body.package);
+      if (body.package.name === 'openssl') {
+        return Response.json({ vulns: [multiStream, cve120667] });
+      }
+      return Response.json({});
+    }
+    if (parsed.pathname === '/v1/querybatch') {
+      for (const q of body.queries as Array<{ package: { name: string; ecosystem: string } }>) {
+        sentQueries.push(q.package);
+      }
+      return Response.json({
+        results: body.queries.map((q: { package: { name: string } }) =>
+          q.package.name === 'openssl' ? { vulns: [{ id: multiStream.id }] } : {},
+        ),
+      });
+    }
+    throw new Error(`Unexpected request: ${parsed.toString()}`);
+  });
+  vi.stubGlobal('fetch', fetch);
+
+  // Named variants, passthrough, bare, and non-Pro LTS keep exact wire ecosystems.
+  const preservedInputs = [
+    { name: 'openssl', ecosystem: 'Ubuntu:Pro:FIPS-updates:22.04:LTS', version: '3.0.2-0ubuntu1' },
+    { name: 'linux-rt', ecosystem: 'Ubuntu:Pro:Realtime:22.04:LTS', version: '5.15.0-1' },
+    { name: 'linux-bf', ecosystem: 'Ubuntu:Nvidia-BlueField:22.04:LTS', version: '5.15.0-1' },
+    { name: 'zlib', ecosystem: 'Ubuntu:ESM:16.04', version: '1:1.2.8' },
+    { name: 'curl', ecosystem: 'Ubuntu:20.04', version: '7.68.0-1ubuntu2' },
+    { name: 'curl', ecosystem: 'Ubuntu:20.04:LTS', version: '7.68.0-1ubuntu2' },
+  ];
+  const batch = await runToolContract(osvQueryBatch, { packages: preservedInputs });
+  expect(sentQueries).toEqual(preservedInputs.map(({ name, ecosystem }) => ({ name, ecosystem })));
+  // Pro:FIPS-updates receives only its own fix (isolated from base and plain Pro).
+  expect(batch.structuredContent).toMatchObject({
+    results: [
+      {
+        ecosystem: 'Ubuntu:Pro:FIPS-updates:22.04:LTS',
+        vulns: [{ id: multiStream.id, fixedVersions: ['3.0.2-fips'] }],
+      },
+      { ecosystem: 'Ubuntu:Pro:Realtime:22.04:LTS', vulnCount: 0 },
+      { ecosystem: 'Ubuntu:Nvidia-BlueField:22.04:LTS', vulnCount: 0 },
+      { ecosystem: 'Ubuntu:ESM:16.04', unverifiedEcosystemSuffix: true, vulnCount: 0 },
+      { ecosystem: 'Ubuntu:20.04', vulnCount: 0 },
+      { ecosystem: 'Ubuntu:20.04:LTS', vulnCount: 0 },
+    ],
+    summary: { vulnerableCount: 1, cleanCount: 4, unverifiedEcosystemSuffixRowRanges: '3' },
+  });
+
+  // Plain Ubuntu:Pro matches base + plain Pro fixes, excluding Pro:FIPS-updates.
+  sentQueries.length = 0;
+  const plainPro = await runToolContract(osvQueryPackage, {
+    name: 'openssl',
+    ecosystem: 'Ubuntu:Pro:22.04:LTS',
+    version: '3.0.2-0ubuntu1',
+  });
+  expect(sentQueries).toEqual([{ name: 'openssl', ecosystem: 'Ubuntu:22.04' }]);
+  expect(plainPro.structuredContent).toMatchObject({
+    queryMeta: { ecosystem: 'Ubuntu:Pro:22.04:LTS', vulnCount: 2 },
+    vulns: [
+      { id: multiStream.id, fixedVersions: ['3.0.2-base', '3.0.2-pro'] },
+      { id: cve120667.id, fixedVersions: [] },
+    ],
+  });
+  expect(contentText(plainPro)).toContain('**Fix:** Fixed in 3.0.2-base, 3.0.2-pro\n');
+  expect(contentText(plainPro)).not.toMatch(/\*\*Fix:\*\*.*3\.0\.2-fips/);
+
+  // Pre-fix plain Ubuntu:Pro cursors (v1 and v2 without wireEcosystem) fail before I/O with restart guidance.
+  const noIoFetch = vi.fn();
+  vi.stubGlobal('fetch', noIoFetch);
+  const proInput = {
+    name: 'openssl',
+    ecosystem: 'Ubuntu:Pro:22.04:LTS',
+    version: '3.0.2-0ubuntu1',
+  };
+  const preFixV1 = encodeQueryCursor(packageBody(proInput), 'old-token');
+  const preFixV2 = encodeSourceCursor(packageBody(proInput), [
+    { name: 'openssl', token: 'old-token' },
+  ]);
+  const expectedProHint =
+    'Omit cursor and repeat the original Ubuntu Pro query to start over with combined Pro and base-release results.';
+  for (const cursor of [preFixV1, preFixV2]) {
+    for (const page of [undefined, { advisoryId: multiStream.id, path: '/fixedVersions' }]) {
+      const err = await runToolContract(osvQueryPackage, { ...proInput, cursor, page });
+      expect(err.structuredContent).toMatchObject({
+        error: { data: { reason: 'invalid_cursor', recovery: { hint: expectedProHint } } },
+      });
+      expect(contentText(err)).toContain(expectedProHint);
+    }
+  }
+  expect(noIoFetch).not.toHaveBeenCalled();
+
+  // Truncated plain Ubuntu:Pro cursor resumes on Ubuntu:Pro:22.04:LTS (wire Ubuntu:22.04) and cannot cross-resume on bare Ubuntu:22.04.
+  initOsvApiService({ maxQueryPages: 1 });
+  const resumeFetch = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ results: [{}] }))
+    .mockResolvedValueOnce(Response.json({ next_page_token: 'pro-page-2' }))
+    .mockResolvedValueOnce(Response.json({ results: [{}] }))
+    .mockResolvedValueOnce(Response.json({ vulns: [multiStream] }));
+  vi.stubGlobal('fetch', resumeFetch);
+  const first = await runToolContract(osvQueryPackage, proInput);
+  const proCursor = osvQueryPackage.output.parse(first.structuredContent).nextCursor;
+  expect(proCursor).toEqual(expect.any(String));
+
+  const crossResume = await runToolContract(osvQueryPackage, {
+    ...proInput,
+    ecosystem: 'Ubuntu:22.04',
+    cursor: proCursor,
+  });
+  expect(crossResume.structuredContent).toMatchObject({
+    error: { data: { reason: 'invalid_cursor' } },
+  });
+
+  const resumed = await runToolContract(osvQueryPackage, { ...proInput, cursor: proCursor });
+  expect(resumed.structuredContent).toMatchObject({
+    truncated: false,
+    queryMeta: { ecosystem: 'Ubuntu:Pro:22.04:LTS', vulnCount: 1 },
+    vulns: [{ id: multiStream.id, fixedVersions: ['3.0.2-base', '3.0.2-pro'] }],
+  });
+  expect(resumeFetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
+    { ecosystem: 'Ubuntu:22.04', binary_names: ['openssl'] },
+    { package: { name: 'openssl', ecosystem: 'Ubuntu:22.04' }, version: '3.0.2-0ubuntu1' },
+    { ecosystem: 'Ubuntu:22.04', binary_names: ['openssl'] },
+    {
+      package: { name: 'openssl', ecosystem: 'Ubuntu:22.04' },
+      version: '3.0.2-0ubuntu1',
+      page_token: 'pro-page-2',
+    },
+  ]);
+});
+
+it('flags unpopulated Ubuntu:Pro releases inconclusive across single, overflow, field, advisoryId, and batch surfaces (#111)', async () => {
+  initOsvApiService();
+  const bigAdvisory = { id: 'UBUNTU-PRO-UNPOP-BIG', summary: 'z'.repeat(24_000) };
+  const infoAdvisory = {
+    id: 'UBUNTU-PRO-UNPOP-INFO',
+    summary: 'Informational on unpopulated Pro release',
+    affected: [
+      {
+        package: { name: 'openssl', ecosystem: 'Ubuntu:10.04:LTS' },
+        database_specific: { informational: 'unmaintained' },
+      },
+    ],
+  };
+
+  const sentWireQueries: Array<{ name: string; ecosystem: string }> = [];
+  const fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
+    const parsed = new URL(String(url));
+    if (parsed.pathname === `/v1/vulns/${bigAdvisory.id}`) return Response.json(bigAdvisory);
+    if (parsed.pathname === `/v1/vulns/${infoAdvisory.id}`) return Response.json(infoAdvisory);
+    const body = JSON.parse(String(init?.body));
+    if (parsed.pathname === '/v1experimental/ubuntu/binary-to-source') {
+      return Response.json({ results: body.binary_names.map(() => ({})) });
+    }
+    if (parsed.pathname === '/v1/query') {
+      sentWireQueries.push(body.package);
+      if (body.package.ecosystem === 'Ubuntu:24.10') return Response.json({ vulns: [bigAdvisory] });
+      return Response.json({});
+    }
+    if (parsed.pathname === '/v1/querybatch') {
+      for (const q of body.queries as Array<{ package: { name: string; ecosystem: string } }>) {
+        sentWireQueries.push(q.package);
+      }
+      return Response.json({
+        results: body.queries.map((q: { package: { ecosystem: string } }) =>
+          q.package.ecosystem === 'Ubuntu:10.04' ? { vulns: [{ id: infoAdvisory.id }] } : {},
+        ),
+      });
+    }
+    throw new Error(`Unexpected request: ${parsed.toString()}`);
+  });
+  vi.stubGlobal('fetch', fetch);
+
+  // 1. Unpopulated Pro empty lookups still query Ubuntu:<MM.YY>, set unverifiedEcosystemSuffix, and suppress clean notice.
+  for (const [input, expectedEco, expectedWireEco] of [
+    [
+      { purl: 'pkg:deb/ubuntu/openssl@1.0.1-4ubuntu5?distro=esm-infra/precise' },
+      'Ubuntu:Pro:12.04:LTS',
+      'Ubuntu:12.04',
+    ],
+    [
+      { name: 'openssl', ecosystem: 'Ubuntu:Pro:12.04', version: '1.0.1-4ubuntu5' },
+      'Ubuntu:Pro:12.04:LTS',
+      'Ubuntu:12.04',
+    ],
+    [
+      { name: 'openssl', ecosystem: 'Ubuntu:Pro:10.04:LTS', version: '0.9.8k-7ubuntu8' },
+      'Ubuntu:Pro:10.04:LTS',
+      'Ubuntu:10.04',
+    ],
+    [
+      { name: 'openssl', ecosystem: 'Ubuntu:Pro:44.04', version: '4.0.0-1ubuntu1' },
+      'Ubuntu:Pro:44.04',
+      'Ubuntu:44.04',
+    ],
+  ] as const) {
+    sentWireQueries.length = 0;
+    const reply = await runToolContract(osvQueryPackage, input);
+    expect(reply.structuredContent).toMatchObject({
+      vulns: [],
+      queryMeta: {
+        ecosystem: expectedEco,
+        unverifiedEcosystemSuffix: true,
+        vulnCount: 0,
+      },
+    });
+    expect(reply.structuredContent).not.toHaveProperty('notice');
+    expect(contentText(reply)).toContain('unverified variant or variant-release stream');
+    expect(contentText(reply)).not.toContain('No known vulnerabilities');
+    expect(sentWireQueries).toEqual([{ name: 'openssl', ecosystem: expectedWireEco }]);
+  }
+
+  // 2. Overflow preview, field page, and page.advisoryId preserve unverifiedEcosystemSuffix for Ubuntu:Pro:24.10.
+  const pro2410 = { name: 'openssl', ecosystem: 'Ubuntu:Pro:24.10', version: '3.3.1-2ubuntu2' };
+  const overflow = await runToolContract(osvQueryPackage, pro2410);
+  expect(overflow.structuredContent).toMatchObject({
+    preview: {
+      queryMeta: {
+        ecosystem: 'Ubuntu:Pro:24.10',
+        unverifiedEcosystemSuffix: true,
+        vulnCount: 1,
+      },
+    },
+  });
+  expect(contentText(overflow)).toContain('"unverifiedEcosystemSuffix":true');
+
+  const field = await runToolContract(osvQueryPackage, {
+    ...pro2410,
+    page: { path: '/queryMeta/unverifiedEcosystemSuffix' },
+  });
+  expect(field.structuredContent).toMatchObject({
+    page: { type: 'scalar', entries: [{ key: '', value: true }] },
+  });
+  expect(contentText(field)).toContain('{"key":"","value":true}');
+
+  const advisoryPage = await runToolContract(osvQueryPackage, {
+    ...pro2410,
+    page: { advisoryId: bigAdvisory.id, path: '/id' },
+  });
+  expect(advisoryPage.structuredContent).toMatchObject({
+    page: { text: bigAdvisory.id },
+    notice: expect.stringContaining('unverified variant or variant-release stream'),
+  });
+  expect(contentText(advisoryPage)).toContain('unverified variant or variant-release stream');
+
+  // 3. Batch excludes unpopulated Pro rows from cleanCount and informationalOnlyRows while keeping populated Pro clean.
+  sentWireQueries.length = 0;
+  const batch = await runToolContract(osvQueryBatch, {
+    packages: [
+      { purl: 'pkg:deb/ubuntu/openssl@1.0.1-4ubuntu5?distro=esm-infra/precise' },
+      { name: 'openssl', ecosystem: 'Ubuntu:Pro:10.04:LTS', version: '0.9.8k-7ubuntu8' },
+      pro2410,
+      { name: 'openssl', ecosystem: 'Ubuntu:Pro:44.04', version: '4.0.0-1ubuntu1' },
+      { name: 'openssl', ecosystem: 'Ubuntu:Pro:22.04:LTS', version: '3.0.2-0ubuntu1' },
+    ],
+  });
+  expect(sentWireQueries).toEqual([
+    { name: 'openssl', ecosystem: 'Ubuntu:12.04' },
+    { name: 'openssl', ecosystem: 'Ubuntu:10.04' },
+    { name: 'openssl', ecosystem: 'Ubuntu:24.10' },
+    { name: 'openssl', ecosystem: 'Ubuntu:44.04' },
+    { name: 'openssl', ecosystem: 'Ubuntu:22.04' },
+  ]);
+  expect(batch.structuredContent).toMatchObject({
+    results: [
+      { ecosystem: 'Ubuntu:Pro:12.04:LTS', unverifiedEcosystemSuffix: true, vulnCount: 0 },
+      { ecosystem: 'Ubuntu:Pro:10.04:LTS', unverifiedEcosystemSuffix: true, vulnCount: 1 },
+      { ecosystem: 'Ubuntu:Pro:24.10', unverifiedEcosystemSuffix: true, vulnCount: 0 },
+      { ecosystem: 'Ubuntu:Pro:44.04', unverifiedEcosystemSuffix: true, vulnCount: 0 },
+      { ecosystem: 'Ubuntu:Pro:22.04:LTS', vulnCount: 0 },
+    ],
+    summary: {
+      cleanCount: 1,
+      vulnerableCount: 1,
+      informationalOnlyRows: [],
+      unverifiedEcosystemSuffixRowRanges: '0-3',
+    },
+  });
+  expect(contentText(batch)).toContain('unverifiedEcosystemSuffixRowRanges: 0-3');
+  expect(contentText(batch)).not.toMatch(/Ubuntu:Pro:12\.04:LTS\) — clean/);
+  expect(contentText(batch)).not.toMatch(/Ubuntu:Pro:24\.10\) — clean/);
+  expect(contentText(batch)).not.toMatch(/Ubuntu:Pro:44\.04\) — clean/);
+  expect(contentText(batch)).toContain('(Ubuntu:Pro:22.04:LTS) — clean');
+
+  // 4. Error hints never suggest unverified Ubuntu:Pro:<release> while keeping verified Pro:25.10 hints.
+  const noIoFetch = vi.fn();
+  vi.stubGlobal('fetch', noIoFetch);
+  for (const [badEcosystem, expectedHint, forbiddenHint] of [
+    ['Ubuntu:Pro:oracular:lts', 'Ubuntu:24.10 for this non-LTS release', 'Ubuntu:Pro:24.10'],
+    ['Ubuntu:Pro:24.10:LTS', 'Ubuntu:24.10 for this non-LTS release', 'Ubuntu:Pro:24.10'],
+    ['Ubuntu:Pro:FIPS:precise', 'Ubuntu:12.04 or Ubuntu:12.04:LTS', 'Ubuntu:Pro:12.04'],
+    ['Ubuntu:Pro::12.04', 'Ubuntu:12.04 or Ubuntu:12.04:LTS', 'Ubuntu:Pro:12.04'],
+    ['Ubuntu:Pro:25.10:LTS', 'Ubuntu:Pro:25.10 for this non-LTS release', 'Ubuntu:25.10:LTS'],
+  ] as const) {
+    const err = await runToolContract(osvQueryPackage, {
+      name: 'openssl',
+      ecosystem: badEcosystem,
+      version: '3.0.2-0ubuntu1',
+    });
+    expect(err.isError).toBe(true);
+    expect(err.structuredContent).toMatchObject({
+      error: {
+        message: expect.stringContaining(expectedHint),
+        data: { reason: 'invalid_ecosystem_suffix' },
+      },
+    });
+    const text = contentText(err);
+    const guidance = text.slice(text.indexOf('Use '));
+    expect(guidance).toContain(expectedHint);
+    expect(guidance).not.toContain(forbiddenHint);
+  }
+  expect(noIoFetch).not.toHaveBeenCalled();
+});

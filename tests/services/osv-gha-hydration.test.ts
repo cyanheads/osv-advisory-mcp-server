@@ -249,4 +249,90 @@ describe('GitHub Actions batch hydration failure map', () => {
       http.restore();
     }
   });
+
+  it('re-reads only the GitHub Actions target of a pkg:github row on 404, preserving GIT findings and failing GIT-only 404s (#112)', async () => {
+    const cve = loadOsvRecord('CVE-2025-30066');
+    const posted: Array<{ path: string; body: string }> = [];
+    const http = createFetchMock([
+      {
+        method: 'POST',
+        match: `${BASE}/v1/querybatch`,
+        respond: async (request) => {
+          const text = await request.text();
+          posted.push({ path: '/v1/querybatch', body: text });
+          const { queries } = JSON.parse(text) as {
+            queries: Array<{ package: { name: string; ecosystem: string } }>;
+          };
+          return json({
+            results: queries.map((q) => {
+              if (q.package.ecosystem === 'GIT' && q.package.name === `https://github.com/${TJ}`) {
+                return { vulns: [{ id: 'CVE-2025-30066' }] };
+              }
+              if (q.package.ecosystem === GHA && q.package.name === TJ) {
+                return { vulns: [{ id: MCPH }, { id: MRRH }] };
+              }
+              if (
+                q.package.ecosystem === 'GIT' &&
+                q.package.name === 'https://github.com/curl/curl'
+              ) {
+                return { vulns: [{ id: 'GIT-GONE-404' }] };
+              }
+              return {};
+            }),
+          });
+        },
+      },
+      { method: 'GET', match: `${BASE}/v1/vulns/CVE-2025-30066`, respond: () => json(cve) },
+      {
+        method: 'GET',
+        match: `${BASE}/v1/vulns/${MRRH}`,
+        respond: () => json(loadOsvRecord(MRRH)),
+      },
+      {
+        method: 'GET',
+        match: `${BASE}/v1/vulns/${MCPH}`,
+        respond: () => json({ code: 5, message: 'Vulnerability not found' }, 404),
+      },
+      {
+        method: 'GET',
+        match: `${BASE}/v1/vulns/GIT-GONE-404`,
+        respond: () => json({ code: 5, message: 'Vulnerability not found' }, 404),
+      },
+      {
+        method: 'POST',
+        match: `${BASE}/v1/query`,
+        respond: async (request) => {
+          const text = await request.text();
+          posted.push({ path: '/v1/query', body: text });
+          return json({ vulns: [loadOsvRecord(MRRH)] });
+        },
+      },
+      { method: 'GET', match: CISA_KEV_URL, respond: () => defaultCisaKevResponse() },
+    ]);
+    http.install();
+    try {
+      const rows = await new OsvApiService().queryBatch(
+        [{ purl: `pkg:github/${TJ}@45.0.7` }, { purl: 'pkg:github/curl/curl@8.5.0' }],
+        createMockContext(),
+      );
+      expect(rows[0]).toMatchObject({
+        error: null,
+        truncated: false,
+        vulns: [
+          { id: 'CVE-2025-30066', fixedVersions: [] },
+          { id: MRRH, fixedVersions: ['46.0.1'] },
+        ],
+      });
+      expect(rows[0]).not.toHaveProperty('versionOrderingUnavailable');
+      // GIT-only 404 is NOT re-read through /v1/query and fails the curl row.
+      expect(rows[1]?.error).toContain('GIT-GONE-404');
+      expect(rows[1]?.vulns).toEqual([]);
+      // Only the GitHub Actions target of tj-actions re-read via POST /v1/query.
+      expect(posted.filter((p) => p.path === '/v1/query')).toEqual([
+        { path: '/v1/query', body: packageOnlyBody },
+      ]);
+    } finally {
+      http.restore();
+    }
+  });
 });

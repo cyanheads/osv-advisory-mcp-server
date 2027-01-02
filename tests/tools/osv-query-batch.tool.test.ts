@@ -430,13 +430,66 @@ describe('osvQueryBatch', () => {
       revision = page.revision;
     }
     expect(names).toEqual(packages.map((p) => p.name));
-    const stale = await runToolContract(osvQueryBatch, {
-      packages: packages.toReversed(),
-      page: { path: '/results', revision },
+    // Sending /results's revision to child /results/0 at offset 0 (omitted or explicit) succeeds with /results/0's own revision.
+    for (const page of [
+      { path: '/results/0', revision },
+      { path: '/results/0', offset: 0, revision },
+    ]) {
+      const childOk = await runToolContract(osvQueryBatch, { packages, page });
+      expect(childOk.isError).not.toBe(true);
+      const childPage = osvQueryBatch.output.parse(childOk.structuredContent).page!;
+      expect(childPage.offset).toBe(0);
+      expect(childPage.revision).not.toBe(revision);
+      expect(contentText(childOk)).toContain(childPage.revision);
+    }
+    const childStale = await runToolContract(osvQueryBatch, {
+      packages,
+      page: { path: '/results/0', offset: 1, revision },
     });
-    expect(stale.structuredContent).toMatchObject({
+    expect(childStale.structuredContent).toMatchObject({
       error: { data: { reason: 'stale_page_revision' } },
     });
+
+    // Changed input order on /results at offset 0 (omitted or explicit) ignores the old revision and serves from 0.
+    const reversed = packages.toReversed();
+    for (const page of [
+      { path: '/results', revision },
+      { path: '/results', offset: 0, revision },
+    ]) {
+      const restarted = await runToolContract(osvQueryBatch, { packages: reversed, page });
+      expect(restarted.isError).not.toBe(true);
+      const restartedPage = osvQueryBatch.output.parse(restarted.structuredContent).page!;
+      expect(restartedPage.offset).toBe(0);
+      expect(restartedPage.revision).not.toBe(revision);
+      expect((restartedPage.entries?.[0]?.value as { name: string } | undefined)?.name).toBe(
+        reversed[0]!.name,
+      );
+      expect(contentText(restarted)).toContain(restartedPage.revision);
+    }
+
+    // Changed input order on /results at offset > 0 (including past end) fails stale_page_revision before any row fetch.
+    const callsBeforeStale = mockService.queryBatch.mock.calls.length;
+    for (const staleOffset of [1, 25]) {
+      const stale = await runToolContract(osvQueryBatch, {
+        packages: reversed,
+        page: { path: '/results', offset: staleOffset, revision },
+      });
+      expect(stale.structuredContent).toMatchObject({
+        error: { data: { reason: 'stale_page_revision' } },
+      });
+    }
+    expect(mockService.queryBatch).toHaveBeenCalledTimes(callsBeforeStale);
+
+    // Schema-invalid revision still fails -32602 at offset 0 before any row fetch.
+    const invalidRev = await runToolContract(osvQueryBatch, {
+      packages,
+      page: { path: '/results', offset: 0, revision: 'not-hex' },
+    });
+    expect(invalidRev.isError).toBe(true);
+    expect(invalidRev.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.InvalidParams, data: { reason: 'invalid_arguments' } },
+    });
+    expect(mockService.queryBatch).toHaveBeenCalledTimes(callsBeforeStale);
   });
 
   it('returns per-package results with summary stats', async () => {
@@ -3264,7 +3317,7 @@ describe('osvQueryBatch row validation (#91)', () => {
 
   it('tracks unverifiedGitTag rows, ranges, paging, FAILED_ROW_FIELDS exclusion, and commit-hash refusal in batch (#107)', async () => {
     vi.restoreAllMocks();
-    osvApiModule.initOsvApiService({ maxQueryPages: 1 });
+    osvApiModule.initOsvApiService({ maxQueryPages: 2 });
     depsDevModule.initDepsDevService();
     const sha1 = '395365ad2d9a6c3f1a35d5e268a6af2824129832';
     const curlVuln = { id: 'CURL-CVE-2024-0853', summary: 'curl advisory', affected: [] };
@@ -3353,14 +3406,20 @@ describe('osvQueryBatch row validation (#91)', () => {
       truncatedRows: [5],
       unverifiedGitTagRowRanges: '0-1',
     });
-    // Full commit hash rows (3 and 4) never hit OSV
-    expect(sentQueries.map((q) => q.version)).toEqual([
-      '99.99.99',
-      '99.99.99',
-      '8.5.0',
-      'truncated-tag',
-      '4.17.21',
-      'hydrate-fail',
+    // Full commit hash rows (3 and 4) never hit OSV; pkg:github rows send GIT + versionless GitHub Actions while plain GIT stays GIT-only
+    expect(
+      sentQueries.map((q) => ({ ecosystem: q.package?.ecosystem, version: q.version })),
+    ).toEqual([
+      { ecosystem: 'GIT', version: '99.99.99' },
+      { ecosystem: 'GitHub Actions', version: undefined },
+      { ecosystem: 'GIT', version: '99.99.99' },
+      { ecosystem: 'GIT', version: '8.5.0' },
+      { ecosystem: 'GitHub Actions', version: undefined },
+      { ecosystem: 'GIT', version: 'truncated-tag' },
+      { ecosystem: 'GitHub Actions', version: undefined },
+      { ecosystem: 'npm', version: '4.17.21' },
+      { ecosystem: 'GIT', version: 'hydrate-fail' },
+      { ecosystem: 'GitHub Actions', version: undefined },
     ]);
 
     const text = contentText(reply);
@@ -3513,5 +3572,582 @@ describe('osvQueryBatch row validation (#91)', () => {
     });
     expect(contentText(reply)).toContain('Embedded malware in ua-parser-js');
     expect(contentText(reply)).toContain('malicious crypto miner software');
+  });
+
+  it('packs dual Go #subpath targets, deduplicates shared IDs, excludes vulnerable rows from cleanCount, and scopes deps.dev (#108)', async () => {
+    vi.restoreAllMocks();
+    osvApiModule.initOsvApiService();
+    depsDevModule.initDepsDevService();
+
+    const chiSubpath = loadOsvRecord('GHSA-9g5q-2w5x-hmxf');
+    const chiGo5775 = loadOsvRecord('GO-2026-5775');
+    const chiGo5777 = loadOsvRecord('GO-2026-5777');
+    const ginGo2021 = loadOsvRecord('GO-2021-0052');
+    const stdlibAdv = loadOsvRecord('GO-2024-2687');
+    const byId = new Map(
+      [chiSubpath, chiGo5775, chiGo5777, ginGo2021, stdlibAdv].map((r) => [r.id, r]),
+    );
+    const hydratedIds: string[] = [];
+    const depsBatchKeys: Array<{ system: string; name: string; version: string }> = [];
+    let batchCalls = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+        if (parsed.hostname === 'api.deps.dev' && parsed.pathname === '/v3alpha/versionbatch') {
+          const { requests } = JSON.parse(String(init?.body)) as {
+            requests: Array<{ versionKey: { system: string; name: string; version: string } }>;
+          };
+          depsBatchKeys.push(...requests.map((r) => r.versionKey));
+          return defaultDepsDevResponse(parsed, init);
+        }
+        if (parsed.hostname === 'api.deps.dev') return defaultDepsDevResponse(parsed, init);
+        if (parsed.pathname.startsWith('/v1/vulns/')) {
+          const id = decodeURIComponent(parsed.pathname.slice('/v1/vulns/'.length));
+          hydratedIds.push(id);
+          if (id === 'GO-FAIL-TARGET') return Response.json({});
+          return Response.json(byId.get(id) ?? {});
+        }
+        if (parsed.pathname === '/v1/querybatch') {
+          batchCalls++;
+          const { queries } = JSON.parse(String(init?.body)) as {
+            queries: Array<{ package: { name?: string }; version?: string }>;
+          };
+          return Response.json({
+            results: queries.map((q) => {
+              if (q.package.name === 'github.com/go-chi/chi/v5' && q.version === 'v5.1.0') {
+                return { vulns: [{ id: 'GO-2026-5775' }, { id: 'GO-2026-5777' }] };
+              }
+              if (
+                q.package.name === 'github.com/go-chi/chi/v5/middleware' &&
+                q.version === 'v5.1.0'
+              ) {
+                // Return GO-2026-5775 on both targets to prove cross-target ID deduplication & single hydration
+                return { vulns: [{ id: 'GO-2026-5775' }, { id: 'GHSA-9g5q-2w5x-hmxf' }] };
+              }
+              if (q.package.name === 'github.com/gin-gonic/gin' && q.version === 'v1.7.0') {
+                return { vulns: [{ id: 'GO-2021-0052' }] };
+              }
+              if (q.package.name === 'stdlib' && q.version === '1.22.0') {
+                return { vulns: [{ id: 'GO-2024-2687' }] };
+              }
+              if (q.package.name === 'github.com/example/broken/sub') {
+                return { vulns: [{ id: 'GO-FAIL-TARGET' }] };
+              }
+              return {};
+            }),
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const packages = [
+      { purl: 'pkg:golang/github.com/go-chi/chi/v5@v5.1.0#middleware' },
+      { purl: 'pkg:golang/github.com/gin-gonic/gin@v1.7.0#binding' },
+      { purl: 'pkg:golang/stdlib@1.22.0#net/http' },
+      { purl: 'pkg:golang/github.com/gin-gonic/gin@v1.9.1#binding' },
+      { purl: 'pkg:golang/stdlib@1.99.0#net/http' },
+      { purl: 'pkg:golang/github.com/example/broken@v1.0.0#sub' },
+    ];
+    const reply = await runToolContract(osvQueryBatch, { packages });
+    expect(reply.isError).not.toBe(true);
+    const out = osvQueryBatch.output.parse(reply.structuredContent);
+
+    expect(batchCalls).toBe(1);
+    expect(hydratedIds.filter((id) => id === 'GO-2026-5775')).toHaveLength(1);
+    expect(out.summary).toMatchObject({
+      totalPackages: 6,
+      vulnerableCount: 3,
+      cleanCount: 2,
+      errorCount: 1,
+      vulnerableRows: [0, 1, 2],
+      errorRows: [5],
+    });
+    expect(out.results?.[0]).toMatchObject({
+      name: 'github.com/go-chi/chi/v5/middleware',
+      vulnCount: 3,
+      distinctVulnCount: 2,
+      vulns: [
+        { id: 'GO-2026-5775', fixedVersions: ['5.3.0'], sameAs: ['GHSA-9g5q-2w5x-hmxf'] },
+        { id: 'GO-2026-5777', fixedVersions: ['5.3.0'] },
+        {
+          id: 'GHSA-9g5q-2w5x-hmxf',
+          fixedVersions: ['5.3.0'],
+          severityLabel: 'HIGH',
+          sameAs: ['GO-2026-5775'],
+        },
+      ],
+    });
+    expect(out.results?.[0]).not.toHaveProperty('sourceNames');
+    expect(out.results?.[0]).not.toHaveProperty('release');
+    expect(out.results?.[1]).toMatchObject({
+      name: 'github.com/gin-gonic/gin/binding',
+      vulnCount: 1,
+      vulns: [{ id: 'GO-2021-0052', fixedVersions: ['1.7.7'] }],
+    });
+    expect(out.results?.[2]).toMatchObject({
+      name: 'stdlib/net/http',
+      vulnCount: 1,
+      vulns: [{ id: 'GO-2024-2687', fixedVersions: ['1.21.9', '1.22.2'] }],
+    });
+    expect(out.results?.[3]).toMatchObject({ release: { status: 'found' } });
+    expect(out.results?.[4]).not.toHaveProperty('release');
+    expect(out.results?.[5]).toMatchObject({
+      error: 'OSV could not retrieve advisory GO-FAIL-TARGET.',
+      vulnerable: false,
+    });
+    expect(depsBatchKeys).toEqual([
+      { system: 'GO', name: 'github.com/gin-gonic/gin', version: 'v1.9.1' },
+    ]);
+    expect(JSON.stringify(reply.structuredContent)).not.toContain('releaseName');
+
+    const text = contentText(reply);
+    expect(text).toContain('GO-2026-5775');
+    expect(text).toContain('GHSA-9g5q-2w5x-hmxf');
+    expect(text).toContain('Same as');
+    expect(text).toContain('→ fix: 1.21.9, 1.22.2');
+    expect(text).not.toContain('Ubuntu names');
+
+    const rowPage = await runToolContract(osvQueryBatch, {
+      packages,
+      page: { path: '/results/0/vulns' },
+    });
+    expect(rowPage.structuredContent).toMatchObject({
+      page: {
+        entries: [
+          { value: { id: 'GO-2026-5775', fixedVersions: ['5.3.0'] } },
+          { value: { id: 'GO-2026-5777', fixedVersions: ['5.3.0'] } },
+          { value: { id: 'GHSA-9g5q-2w5x-hmxf', fixedVersions: ['5.3.0'] } },
+        ],
+      },
+    });
+    expect(contentText(rowPage)).toContain('GHSA-9g5q-2w5x-hmxf');
+  });
+
+  it('populates fixedVersions and affected-level severity for package-less GIT advisories in batch while isolating packaged and multi-repo entries (#109)', async () => {
+    vi.restoreAllMocks();
+    osvApiModule.initOsvApiService();
+    depsDevModule.initDepsDevService();
+
+    const curl0853 = loadOsvRecord('CURL-CVE-2024-0853');
+    const curl11053 = loadOsvRecord('CURL-CVE-2024-11053');
+    const curl2004 = loadOsvRecord('CURL-CVE-2024-2004');
+    const curlGitOnly = loadOsvRecord('CVE-2025-14524');
+    const pysecVllm = loadOsvRecord('PYSEC-2025-62');
+    const multiRepoReal = loadOsvRecord('CVE-2016-0718');
+    const curlAffectedSev = {
+      id: 'CURL-AFFECTED-SEV-BATCH',
+      summary: 'Package-less GIT advisory with affected-level CVSS only',
+      affected: [
+        {
+          severity: [{ type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N' }],
+          ranges: [
+            { type: 'SEMVER', events: [{ introduced: '8.5.0' }, { fixed: '8.6.0' }] },
+            {
+              type: 'GIT',
+              repo: 'https://github.com/curl/curl.git',
+              events: [{ introduced: '0' }],
+            },
+          ],
+        },
+      ],
+    };
+    const multiRepoScoped = {
+      id: 'CVE-2016-0718-BATCH',
+      summary: 'Multi-repo package-less GIT advisory with distinct fixes',
+      affected: [
+        {
+          ranges: [
+            { type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '2.2.0' }] },
+            {
+              type: 'GIT',
+              repo: 'https://github.com/libexpat/libexpat',
+              events: [{ introduced: '0' }],
+            },
+          ],
+        },
+        {
+          ranges: [
+            { type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '3.5.2' }] },
+            {
+              type: 'GIT',
+              repo: 'https://github.com/python/cpython',
+              events: [{ introduced: '0' }],
+            },
+          ],
+        },
+      ],
+    };
+    const byId = new Map(
+      [
+        curl0853,
+        curl11053,
+        curl2004,
+        curlGitOnly,
+        curlAffectedSev,
+        pysecVllm,
+        multiRepoReal,
+        multiRepoScoped,
+      ].map((r) => [r.id, r]),
+    );
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+        if (parsed.hostname === 'api.deps.dev') return defaultDepsDevResponse(parsed, init);
+        if (parsed.pathname.startsWith('/v1/vulns/')) {
+          const id = decodeURIComponent(parsed.pathname.slice('/v1/vulns/'.length));
+          return Response.json(byId.get(id) ?? {});
+        }
+        if (parsed.pathname === '/v1/querybatch') {
+          const { queries } = JSON.parse(String(init?.body)) as {
+            queries: Array<{ package: { name?: string; ecosystem?: string } }>;
+          };
+          return Response.json({
+            results: queries.map((q) => {
+              if (
+                q.package.ecosystem === 'GIT' &&
+                q.package.name === 'https://github.com/curl/curl'
+              ) {
+                return {
+                  vulns: [
+                    { id: 'CURL-CVE-2024-0853' },
+                    { id: 'CURL-CVE-2024-11053' },
+                    { id: 'CURL-CVE-2024-2004' },
+                    { id: 'CVE-2025-14524' },
+                    { id: 'CURL-AFFECTED-SEV-BATCH' },
+                  ],
+                };
+              }
+              if (
+                q.package.ecosystem === 'GIT' &&
+                q.package.name === 'https://github.com/python/cpython'
+              ) {
+                return {
+                  vulns: [
+                    { id: 'PYSEC-2025-62' },
+                    { id: 'CVE-2016-0718' },
+                    { id: 'CVE-2016-0718-BATCH' },
+                  ],
+                };
+              }
+              if (
+                q.package.ecosystem === 'GIT' &&
+                q.package.name === 'https://github.com/libexpat/libexpat'
+              ) {
+                return { vulns: [{ id: 'CVE-2016-0718-BATCH' }] };
+              }
+              return {};
+            }),
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const packages = [
+      { name: 'https://github.com/curl/curl', ecosystem: 'GIT', version: '8.5.0' },
+      { purl: 'pkg:github/curl/curl@8.5.0' },
+      { name: 'https://github.com/python/cpython', ecosystem: 'GIT', version: '3.12.0' },
+      { purl: 'pkg:github/libexpat/libexpat@2.1.0' },
+    ];
+    const reply = await runToolContract(osvQueryBatch, { packages });
+    expect(reply.isError).not.toBe(true);
+    const out = osvQueryBatch.output.parse(reply.structuredContent);
+
+    const expectedCurlVulns = [
+      { id: 'CURL-CVE-2024-0853', fixedVersions: ['8.6.0'] },
+      { id: 'CURL-CVE-2024-11053', fixedVersions: ['8.11.1'] },
+      { id: 'CURL-CVE-2024-2004', fixedVersions: ['8.7.0'] },
+      { id: 'CVE-2025-14524', fixedVersions: [] },
+      {
+        id: 'CURL-AFFECTED-SEV-BATCH',
+        fixedVersions: ['8.6.0'],
+        severityLabel: 'HIGH',
+        severitySource: {
+          type: 'CVSS_V3',
+          score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N',
+          computedScore: 7.5,
+        },
+      },
+    ];
+    expect(out.results?.[0]?.vulns).toMatchObject(expectedCurlVulns);
+    expect(out.results?.[1]?.vulns).toMatchObject(expectedCurlVulns);
+    expect(out.results?.[2]?.vulns).toMatchObject([
+      { id: 'PYSEC-2025-62', fixedVersions: [] },
+      { id: 'CVE-2016-0718', fixedVersions: [] },
+      { id: 'CVE-2016-0718-BATCH', fixedVersions: ['3.5.2'] },
+    ]);
+    expect(out.results?.[3]?.vulns).toMatchObject([
+      { id: 'CVE-2016-0718-BATCH', fixedVersions: ['2.2.0'] },
+    ]);
+
+    const text = contentText(reply);
+    expect(text).toContain('→ fix: 8.6.0');
+    expect(text).toContain('→ fix: 8.11.1');
+    expect(text).toContain('→ fix: 8.7.0');
+    expect(text).toContain('→ fix: 3.5.2');
+    expect(text).toContain('→ fix: 2.2.0');
+    expect(text).toContain('Severity source: CVSS_V3');
+    expect(text).not.toContain('→ fix: 0.7.2');
+
+    const page = await runToolContract(osvQueryBatch, {
+      packages,
+      page: { path: '/results/1/vulns' },
+    });
+    expect(page.structuredContent).toMatchObject({
+      page: {
+        entries: expect.arrayContaining([
+          expect.objectContaining({
+            value: expect.objectContaining({
+              id: 'CURL-CVE-2024-0853',
+              fixedVersions: ['8.6.0'],
+            }),
+          }),
+        ]),
+      },
+    });
+  });
+
+  it('expands pkg:github rows across GIT and GitHub Actions in batch with KEV, dual inconclusive ranges, 404 re-read, and plain GIT isolation (#112)', async () => {
+    vi.restoreAllMocks();
+    osvApiModule.initOsvApiService();
+    depsDevModule.initDepsDevService();
+
+    const reviewdogAdv = loadOsvRecord('GHSA-qmg3-hpqr-gqvc');
+    const downloadAdv = loadOsvRecord('GHSA-cxww-7g56-2vh6');
+    const tjGit = loadOsvRecord('CVE-2025-30066');
+    const tjGha = loadOsvRecord('GHSA-mrrh-fwg8-r2c3');
+    const tjOldGha = loadOsvRecord('GHSA-mcph-m25j-8j63');
+    const azureAdv = loadOsvRecord('GHSA-p756-rfxh-x63h');
+    const sonarGit = loadOsvRecord('CVE-2025-59844');
+    const sonarGha1 = loadOsvRecord('GHSA-5xq9-5g24-4g6f');
+    const sonarGha2 = loadOsvRecord('GHSA-f79p-9c5r-xg88');
+
+    const byId = new Map(
+      [
+        reviewdogAdv,
+        downloadAdv,
+        tjGit,
+        tjGha,
+        tjOldGha,
+        azureAdv,
+        sonarGit,
+        sonarGha1,
+        sonarGha2,
+      ].map((r) => [r.id, r]),
+    );
+    const rereadBodies: Array<{ package: { name?: string; ecosystem?: string } }> = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'www.cisa.gov') {
+          return Response.json({
+            vulnerabilities: [{ cveID: 'CVE-2025-30154', dateAdded: '2025-03-20' }],
+          });
+        }
+        if (parsed.hostname === 'api.deps.dev') return defaultDepsDevResponse(parsed, init);
+        if (parsed.pathname.startsWith('/v1/vulns/')) {
+          const id = decodeURIComponent(parsed.pathname.slice('/v1/vulns/'.length));
+          if (id === 'GHSA-ABSENT-GHA' || id === 'CVE-ABSENT-GIT') {
+            return new Response('not found', { status: 404 });
+          }
+          return Response.json(byId.get(id) ?? {});
+        }
+        if (parsed.pathname === '/v1/query') {
+          const body = JSON.parse(String(init?.body)) as (typeof rereadBodies)[number];
+          rereadBodies.push(body);
+          if (
+            body.package.ecosystem === 'GitHub Actions' &&
+            body.package.name === 'actions/reread-action'
+          ) {
+            return Response.json({ vulns: [downloadAdv] });
+          }
+          return Response.json({});
+        }
+        if (parsed.pathname === '/v1/querybatch') {
+          const { queries } = JSON.parse(String(init?.body)) as {
+            queries: Array<{ package: { name?: string; ecosystem?: string }; version?: string }>;
+          };
+          return Response.json({
+            results: queries.map((q) => {
+              if (q.package.ecosystem === 'GitHub Actions') {
+                if (q.package.name === 'reviewdog/action-setup') {
+                  return { vulns: [{ id: 'GHSA-qmg3-hpqr-gqvc' }] };
+                }
+                if (q.package.name === 'actions/download-artifact') {
+                  return { vulns: [{ id: 'GHSA-cxww-7g56-2vh6' }] };
+                }
+                if (q.package.name === 'tj-actions/changed-files') {
+                  return {
+                    vulns: [{ id: 'GHSA-mrrh-fwg8-r2c3' }, { id: 'GHSA-mcph-m25j-8j63' }],
+                  };
+                }
+                if (q.package.name === 'Azure/setup-kubectl') {
+                  return { vulns: [{ id: 'GHSA-p756-rfxh-x63h' }] };
+                }
+                if (q.package.name === 'SonarSource/sonarqube-scan-action') {
+                  return {
+                    vulns: [{ id: 'GHSA-5xq9-5g24-4g6f' }, { id: 'GHSA-f79p-9c5r-xg88' }],
+                  };
+                }
+                if (q.package.name === 'actions/reread-action') {
+                  return { vulns: [{ id: 'GHSA-ABSENT-GHA' }] };
+                }
+                return {};
+              }
+              if (q.package.ecosystem === 'GIT') {
+                if (
+                  q.package.name === 'https://github.com/tj-actions/changed-files' &&
+                  q.version === '45.0.7'
+                ) {
+                  return { vulns: [{ id: 'CVE-2025-30066' }] };
+                }
+                if (
+                  q.package.name === 'https://github.com/sonarsource/sonarqube-scan-action' &&
+                  q.version === '5.0.0'
+                ) {
+                  return { vulns: [{ id: 'CVE-2025-59844' }] };
+                }
+                if (q.package.name === 'https://github.com/org/git-404') {
+                  return { vulns: [{ id: 'CVE-ABSENT-GIT' }] };
+                }
+              }
+              return {};
+            }),
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const packages = [
+      { purl: 'pkg:github/reviewdog/action-setup@v1' },
+      { purl: 'pkg:github/actions/download-artifact@v4.1.0' },
+      { purl: 'pkg:github/actions/download-artifact@v4.1.3' },
+      { purl: 'pkg:github/actions/download-artifact@v4' },
+      { purl: 'pkg:github/tj-actions/changed-files@45.0.7' },
+      { purl: 'pkg:github/Azure/setup-kubectl@2.0.0' },
+      { purl: 'pkg:github/SonarSource/sonarqube-scan-action@5.0.0' },
+      { purl: 'pkg:github/curl/curl@curl-99_0_0' },
+      {
+        name: 'https://github.com/actions/download-artifact',
+        ecosystem: 'GIT',
+        version: 'v4.1.0',
+      },
+    ];
+    const reply = await runToolContract(osvQueryBatch, { packages });
+    expect(reply.isError).not.toBe(true);
+    const out = osvQueryBatch.output.parse(reply.structuredContent);
+
+    expect(out.results?.[0]).toMatchObject({
+      vulnerable: true,
+      vulns: [
+        {
+          id: 'GHSA-qmg3-hpqr-gqvc',
+          knownExploited: [{ cveId: 'CVE-2025-30154', dateAdded: '2025-03-20' }],
+        },
+      ],
+    });
+    expect(out.results?.[0]).not.toHaveProperty('unverifiedGitTag');
+    expect(out.results?.[0]).not.toHaveProperty('versionOrderingUnavailable');
+    expect(out.results?.[1]).toMatchObject({
+      vulnerable: true,
+      vulns: [{ id: 'GHSA-cxww-7g56-2vh6', fixedVersions: ['4.1.3'], severityLabel: 'HIGH' }],
+    });
+    expect(out.results?.[2]).toMatchObject({
+      vulnerable: false,
+      unverifiedGitTag: true,
+    });
+    expect(out.results?.[2]).not.toHaveProperty('versionOrderingUnavailable');
+    expect(out.results?.[3]).toMatchObject({
+      vulnerable: false,
+      unverifiedGitTag: true,
+      versionOrderingUnavailable: true,
+    });
+    expect(out.results?.[4]).toMatchObject({
+      vulnCount: 2,
+      distinctVulnCount: 1,
+      vulns: [
+        { id: 'CVE-2025-30066', fixedVersions: [], sameAs: ['GHSA-mrrh-fwg8-r2c3'] },
+        { id: 'GHSA-mrrh-fwg8-r2c3', fixedVersions: ['46.0.1'], sameAs: ['CVE-2025-30066'] },
+      ],
+    });
+    expect(out.results?.[5]).toMatchObject({
+      vulns: [{ id: 'GHSA-p756-rfxh-x63h', fixedVersions: ['3'] }],
+    });
+    expect(out.results?.[6]).toMatchObject({
+      vulnCount: 3,
+      distinctVulnCount: 2,
+      vulns: [
+        { id: 'CVE-2025-59844', sameAs: ['GHSA-5xq9-5g24-4g6f'] },
+        { id: 'GHSA-5xq9-5g24-4g6f', fixedVersions: ['6.0.0'], sameAs: ['CVE-2025-59844'] },
+        { id: 'GHSA-f79p-9c5r-xg88', fixedVersions: ['5.3.1'] },
+      ],
+    });
+    expect(out.results?.[7]).toMatchObject({ vulnerable: false, unverifiedGitTag: true });
+    expect(out.results?.[7]).not.toHaveProperty('versionOrderingUnavailable');
+    expect(out.results?.[8]).toMatchObject({ vulnerable: false, unverifiedGitTag: true });
+    expect(out.results?.[8]).not.toHaveProperty('versionOrderingUnavailable');
+
+    expect(out.summary).toMatchObject({
+      totalPackages: 9,
+      vulnerableCount: 5,
+      cleanCount: 0,
+      errorCount: 0,
+      vulnerableRows: [0, 1, 4, 5, 6],
+      knownExploitedRows: [0],
+      unverifiedGitTagRowRanges: '2-3,7-8',
+      versionOrderingUnavailableRowRanges: '3',
+    });
+
+    const text = contentText(reply);
+    expect(text).toContain('unverifiedGitTagRowRanges: 2-3,7-8');
+    expect(text).toContain('versionOrderingUnavailableRowRanges: 3');
+    expect(text).toContain('Known exploited (CISA KEV)');
+    expect(text).toContain('CVE-2025-30154');
+    expect(text).toContain(UNVERIFIED_GIT_TAG);
+    expect(text).toContain(VERSION_ORDERING_UNAVAILABLE);
+    expect(text).not.toContain('GHSA-mcph-m25j-8j63');
+
+    // /results/3 paging preserves both unverifiedGitTag and versionOrderingUnavailable
+    const row3Page = await runToolContract(osvQueryBatch, {
+      packages,
+      page: { path: '/results/3' },
+    });
+    expect(osvQueryBatch.output.parse(row3Page.structuredContent).page?.entries).toEqual(
+      expect.arrayContaining([
+        { key: 'unverifiedGitTag', value: true },
+        { key: 'versionOrderingUnavailable', value: true },
+      ]),
+    );
+
+    // 404 /v1/vulns re-reads via /v1/query for GitHub Actions target only; GIT 404 fails the row
+    const rereadReply = await runToolContract(osvQueryBatch, {
+      packages: [
+        { purl: 'pkg:github/actions/reread-action@v4.1.0' },
+        { purl: 'pkg:github/org/git-404@v1.0.0' },
+      ],
+    });
+    const rereadOut = osvQueryBatch.output.parse(rereadReply.structuredContent);
+    expect(rereadOut.results?.[0]).toMatchObject({
+      error: null,
+      vulnerable: false,
+      unverifiedGitTag: true,
+    });
+    expect(rereadOut.results?.[1]).toMatchObject({
+      error: 'OSV could not retrieve advisory CVE-ABSENT-GIT.',
+      vulnerable: false,
+    });
+    expect(rereadBodies).toEqual([
+      { package: { name: 'actions/reread-action', ecosystem: 'GitHub Actions' } },
+    ]);
   });
 });

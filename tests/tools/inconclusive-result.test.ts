@@ -103,12 +103,16 @@ describe('unverified Ubuntu suffix wording (#93)', () => {
   });
 });
 
-describe('unverified GIT tag wording (#107)', () => {
-  it('explains why an empty GIT lookup is inconclusive and directs commit lookups to osv_query_commit', () => {
+describe('unverified GIT tag wording (#107, #112)', () => {
+  it('explains why an empty GIT lookup is inconclusive, covers pkg:github and plain GIT tuples, and notes osv_query_commit misses version-range-only GitHub Actions advisories', () => {
     for (const text of [UnverifiedGitTagField.description, UNVERIFIED_GIT_TAG]) {
       expect(text).toContain('inconclusive');
       expect(text).toContain('osv_query_commit');
       expect(text).toMatch(/unaffected.*unknown.*unindexed/i);
+      expect(text).toContain('pkg:github');
+      expect(text).toContain('GitHub Actions');
+      expect(text).toMatch(/plain GIT tuples/i);
+      expect(text).toMatch(/commit ranges only|GIT commit ranges/i);
     }
   });
 });

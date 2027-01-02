@@ -83,15 +83,12 @@ describe('query guidance', () => {
     );
   });
 
-  it('documents per-release Ubuntu verification, Ubuntu PURL distro scoping, and deps.dev release checks (#93, #94, #97)', () => {
+  it('documents per-release Ubuntu verification, Ubuntu PURL distro scoping, and deps.dev release checks (#93, #94, #97, #111)', () => {
     expect(osvQueryPackage.description).toContain(
-      'complete :LTS for LTS releases, and named variants are verified per release',
-    );
-    expect(osvQueryPackage.description).not.toContain(
-      'complete :LTS for LTS releases and are verified per release',
+      'Both Ubuntu:Pro and recognized named variant suffixes complete :LTS for LTS releases and are verified per release',
     );
     expect(readFileSync('src/index.ts', 'utf8')).toContain(
-      'named Ubuntu variants are verified per release',
+      'both Ubuntu:Pro and named Ubuntu variants are verified per release',
     );
     expect(osvQueryPackage.description).toContain('codename, or variant-stream');
     expect(osvQueryPackage.description).toContain('deps.dev');
@@ -198,5 +195,37 @@ describe('query guidance', () => {
     expect(instructions).toContain('unverifiedGitTag');
     expect(instructions).toContain('unverifiedGitTagRowRanges');
     expect(instructions).toContain('osv_query_commit');
+  });
+
+  it('documents Go #subpath dual-target (#108), plain Ubuntu:Pro base-release lookup (#111), pkg:github GitHub Actions dual-ecosystem + commit-SHA caveat (#112), and offset-0 revision tolerance (#113)', () => {
+    const instructions = readFileSync('src/index.ts', 'utf8');
+
+    for (const text of [osvQueryPackage.description, osvQueryBatch.description, instructions]) {
+      expect(text).toMatch(/pkg:golang\/ #subpath.*Go module path and the subpath/i);
+      expect(text).toContain('Ubuntu:<MM.YY>');
+      expect(text).toContain('GitHub Actions');
+      expect(text).toMatch(/plain GIT tuples stay GIT-only/i);
+      expect(text).toMatch(/osv_query_commit matches GIT commit ranges only/i);
+    }
+
+    expect(osvQueryCommit.description).toMatch(/GIT commit ranges.*GitHub Actions/i);
+    expect(z.toJSONSchema(osvQueryPackage.input)).toHaveProperty(
+      'properties.name.description',
+      expect.stringMatching(/Plain GIT tuples check GIT only.*GitHub Actions/i),
+    );
+    expect(z.toJSONSchema(osvQueryPackage.input)).toHaveProperty(
+      'properties.version.description',
+      expect.stringMatching(/osv_query_commit matches GIT commit ranges only.*GitHub Actions/i),
+    );
+    expect(z.toJSONSchema(osvQueryBatch.output)).toHaveProperty(
+      'properties.summary.properties.unverifiedEcosystemSuffixRowRanges.description',
+      expect.stringContaining('Ubuntu:Pro'),
+    );
+
+    for (const tool of [osvGetVulnerability, osvQueryPackage, osvQueryCommit, osvQueryBatch]) {
+      const when = tool.errors?.find((e) => e.reason === 'stale_page_revision')?.when;
+      expect(when).toContain('offset > 0');
+      expect(when).toContain('offset 0');
+    }
   });
 });

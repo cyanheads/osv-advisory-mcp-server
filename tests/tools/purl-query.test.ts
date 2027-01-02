@@ -6,12 +6,17 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { osvQueryBatch, osvQueryPackage } from '@/mcp-server/tools/definitions/index.js';
+import {
+  UNVERIFIED_GIT_TAG,
+  VERSION_ORDERING_UNAVAILABLE,
+} from '@/mcp-server/tools/inconclusive-result.js';
 import { initDepsDevService } from '@/services/deps-dev/deps-dev-service.js';
 import { initOsvApiService } from '@/services/osv-api/osv-api-service.js';
 import { resolvePackage } from '@/services/osv-api/package-identifier.js';
 import { contentText } from '../helpers/markdown.js';
 import {
   captureOsvQueries,
+  defaultCisaKevResponse,
   defaultDepsDevResponse,
   loadOsvRecord,
 } from '../helpers/osv-fixtures.js';
@@ -684,12 +689,55 @@ describe('PURL package queries', () => {
     const advisory = await call({ advisoryId: raw.id!, path: '' });
     const summary = advisory.entries!.find((entry) => entry.key === 'summary')!.deferred!;
     expect(summary).toMatchObject({ path: '/summary', type: 'string', total: 25_000 });
+    // Passing parent revision to a child path at offset 0 (omitted or explicit) succeeds and returns the child's own revision.
+    let childRevision = '';
+    for (const page of [
+      { advisoryId: raw.id!, path: summary.path, revision: advisory.revision },
+      { advisoryId: raw.id!, path: summary.path, offset: 0, revision: advisory.revision },
+    ]) {
+      const childStart = await runToolContract(osvQueryPackage, { ...original, page });
+      expect(childStart.isError).not.toBe(true);
+      const parsed = osvQueryPackage.output.parse(childStart.structuredContent).page!;
+      expect(parsed.offset).toBe(0);
+      expect(parsed.revision).not.toBe(advisory.revision);
+      expect(contentText(childStart)).toContain(parsed.revision);
+      childRevision = parsed.revision;
+    }
     const wrongScope = await runToolContract(osvQueryPackage, {
       ...original,
-      page: { advisoryId: raw.id, path: summary.path, revision: advisory.revision },
+      page: { advisoryId: raw.id, path: summary.path, offset: 1, revision: advisory.revision },
     });
     expect(wrongScope.structuredContent).toMatchObject({
       error: { data: { reason: 'stale_page_revision' } },
+    });
+    // Non-advisoryId package paging also ignores mismatched revisions at offset 0 and enforces them at offset > 0.
+    const vulnsReply = await runToolContract(osvQueryPackage, {
+      ...original,
+      page: { path: '/vulns' },
+    });
+    const vulnsRev = osvQueryPackage.output.parse(vulnsReply.structuredContent).page!.revision;
+    const childVulnOk = await runToolContract(osvQueryPackage, {
+      ...original,
+      page: { path: '/vulns/0', offset: 0, revision: vulnsRev },
+    });
+    expect(childVulnOk.isError).not.toBe(true);
+    const childVulnRev = osvQueryPackage.output.parse(childVulnOk.structuredContent).page!.revision;
+    expect(childVulnRev).not.toBe(vulnsRev);
+    expect(contentText(childVulnOk)).toContain(childVulnRev);
+    const childVulnStale = await runToolContract(osvQueryPackage, {
+      ...original,
+      page: { path: '/vulns/0', offset: 1, revision: vulnsRev },
+    });
+    expect(childVulnStale.structuredContent).toMatchObject({
+      error: { data: { reason: 'stale_page_revision' } },
+    });
+    const badRev = await runToolContract(osvQueryPackage, {
+      ...original,
+      page: { advisoryId: raw.id, path: summary.path, offset: 0, revision: 'not-hex' },
+    });
+    expect(badRev.isError).toBe(true);
+    expect(badRev.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.InvalidParams, data: { reason: 'invalid_arguments' } },
     });
     let offset: number | null = 0;
     let revision: string | undefined;
@@ -707,6 +755,7 @@ describe('PURL package queries', () => {
       offset = page.nextOffset;
       count++;
     } while (offset !== null);
+    expect(revision).toBe(childRevision);
     expect(count).toBeGreaterThan(2);
     expect(text).toBe(raw.summary);
     expect(
@@ -1401,7 +1450,7 @@ describe('padded PURL components (#67)', () => {
     initOsvApiService();
     initDepsDevService();
 
-    // 1. Lowercase pkg:github with #subpath -> 1 OSV call, unverifiedGitTag omitted when vulns found
+    // 1. Lowercase pkg:github with #subpath -> 2 OSV calls (GIT + versionless GitHub Actions), unverifiedGitTag omitted when vulns found
     const curlPurl = 'pkg:github/curl/curl@8.5.0#src/lib';
     const curlReply = await runToolContract(osvQueryPackage, { purl: curlPurl });
     const curlOut = osvQueryPackage.output.parse(curlReply.structuredContent);
@@ -1419,9 +1468,10 @@ describe('padded PURL components (#67)', () => {
     expect(contentText(curlReply)).toContain(curlPurl);
     expect(sent).toEqual([
       { package: { name: 'https://github.com/curl/curl', ecosystem: 'GIT' }, version: '8.5.0' },
+      { package: { name: 'curl/curl', ecosystem: 'GitHub Actions' } },
     ]);
 
-    // 2. Mixed-case padded pkg:github -> inherits #106 dual-case lookup (2 OSV calls), echoes original purl
+    // 2. Mixed-case padded pkg:github -> 4 OSV calls (2 GIT + 2 versionless GitHub Actions), echoes original purl
     sent.length = 0;
     const imPurl = 'pkg:github/%20ImageMagick/%20ImageMagick@%207.1.0-0';
     const imReply = await runToolContract(osvQueryPackage, { purl: imPurl });
@@ -1448,6 +1498,8 @@ describe('padded PURL components (#67)', () => {
         package: { name: 'https://github.com/imagemagick/imagemagick', ecosystem: 'GIT' },
         version: '7.1.0-0',
       },
+      { package: { name: 'ImageMagick/ImageMagick', ecosystem: 'GitHub Actions' } },
+      { package: { name: 'imagemagick/imagemagick', ecosystem: 'GitHub Actions' } },
     ]);
 
     // 3. page.advisoryId works on mixed-case pkg:github
@@ -1458,7 +1510,7 @@ describe('padded PURL components (#67)', () => {
     expect(field.structuredContent).toMatchObject({ page: { entries: [{ value: '7.1.0-1' }] } });
     expect(contentText(field)).toContain('7.1.0-1');
 
-    // 4. Batch rides mixed-case pkg:github dual targets in one preflight
+    // 4. Batch rides mixed-case pkg:github dual-ecosystem targets in one preflight (4 + 2 = 6 queries)
     sent.length = 0;
     const batch = await runToolContract(osvQueryBatch, {
       packages: [{ purl: 'pkg:github/ImageMagick/ImageMagick@7.1.0-0' }, { purl: curlPurl }],
@@ -1493,7 +1545,10 @@ describe('padded PURL components (#67)', () => {
         package: { name: 'https://github.com/imagemagick/imagemagick', ecosystem: 'GIT' },
         version: '7.1.0-0',
       },
+      { package: { name: 'ImageMagick/ImageMagick', ecosystem: 'GitHub Actions' } },
+      { package: { name: 'imagemagick/imagemagick', ecosystem: 'GitHub Actions' } },
       { package: { name: 'https://github.com/curl/curl', ecosystem: 'GIT' }, version: '8.5.0' },
+      { package: { name: 'curl/curl', ecosystem: 'GitHub Actions' } },
     ]);
   });
 
@@ -1503,6 +1558,8 @@ describe('padded PURL components (#67)', () => {
     initOsvApiService();
     const sha1 = '395365ad2d9a6c3f1a35d5e268a6af2824129832';
     const sha256 = 'A'.repeat(64);
+    const expectedHint =
+      'Call osv_query_commit with this full commit hash (matches GIT commit ranges only, missing version-range-only GitHub Actions advisories), or for a GitHub Action pass its resolved x.y.z release tag or query { name: "<owner>/<repo>", ecosystem: "GitHub Actions", all_versions: true }.';
     for (const input of [
       { purl: `pkg:github/curl/curl@${sha1}` },
       { purl: 'pkg:github/curl/curl', version: sha256 },
@@ -1513,17 +1570,18 @@ describe('padded PURL components (#67)', () => {
       expect(reply.isError).toBe(true);
       expect(reply.structuredContent).toMatchObject({
         error: {
-          message: expect.stringContaining('osv_query_commit'),
+          message: expect.stringContaining('GitHub Actions'),
           data: {
             reason: 'invalid_version',
             recovery: {
-              hint: 'Call osv_query_commit with this full commit hash, or pass a release tag instead.',
+              hint: expectedHint,
             },
           },
         },
       });
       const text = contentText(reply);
       expect(text).toContain('osv_query_commit');
+      expect(text).toContain('GitHub Actions');
       expect(text).not.toContain('resolved version from the lockfile');
     }
 
@@ -1540,5 +1598,549 @@ describe('padded PURL components (#67)', () => {
       expect(reply.structuredContent).toMatchObject({ error: { data: { reason } } });
     }
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('Go #subpath dual-target PURL queries (#108)', () => {
+  it('merges disjoint chi/v5, gin, and stdlib advisories with scoped fixes, severity, sameAs, and page.advisoryId (#108)', async () => {
+    const chiSubpath = loadOsvRecord('GHSA-9g5q-2w5x-hmxf');
+    const chiGo5775 = loadOsvRecord('GO-2026-5775');
+    const chiGo5777 = loadOsvRecord('GO-2026-5777');
+    const chiAffectedSev = {
+      id: 'GO-2026-5778',
+      summary: 'Module-level affected severity test advisory',
+      affected: [
+        {
+          package: { name: 'github.com/go-chi/chi/v5', ecosystem: 'Go' },
+          severity: [{ type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N' }],
+          ranges: [{ type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '5.3.1' }] }],
+        },
+        {
+          package: { name: 'github.com/unrelated/mod', ecosystem: 'Go' },
+          severity: [{ type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H' }],
+          ranges: [{ type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '9.9.9' }] }],
+        },
+      ],
+    };
+    const ginGo2021 = loadOsvRecord('GO-2021-0052');
+    const ginGo2023 = loadOsvRecord('GO-2023-1737');
+    const ginGhsa2c4m = loadOsvRecord('GHSA-2c4m-59x9-fr2g');
+    const ginExtra1 = {
+      id: 'GHSA-gin-extra-1',
+      summary: 'Gin module advisory 4',
+      affected: [
+        {
+          package: { name: 'github.com/gin-gonic/gin', ecosystem: 'Go' },
+          ranges: [{ type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '1.7.7' }] }],
+        },
+      ],
+    };
+    const ginExtra2 = {
+      id: 'GHSA-gin-extra-2',
+      summary: 'Gin module advisory 5',
+      affected: [
+        {
+          package: { name: 'github.com/gin-gonic/gin', ecosystem: 'Go' },
+          ranges: [{ type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '1.9.1' }] }],
+        },
+      ],
+    };
+    const stdlibAdv = loadOsvRecord('GO-2024-2687');
+
+    const byId = new Map(
+      [
+        chiSubpath,
+        chiGo5775,
+        chiGo5777,
+        chiAffectedSev,
+        ginGo2021,
+        ginGo2023,
+        ginGhsa2c4m,
+        ginExtra1,
+        ginExtra2,
+        stdlibAdv,
+      ].map((r) => [r.id, r]),
+    );
+    const sent: Array<{
+      package: { name?: string; ecosystem?: string; purl?: string };
+      version?: string;
+    }> = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+        if (parsed.hostname === 'api.deps.dev') return defaultDepsDevResponse(parsed, init);
+        if (parsed.pathname.startsWith('/v1/vulns/')) {
+          const id = decodeURIComponent(parsed.pathname.slice('/v1/vulns/'.length));
+          return Response.json(byId.get(id) ?? {});
+        }
+        const body = JSON.parse(String(init?.body)) as (typeof sent)[number];
+        sent.push(body);
+        if (body.package.name === 'github.com/go-chi/chi/v5') {
+          return Response.json({ vulns: [chiGo5775, chiGo5777, chiAffectedSev] });
+        }
+        if (body.package.name === 'github.com/go-chi/chi/v5/middleware') {
+          return Response.json({ vulns: [chiSubpath] });
+        }
+        if (body.package.name === 'github.com/gin-gonic/gin') {
+          return Response.json({
+            vulns: [ginGo2021, ginGo2023, ginGhsa2c4m, ginExtra1, ginExtra2],
+          });
+        }
+        if (body.package.name === 'github.com/gin-gonic/gin/binding') {
+          return body.version === undefined
+            ? Response.json({ vulns: [ginGo2021] })
+            : Response.json({});
+        }
+        if (body.package.name === 'stdlib') {
+          return Response.json({ vulns: [stdlibAdv] });
+        }
+        return Response.json({});
+      }),
+    );
+    initOsvApiService();
+    initDepsDevService();
+
+    // 1. Disjoint chi/v5 module + #middleware subpath advisories merged with sameAs, fixes, and severity
+    const chiPurl = 'pkg:golang/github.com/go-chi/chi/v5@v5.1.0#middleware';
+    const chiReply = await runToolContract(osvQueryPackage, { purl: chiPurl });
+    expect(chiReply.isError).not.toBe(true);
+    const chiOut = osvQueryPackage.output.parse(chiReply.structuredContent);
+    expect(chiOut.queryMeta).toMatchObject({
+      package: 'github.com/go-chi/chi/v5/middleware',
+      ecosystem: 'Go',
+      version: 'v5.1.0',
+      purl: chiPurl,
+      vulnCount: 4,
+      distinctVulnCount: 3,
+    });
+    expect(chiOut.queryMeta).not.toHaveProperty('sourceNames');
+    expect(chiOut.queryMeta).not.toHaveProperty('sourceResolutionUnavailable');
+    expect(JSON.stringify(chiReply.structuredContent)).not.toContain('releaseName');
+    expect(chiOut.vulns).toMatchObject([
+      { id: 'GO-2026-5775', fixedVersions: ['5.3.0'], sameAs: ['GHSA-9g5q-2w5x-hmxf'] },
+      { id: 'GO-2026-5777', fixedVersions: ['5.3.0'] },
+      {
+        id: 'GO-2026-5778',
+        fixedVersions: ['5.3.1'],
+        severityLabel: 'HIGH',
+        severitySource: {
+          type: 'CVSS_V3',
+          score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N',
+          computedScore: 7.5,
+        },
+      },
+      {
+        id: 'GHSA-9g5q-2w5x-hmxf',
+        fixedVersions: ['5.3.0'],
+        severityLabel: 'HIGH',
+        severitySource: { type: 'database_specific', score: 'HIGH' },
+        sameAs: ['GO-2026-5775'],
+      },
+    ]);
+    const chiText = contentText(chiReply);
+    expect(chiText).toContain('github.com/go-chi/chi/v5/middleware');
+    expect(chiText).toContain('GO-2026-5775');
+    expect(chiText).toContain('GO-2026-5777');
+    expect(chiText).toContain('GHSA-9g5q-2w5x-hmxf');
+    expect(chiText).toContain('Same as');
+    expect(chiText).toContain('**Fix:** Fixed in 5.3.0\n');
+    expect(chiText).toContain('**Fix:** Fixed in 5.3.1\n');
+    expect(chiText).toContain('**Distinct vulnerabilities:** 3');
+    expect(chiText).not.toContain('CRITICAL');
+    expect(chiText).not.toContain('Ubuntu source names');
+    expect(sent).toEqual([
+      { package: { name: 'github.com/go-chi/chi/v5', ecosystem: 'Go' }, version: 'v5.1.0' },
+      {
+        package: { name: 'github.com/go-chi/chi/v5/middleware', ecosystem: 'Go' },
+        version: 'v5.1.0',
+      },
+    ]);
+
+    // 2. page.advisoryId scopes fixes and affected-level severity across both module and subpath targets
+    const modFixPage = await runToolContract(osvQueryPackage, {
+      purl: chiPurl,
+      page: { advisoryId: 'GO-2026-5775', path: '/fixedVersions' },
+    });
+    expect(modFixPage.structuredContent).toMatchObject({
+      page: { entries: [{ key: '0', value: '5.3.0' }] },
+    });
+    expect(contentText(modFixPage)).toContain('5.3.0');
+
+    const modSevPage = await runToolContract(osvQueryPackage, {
+      purl: chiPurl,
+      page: { advisoryId: 'GO-2026-5778', path: '/severityLabel' },
+    });
+    expect(modSevPage.structuredContent).toMatchObject({
+      page: { type: 'string', text: 'HIGH', nextOffset: null },
+    });
+    expect(contentText(modSevPage)).toContain('HIGH');
+
+    const subFixPage = await runToolContract(osvQueryPackage, {
+      purl: chiPurl,
+      page: { advisoryId: 'GHSA-9g5q-2w5x-hmxf', path: '/fixedVersions' },
+    });
+    expect(subFixPage.structuredContent).toMatchObject({
+      page: { entries: [{ key: '0', value: '5.3.0' }] },
+    });
+    expect(contentText(subFixPage)).toContain('5.3.0');
+
+    // 3. gin@v1.7.0#binding returns all 5 module vulns (no false clean)
+    sent.length = 0;
+    const ginReply = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:golang/github.com/gin-gonic/gin@v1.7.0#binding',
+    });
+    const ginOut = osvQueryPackage.output.parse(ginReply.structuredContent);
+    expect(ginOut.queryMeta).toMatchObject({
+      package: 'github.com/gin-gonic/gin/binding',
+      vulnCount: 5,
+      distinctVulnCount: 4,
+    });
+    expect(ginOut.vulns?.map((v) => v.id)).toEqual([
+      'GO-2021-0052',
+      'GO-2023-1737',
+      'GHSA-2c4m-59x9-fr2g',
+      'GHSA-gin-extra-1',
+      'GHSA-gin-extra-2',
+    ]);
+    expect(ginOut.vulns?.[0]?.fixedVersions).toEqual(['1.7.7']);
+    expect(ginOut.vulns?.[1]?.sameAs).toEqual(['GHSA-2c4m-59x9-fr2g']);
+    expect(ginReply.structuredContent).not.toHaveProperty('release');
+    expect(contentText(ginReply)).toContain('GO-2021-0052');
+    expect(contentText(ginReply)).toContain('GHSA-2c4m-59x9-fr2g');
+
+    // 4. all_versions: true on Go #subpath queries versionless Go tuples and deduplicates shared IDs
+    sent.length = 0;
+    const ginWide = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:golang/github.com/gin-gonic/gin#binding',
+      all_versions: true,
+    });
+    const ginWideOut = osvQueryPackage.output.parse(ginWide.structuredContent);
+    expect(ginWideOut.queryMeta).toMatchObject({
+      package: 'github.com/gin-gonic/gin/binding',
+      version: null,
+      vulnCount: 5,
+    });
+    expect(sent).toEqual([
+      { package: { name: 'github.com/gin-gonic/gin', ecosystem: 'Go' } },
+      { package: { name: 'github.com/gin-gonic/gin/binding', ecosystem: 'Go' } },
+    ]);
+
+    // 5. stdlib@1.22.0#net/http returns stdlib module vulns scoped away from golang.org/x/net
+    sent.length = 0;
+    const stdlibReply = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:golang/stdlib@1.22.0#net/http',
+    });
+    const stdlibOut = osvQueryPackage.output.parse(stdlibReply.structuredContent);
+    expect(stdlibOut.queryMeta).toMatchObject({
+      package: 'stdlib/net/http',
+      ecosystem: 'Go',
+      version: '1.22.0',
+      vulnCount: 1,
+    });
+    expect(stdlibOut.vulns).toMatchObject([
+      { id: 'GO-2024-2687', fixedVersions: ['1.21.9', '1.22.2'] },
+    ]);
+    expect(contentText(stdlibReply)).toContain('GO-2024-2687');
+    expect(contentText(stdlibReply)).toContain('Fixed in 1.21.9, 1.22.2');
+    expect(contentText(stdlibReply)).not.toContain('Fixed in 0.23.0');
+    expect(sent).toEqual([
+      { package: { name: 'stdlib', ecosystem: 'Go' }, version: '1.22.0' },
+      { package: { name: 'stdlib/net/http', ecosystem: 'Go' }, version: '1.22.0' },
+    ]);
+
+    // 6. Bare Go tuple and empty-subpath Go PURLs stay single-target (1 OSV query)
+    sent.length = 0;
+    await runToolContract(osvQueryPackage, {
+      name: 'github.com/gin-gonic/gin/binding',
+      ecosystem: 'Go',
+      version: 'v1.7.0',
+    });
+    await runToolContract(osvQueryPackage, { purl: 'pkg:golang/github.com/gin-gonic/gin@v1.7.0#' });
+    await runToolContract(osvQueryPackage, {
+      purl: 'pkg:golang/github.com/gin-gonic/gin@v1.7.0#/',
+    });
+    await runToolContract(osvQueryPackage, {
+      purl: 'pkg:golang/github.com/gin-gonic/gin@v1.7.0#%20',
+    });
+    expect(sent).toEqual([
+      { package: { name: 'github.com/gin-gonic/gin/binding', ecosystem: 'Go' }, version: 'v1.7.0' },
+      { package: { purl: 'pkg:golang/github.com/gin-gonic/gin@v1.7.0#' } },
+      { package: { purl: 'pkg:golang/github.com/gin-gonic/gin@v1.7.0#/' } },
+      { package: { purl: 'pkg:golang/github.com/gin-gonic/gin@v1.7.0#' } },
+    ]);
+  });
+});
+
+describe('pkg:github dual-ecosystem GitHub Actions lookup (#112)', () => {
+  it('merges GIT and GitHub Actions advisories with KEV, local SemVer, mixed casing, inconclusive flags, and plain GIT isolation (#112)', async () => {
+    const reviewdogAdv = loadOsvRecord('GHSA-qmg3-hpqr-gqvc');
+    const downloadAdv = loadOsvRecord('GHSA-cxww-7g56-2vh6');
+    const pypa1 = loadOsvRecord('GHSA-5xjx-3w67-w9x9');
+    const pypa2 = loadOsvRecord('GHSA-vxmw-7h4f-hqxh');
+    const tjGit = loadOsvRecord('CVE-2025-30066');
+    const tjGha = loadOsvRecord('GHSA-mrrh-fwg8-r2c3');
+    const tjOldGha = loadOsvRecord('GHSA-mcph-m25j-8j63');
+    const azureAdv = loadOsvRecord('GHSA-p756-rfxh-x63h');
+    const sonarGit = loadOsvRecord('CVE-2025-59844');
+    const sonarGha1 = loadOsvRecord('GHSA-5xq9-5g24-4g6f');
+    const sonarGha2 = loadOsvRecord('GHSA-f79p-9c5r-xg88');
+
+    const byId = new Map(
+      [
+        reviewdogAdv,
+        downloadAdv,
+        pypa1,
+        pypa2,
+        tjGit,
+        tjGha,
+        tjOldGha,
+        azureAdv,
+        sonarGit,
+        sonarGha1,
+        sonarGha2,
+      ].map((r) => [r.id, r]),
+    );
+    const sent: Array<{ package: { name?: string; ecosystem?: string }; version?: string }> = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'www.cisa.gov') {
+          return Response.json({
+            vulnerabilities: [{ cveID: 'CVE-2025-30154', dateAdded: '2025-03-20' }],
+          });
+        }
+        if (parsed.hostname === 'api.deps.dev') return defaultDepsDevResponse(parsed, init);
+        if (parsed.pathname.startsWith('/v1/vulns/')) {
+          const id = decodeURIComponent(parsed.pathname.slice('/v1/vulns/'.length));
+          return Response.json(byId.get(id) ?? {});
+        }
+        const body = JSON.parse(String(init?.body)) as (typeof sent)[number];
+        sent.push(body);
+        const { name, ecosystem } = body.package;
+        if (ecosystem === 'GitHub Actions') {
+          if (name === 'reviewdog/action-setup') return Response.json({ vulns: [reviewdogAdv] });
+          if (name === 'actions/download-artifact') return Response.json({ vulns: [downloadAdv] });
+          if (name === 'pypa/gh-action-pypi-publish') {
+            return Response.json({ vulns: [pypa1, pypa2] });
+          }
+          if (name === 'tj-actions/changed-files') {
+            return Response.json({ vulns: [tjGha, tjOldGha] });
+          }
+          if (name === 'Azure/setup-kubectl') return Response.json({ vulns: [azureAdv] });
+          if (name === 'SonarSource/sonarqube-scan-action') {
+            return Response.json({ vulns: [sonarGha1, sonarGha2] });
+          }
+          return Response.json({});
+        }
+        if (ecosystem === 'GIT') {
+          if (name === 'https://github.com/pypa/gh-action-pypi-publish' && !body.version) {
+            return Response.json({ vulns: [pypa1] });
+          }
+          if (name === 'https://github.com/tj-actions/changed-files' && body.version === '45.0.7') {
+            return Response.json({ vulns: [tjGit] });
+          }
+          if (
+            name === 'https://github.com/sonarsource/sonarqube-scan-action' &&
+            body.version === '5.0.0'
+          ) {
+            return Response.json({ vulns: [sonarGit] });
+          }
+          return Response.json({});
+        }
+        return Response.json({});
+      }),
+    );
+    initOsvApiService();
+    initDepsDevService();
+
+    // 1. reviewdog/action-setup@v1 -> KEV match CVE-2025-30154, omits unverifiedGitTag and versionOrderingUnavailable
+    const reviewdog = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:github/reviewdog/action-setup@v1',
+    });
+    const reviewdogOut = osvQueryPackage.output.parse(reviewdog.structuredContent);
+    expect(reviewdogOut.vulns).toMatchObject([
+      {
+        id: 'GHSA-qmg3-hpqr-gqvc',
+        knownExploited: [{ cveId: 'CVE-2025-30154', dateAdded: '2025-03-20' }],
+      },
+    ]);
+    expect(reviewdogOut.queryMeta).not.toHaveProperty('unverifiedGitTag');
+    expect(reviewdogOut.queryMeta).not.toHaveProperty('versionOrderingUnavailable');
+    expect(contentText(reviewdog)).toContain('GHSA-qmg3-hpqr-gqvc');
+    expect(contentText(reviewdog)).toContain('CVE-2025-30154');
+    expect(contentText(reviewdog)).toContain('Known exploited (CISA KEV)');
+    expect(contentText(reviewdog)).not.toContain(UNVERIFIED_GIT_TAG);
+    expect(contentText(reviewdog)).not.toContain(VERSION_ORDERING_UNAVAILABLE);
+
+    // 2. actions/download-artifact: @v4.1.0 (vulnerable + page.advisoryId), @v4.1.3 (unverifiedGitTag only), @v4 (both flags)
+    const dlVuln = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:github/actions/download-artifact@v4.1.0',
+    });
+    const dlVulnOut = osvQueryPackage.output.parse(dlVuln.structuredContent);
+    expect(dlVulnOut.vulns).toMatchObject([
+      { id: 'GHSA-cxww-7g56-2vh6', fixedVersions: ['4.1.3'], severityLabel: 'HIGH' },
+    ]);
+    expect(dlVulnOut.queryMeta).not.toHaveProperty('unverifiedGitTag');
+    expect(dlVulnOut.queryMeta).not.toHaveProperty('versionOrderingUnavailable');
+    expect(contentText(dlVuln)).toContain('Fixed in 4.1.3');
+    expect(contentText(dlVuln)).toContain('**Severity:** HIGH');
+
+    const dlPage = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:github/actions/download-artifact@v4.1.0',
+      page: { advisoryId: 'GHSA-cxww-7g56-2vh6', path: '/fixedVersions' },
+    });
+    expect(dlPage.structuredContent).toMatchObject({
+      page: { entries: [{ key: '0', value: '4.1.3' }] },
+    });
+    expect(contentText(dlPage)).toContain('4.1.3');
+
+    const dlFixed = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:github/actions/download-artifact@v4.1.3',
+    });
+    const dlFixedOut = osvQueryPackage.output.parse(dlFixed.structuredContent);
+    expect(dlFixedOut.vulns).toEqual([]);
+    expect(dlFixedOut.queryMeta).toMatchObject({ unverifiedGitTag: true, vulnCount: 0 });
+    expect(dlFixedOut.queryMeta).not.toHaveProperty('versionOrderingUnavailable');
+    expect(dlFixed.structuredContent).not.toHaveProperty('notice');
+    expect(contentText(dlFixed)).toContain(UNVERIFIED_GIT_TAG);
+    expect(contentText(dlFixed)).not.toContain(VERSION_ORDERING_UNAVAILABLE);
+    expect(contentText(dlFixed)).not.toContain('✅');
+
+    const dlMajor = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:github/actions/download-artifact@v4',
+    });
+    const dlMajorOut = osvQueryPackage.output.parse(dlMajor.structuredContent);
+    expect(dlMajorOut.vulns).toEqual([]);
+    expect(dlMajorOut.queryMeta).toMatchObject({
+      unverifiedGitTag: true,
+      versionOrderingUnavailable: true,
+      vulnCount: 0,
+    });
+    expect(dlMajor.structuredContent).not.toHaveProperty('notice');
+    expect(contentText(dlMajor)).toContain(UNVERIFIED_GIT_TAG);
+    expect(contentText(dlMajor)).toContain(VERSION_ORDERING_UNAVAILABLE);
+    expect(contentText(dlMajor)).not.toContain('✅');
+
+    // 3. pypa/gh-action-pypi-publish@v1.0.0 exact + all_versions deduplication across GIT & GitHub Actions
+    const pypaExact = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:github/pypa/gh-action-pypi-publish@v1.0.0',
+    });
+    expect(osvQueryPackage.output.parse(pypaExact.structuredContent).vulns).toMatchObject([
+      { id: 'GHSA-5xjx-3w67-w9x9', fixedVersions: ['1.14.3'] },
+      { id: 'GHSA-vxmw-7h4f-hqxh', fixedVersions: ['1.13.0'] },
+    ]);
+    expect(contentText(pypaExact)).toContain('Fixed in 1.14.3');
+    expect(contentText(pypaExact)).toContain('Fixed in 1.13.0');
+
+    const pypaWide = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:github/pypa/gh-action-pypi-publish',
+      all_versions: true,
+    });
+    const pypaWideOut = osvQueryPackage.output.parse(pypaWide.structuredContent);
+    expect(pypaWideOut.vulns?.map((v) => v.id)).toEqual([
+      'GHSA-5xjx-3w67-w9x9',
+      'GHSA-vxmw-7h4f-hqxh',
+    ]);
+    expect(pypaWideOut.queryMeta).not.toHaveProperty('unverifiedGitTag');
+    expect(pypaWideOut.queryMeta).not.toHaveProperty('versionOrderingUnavailable');
+
+    // 4. tj-actions/changed-files@45.0.7 merges GIT + GitHub Actions via sameAs (distinctVulnCount: 1), excludes fixed-in-41 advisory
+    const tj = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:github/tj-actions/changed-files@45.0.7',
+    });
+    const tjOut = osvQueryPackage.output.parse(tj.structuredContent);
+    expect(tjOut.queryMeta).toMatchObject({ vulnCount: 2, distinctVulnCount: 1 });
+    expect(tjOut.vulns).toMatchObject([
+      { id: 'CVE-2025-30066', fixedVersions: [], sameAs: ['GHSA-mrrh-fwg8-r2c3'] },
+      { id: 'GHSA-mrrh-fwg8-r2c3', fixedVersions: ['46.0.1'], sameAs: ['CVE-2025-30066'] },
+    ]);
+    const tjText = contentText(tj);
+    expect(tjText).toContain('**Distinct vulnerabilities:** 1');
+    expect(tjText).toContain('Same as');
+    expect(tjText).toContain('Fixed in 46.0.1');
+    expect(tjText).not.toContain('GHSA-mcph-m25j-8j63');
+
+    // 5. Mixed-case Actions match whether OSV indexed mixed-case or lowercase
+    const azure = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:github/Azure/setup-kubectl@2.0.0',
+    });
+    expect(osvQueryPackage.output.parse(azure.structuredContent).vulns).toMatchObject([
+      { id: 'GHSA-p756-rfxh-x63h', fixedVersions: ['3'] },
+    ]);
+    expect(contentText(azure)).toContain('GHSA-p756-rfxh-x63h');
+
+    const sonar = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:github/SonarSource/sonarqube-scan-action@5.0.0',
+    });
+    const sonarOut = osvQueryPackage.output.parse(sonar.structuredContent);
+    expect(sonarOut.queryMeta).toMatchObject({ vulnCount: 3, distinctVulnCount: 2 });
+    expect(sonarOut.vulns).toMatchObject([
+      { id: 'CVE-2025-59844', fixedVersions: [], sameAs: ['GHSA-5xq9-5g24-4g6f'] },
+      { id: 'GHSA-5xq9-5g24-4g6f', fixedVersions: ['6.0.0'], sameAs: ['CVE-2025-59844'] },
+      { id: 'GHSA-f79p-9c5r-xg88', fixedVersions: ['5.3.1'] },
+    ]);
+    expect(contentText(sonar)).toContain('GHSA-f79p-9c5r-xg88');
+
+    const upperReviewdog = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:github/Reviewdog/Action-Setup@v1',
+    });
+    expect(osvQueryPackage.output.parse(upperReviewdog.structuredContent).vulns).toMatchObject([
+      { id: 'GHSA-qmg3-hpqr-gqvc' },
+    ]);
+    expect(contentText(upperReviewdog)).toContain('GHSA-qmg3-hpqr-gqvc');
+
+    // 6. Non-Action pkg:github with non-SemVer tag sets unverifiedGitTag and omits versionOrderingUnavailable
+    const curlNonSemver = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:github/curl/curl@curl-99_0_0',
+    });
+    const curlNonSemverOut = osvQueryPackage.output.parse(curlNonSemver.structuredContent);
+    expect(curlNonSemverOut.queryMeta).toMatchObject({ unverifiedGitTag: true, vulnCount: 0 });
+    expect(curlNonSemverOut.queryMeta).not.toHaveProperty('versionOrderingUnavailable');
+    expect(contentText(curlNonSemver)).toContain(UNVERIFIED_GIT_TAG);
+    expect(contentText(curlNonSemver)).not.toContain(VERSION_ORDERING_UNAVAILABLE);
+
+    // 7. Plain GIT tuples stay GIT-only (1 query lowercase, 2 queries mixed-case)
+    sent.length = 0;
+    const plainLower = await runToolContract(osvQueryPackage, {
+      name: 'https://github.com/actions/download-artifact',
+      ecosystem: 'GIT',
+      version: 'v4.1.0',
+    });
+    expect(osvQueryPackage.output.parse(plainLower.structuredContent)).toMatchObject({
+      vulns: [],
+      queryMeta: { unverifiedGitTag: true },
+    });
+    expect(sent).toEqual([
+      {
+        package: { name: 'https://github.com/actions/download-artifact', ecosystem: 'GIT' },
+        version: 'v4.1.0',
+      },
+    ]);
+
+    sent.length = 0;
+    const plainMixed = await runToolContract(osvQueryPackage, {
+      name: 'https://github.com/Azure/setup-kubectl',
+      ecosystem: 'GIT',
+      version: '2.0.0',
+    });
+    expect(osvQueryPackage.output.parse(plainMixed.structuredContent)).toMatchObject({
+      vulns: [],
+      queryMeta: { unverifiedGitTag: true },
+    });
+    expect(sent).toEqual([
+      {
+        package: { name: 'https://github.com/Azure/setup-kubectl', ecosystem: 'GIT' },
+        version: '2.0.0',
+      },
+      {
+        package: { name: 'https://github.com/azure/setup-kubectl', ecosystem: 'GIT' },
+        version: '2.0.0',
+      },
+    ]);
   });
 });

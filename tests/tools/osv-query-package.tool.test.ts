@@ -30,6 +30,7 @@ import { contentText, countFrameClosers, scanMarkdown } from '../helpers/markdow
 import {
   captureOsvQueries,
   createFoundDepsDevMock,
+  defaultCisaKevResponse,
   loadOsvRecord,
   stubOsvApi,
 } from '../helpers/osv-fixtures.js';
@@ -1974,7 +1975,7 @@ describe('osvQueryPackage RUSTSEC informational advisories (#70)', () => {
 
   it('sets queryMeta.unverifiedGitTag only on complete initial exact 0-advisory GIT lookups and supports field paging (#107)', async () => {
     vi.restoreAllMocks();
-    osvApiModule.initOsvApiService({ maxQueryPages: 1 });
+    osvApiModule.initOsvApiService({ maxQueryPages: 2 });
     depsDevModule.initDepsDevService();
     let depsCalls = 0;
     const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit) => {
@@ -2087,5 +2088,247 @@ describe('osvQueryPackage RUSTSEC informational advisories (#70)', () => {
     });
     expect(advReply.structuredContent).not.toHaveProperty('queryMeta');
     expect(advReply.structuredContent).not.toHaveProperty('unverifiedGitTag');
+  });
+
+  it('extracts fixedVersions and affected-level severity from package-less GIT advisories while isolating packaged and sibling repos (#109)', async () => {
+    vi.restoreAllMocks();
+    osvApiModule.initOsvApiService();
+    depsDevModule.initDepsDevService();
+
+    const curl0853 = loadOsvRecord('CURL-CVE-2024-0853');
+    const curl11053 = loadOsvRecord('CURL-CVE-2024-11053');
+    const curl2004 = loadOsvRecord('CURL-CVE-2024-2004');
+    const curlGitOnly = loadOsvRecord('CVE-2025-14524');
+    const pysecVllm = loadOsvRecord('PYSEC-2025-62');
+    const multiRepoReal = loadOsvRecord('CVE-2016-0718');
+    const curlAffectedSev: RawOsvVulnerability = {
+      id: 'CURL-AFFECTED-SEV-1',
+      summary: 'Package-less GIT advisory carrying affected-level CVSS only',
+      affected: [
+        {
+          severity: [{ type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N' }],
+          ranges: [
+            { type: 'SEMVER', events: [{ introduced: '8.5.0' }, { fixed: '8.6.0' }] },
+            {
+              type: 'GIT',
+              repo: 'https://github.com/curl/curl.git',
+              events: [{ introduced: '0' }],
+            },
+          ],
+        },
+        {
+          severity: [{ type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H' }],
+          ranges: [
+            { type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '9.9.9' }] },
+            {
+              type: 'GIT',
+              repo: 'https://github.com/curl/curl-other.git',
+              events: [{ introduced: '0' }],
+            },
+          ],
+        },
+      ],
+    };
+    const multiRepoScoped: RawOsvVulnerability = {
+      id: 'CVE-2016-0718-SCOPED',
+      summary: 'Multi-repo package-less GIT advisory with per-repo fixes and severity',
+      affected: [
+        {
+          severity: [{ type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N' }],
+          ranges: [
+            { type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '2.2.0' }] },
+            {
+              type: 'GIT',
+              repo: 'https://github.com/libexpat/libexpat',
+              events: [{ introduced: '0' }],
+            },
+          ],
+        },
+        {
+          severity: [{ type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:N/I:L/A:N' }],
+          ranges: [
+            { type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '3.5.2' }] },
+            {
+              type: 'GIT',
+              repo: 'https://github.com/python/cpython',
+              events: [{ introduced: '0' }],
+            },
+          ],
+        },
+      ],
+    };
+
+    const byId = new Map<string, RawOsvVulnerability>(
+      [
+        curl0853,
+        curl11053,
+        curl2004,
+        curlGitOnly,
+        curlAffectedSev,
+        pysecVllm,
+        multiRepoReal,
+        multiRepoScoped,
+      ].map((r) => [r.id, r]),
+    );
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+        if (parsed.pathname.startsWith('/v1/vulns/')) {
+          const id = decodeURIComponent(parsed.pathname.slice('/v1/vulns/'.length));
+          return Response.json(byId.get(id) ?? {});
+        }
+        const body = JSON.parse(String(init?.body)) as {
+          package: { name?: string; ecosystem?: string };
+        };
+        if (
+          body.package.ecosystem === 'GIT' &&
+          body.package.name === 'https://github.com/curl/curl'
+        ) {
+          return Response.json({
+            vulns: [curl0853, curl11053, curl2004, curlGitOnly, curlAffectedSev],
+          });
+        }
+        if (
+          body.package.ecosystem === 'GIT' &&
+          body.package.name === 'https://github.com/python/cpython'
+        ) {
+          return Response.json({ vulns: [pysecVllm, multiRepoReal, multiRepoScoped] });
+        }
+        if (
+          body.package.ecosystem === 'GIT' &&
+          body.package.name === 'https://github.com/libexpat/libexpat'
+        ) {
+          return Response.json({ vulns: [multiRepoReal, multiRepoScoped] });
+        }
+        return Response.json({});
+      }),
+    );
+
+    // 1. Both GIT tuple and pkg:github populate CURL-* fixedVersions, keep GIT-only empty, and derive affected-level severity
+    for (const input of [
+      { name: 'https://github.com/curl/curl', ecosystem: 'GIT', version: '8.5.0' },
+      { purl: 'pkg:github/curl/curl@8.5.0' },
+    ] as const) {
+      const reply = await runToolContract(osvQueryPackage, input);
+      expect(reply.isError).not.toBe(true);
+      const out = osvQueryPackage.output.parse(reply.structuredContent);
+      expect(out.vulns).toMatchObject([
+        { id: 'CURL-CVE-2024-0853', fixedVersions: ['8.6.0'] },
+        { id: 'CURL-CVE-2024-11053', fixedVersions: ['8.11.1'] },
+        { id: 'CURL-CVE-2024-2004', fixedVersions: ['8.7.0'] },
+        { id: 'CVE-2025-14524', fixedVersions: [] },
+        {
+          id: 'CURL-AFFECTED-SEV-1',
+          fixedVersions: ['8.6.0'],
+          severityLabel: 'HIGH',
+          severitySource: {
+            type: 'CVSS_V3',
+            score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N',
+            computedScore: 7.5,
+          },
+        },
+      ]);
+      const text = contentText(reply);
+      expect(text).toContain('**Fix:** Fixed in 8.6.0\n');
+      expect(text).toContain('**Fix:** Fixed in 8.11.1\n');
+      expect(text).toContain('**Fix:** Fixed in 8.7.0\n');
+      expect(text).toContain('No fixed version listed for this package');
+      expect(text).toContain('**Severity:** HIGH (from CVSS_V3');
+      expect(text).not.toContain('CRITICAL');
+
+      // page.advisoryId keeps package-less GIT fixedVersions and affected-level severity on both surfaces
+      const fixPage = await runToolContract(osvQueryPackage, {
+        ...input,
+        page: { advisoryId: 'CURL-CVE-2024-0853', path: '/fixedVersions' },
+      });
+      expect(fixPage.structuredContent).toMatchObject({
+        page: { entries: [{ key: '0', value: '8.6.0' }] },
+      });
+      expect(contentText(fixPage)).toContain('8.6.0');
+
+      const sevPage = await runToolContract(osvQueryPackage, {
+        ...input,
+        page: { advisoryId: 'CURL-AFFECTED-SEV-1', path: '/severityLabel' },
+      });
+      expect(sevPage.structuredContent).toMatchObject({
+        page: { type: 'string', text: 'HIGH', nextOffset: null },
+      });
+      expect(contentText(sevPage)).toContain('HIGH');
+
+      const sevSourcePage = await runToolContract(osvQueryPackage, {
+        ...input,
+        page: { advisoryId: 'CURL-AFFECTED-SEV-1', path: '/severitySource' },
+      });
+      expect(sevSourcePage.structuredContent).toMatchObject({
+        page: {
+          type: 'object',
+          entries: [
+            { key: 'type', value: 'CVSS_V3' },
+            { key: 'score', value: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N' },
+            { key: 'computedScore', value: 7.5 },
+          ],
+        },
+      });
+      expect(contentText(sevSourcePage)).toContain('CVSS_V3');
+    }
+
+    // 1b. all_versions: true on pkg:github retains package-less GIT fixedVersions
+    const curlWide = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:github/curl/curl',
+      all_versions: true,
+    });
+    expect(osvQueryPackage.output.parse(curlWide.structuredContent).vulns?.[0]).toMatchObject({
+      id: 'CURL-CVE-2024-0853',
+      fixedVersions: ['8.6.0'],
+    });
+    expect(contentText(curlWide)).toContain('**Fix:** Fixed in 8.6.0\n');
+
+    // 2. Packaged PyPI entry (PYSEC-2025-62 vllm) never leaks ECOSYSTEM fix onto cpython GIT query; multi-repo entries stay isolated
+    const cpythonReply = await runToolContract(osvQueryPackage, {
+      name: 'https://github.com/python/cpython',
+      ecosystem: 'GIT',
+      version: '3.12.0',
+    });
+    const cpythonOut = osvQueryPackage.output.parse(cpythonReply.structuredContent);
+    expect(cpythonOut.vulns).toMatchObject([
+      { id: 'PYSEC-2025-62', fixedVersions: [] },
+      { id: 'CVE-2016-0718', fixedVersions: [] },
+      {
+        id: 'CVE-2016-0718-SCOPED',
+        fixedVersions: ['3.5.2'],
+        severityLabel: 'MODERATE',
+        severitySource: {
+          type: 'CVSS_V3',
+          score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:N/I:L/A:N',
+          computedScore: 4.3,
+        },
+      },
+    ]);
+    expect(contentText(cpythonReply)).not.toContain('Fixed in 0.7.2');
+    expect(contentText(cpythonReply)).not.toContain('Fixed in 2.2.0');
+    expect(contentText(cpythonReply)).toContain('Fixed in 3.5.2');
+
+    const expatReply = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:github/libexpat/libexpat@2.1.0',
+    });
+    const expatOut = osvQueryPackage.output.parse(expatReply.structuredContent);
+    expect(expatOut.vulns).toMatchObject([
+      { id: 'CVE-2016-0718', fixedVersions: [] },
+      {
+        id: 'CVE-2016-0718-SCOPED',
+        fixedVersions: ['2.2.0'],
+        severityLabel: 'HIGH',
+        severitySource: {
+          type: 'CVSS_V3',
+          score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N',
+          computedScore: 7.5,
+        },
+      },
+    ]);
+    expect(contentText(expatReply)).toContain('Fixed in 2.2.0');
+    expect(contentText(expatReply)).not.toContain('Fixed in 3.5.2');
   });
 });

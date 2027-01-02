@@ -992,13 +992,16 @@ describe('Go #subpath deps.dev release checks (#102)', () => {
       '/v3/systems/GO/packages/github.com%2Fdocker%2Fdocker/versions/v24.0.7%2Bincompatible',
       '/v3/systems/GO/packages/github.com%2Fgin-gonic%2Fgin/versions/v99.99.99',
     ]);
-    expect(osvBodies[0]).toEqual({
-      package: { purl: 'pkg:golang/github.com/gin-gonic/gin@v1.9.1#binding' },
-    });
-    expect(osvBodies[1]).toEqual({
-      package: { purl: 'pkg:golang/github.com/gin-gonic/gin#binding/json' },
-      version: 'v1.9.1',
-    });
+    expect(osvBodies.slice(0, 4)).toEqual([
+      { package: { name: 'github.com/gin-gonic/gin', ecosystem: 'Go' }, version: 'v1.9.1' },
+      { package: { name: 'github.com/gin-gonic/gin/binding', ecosystem: 'Go' }, version: 'v1.9.1' },
+      { package: { name: 'github.com/gin-gonic/gin', ecosystem: 'Go' }, version: 'v1.9.1' },
+      {
+        package: { name: 'github.com/gin-gonic/gin/binding/json', ecosystem: 'Go' },
+        version: 'v1.9.1',
+      },
+    ]);
+    expect(osvBodies).toHaveLength(14);
   });
 
   it('skips deps.dev completely for Go stdlib and toolchain #subpath PURLs', async () => {
@@ -1033,13 +1036,20 @@ describe('Go #subpath deps.dev release checks (#102)', () => {
     let versionBatchCalls = 0;
     let getCalls = 0;
     let submittedKeys: Array<{ system: string; name: string; version: string }> = [];
+    let initialOsvQueries: Array<{
+      package: { name?: string; ecosystem?: string };
+      version?: string;
+    }> = [];
 
     vi.stubGlobal(
       'fetch',
       vi.fn(async (url: string | URL, init?: RequestInit) => {
         const parsed = new URL(String(url));
         if (parsed.hostname === 'api.osv.dev' && parsed.pathname === '/v1/querybatch') {
-          const { queries } = JSON.parse(String(init?.body)) as { queries: unknown[] };
+          const { queries } = JSON.parse(String(init?.body)) as {
+            queries: typeof initialOsvQueries;
+          };
+          if (initialOsvQueries.length === 0) initialOsvQueries = queries;
           return Response.json({ results: queries.map(() => ({})) });
         }
         if (parsed.hostname === 'api.deps.dev' && parsed.pathname === '/v3alpha/versionbatch') {
@@ -1074,6 +1084,15 @@ describe('Go #subpath deps.dev release checks (#102)', () => {
     expect(reply.isError).not.toBe(true);
     expect(versionBatchCalls).toBe(1);
     expect(getCalls).toBe(0);
+    expect(initialOsvQueries).toEqual([
+      { package: { name: 'github.com/gin-gonic/gin', ecosystem: 'Go' }, version: 'v1.9.1' },
+      { package: { name: 'github.com/gin-gonic/gin/binding', ecosystem: 'Go' }, version: 'v1.9.1' },
+      { package: { name: 'github.com/gin-gonic/gin', ecosystem: 'Go' }, version: 'v1.9.1' },
+      { package: { name: 'github.com/gin-gonic/gin/render', ecosystem: 'Go' }, version: 'v1.9.1' },
+      { package: { name: 'github.com/gin-gonic/gin', ecosystem: 'Go' }, version: 'v1.9.1' },
+      { package: { name: 'stdlib', ecosystem: 'Go' }, version: '1.99.0' },
+      { package: { name: 'stdlib/net/http', ecosystem: 'Go' }, version: '1.99.0' },
+    ]);
     expect(submittedKeys).toEqual([
       { system: 'GO', name: 'github.com/gin-gonic/gin', version: 'v1.9.1' },
     ]);
@@ -1150,6 +1169,121 @@ describe('Go #subpath deps.dev release checks (#102)', () => {
     });
     expect(reply.structuredContent).not.toHaveProperty('release');
     expect(depsCalls).toEqual([]);
+  });
+
+  it('runs deps.dev only when both Go #subpath targets return zero advisories in package and batch lookups (#108)', async () => {
+    const ginFixture = loadDepsDevFixture('get-go-gin-v1.9.1.json');
+    const ginModuleAdv = loadOsvRecord('GO-2021-0052');
+    const chiSubpathAdv = loadOsvRecord('GHSA-9g5q-2w5x-hmxf');
+    const depsBatchKeys: Array<{ system: string; name: string; version: string }> = [];
+    const depsGetPaths: string[] = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+        if (parsed.hostname === 'api.deps.dev' && parsed.pathname === '/v3alpha/versionbatch') {
+          const { requests } = JSON.parse(String(init?.body)) as {
+            requests: Array<{ versionKey: { system: string; name: string; version: string } }>;
+          };
+          depsBatchKeys.push(...requests.map((r) => r.versionKey));
+          return Response.json({
+            responses: requests.map((request) => ({
+              request,
+              version:
+                request.versionKey.name === 'github.com/gin-gonic/gin' &&
+                request.versionKey.version === 'v1.9.1'
+                  ? ginFixture
+                  : null,
+            })),
+            nextPageToken: '',
+          });
+        }
+        if (parsed.hostname === 'api.deps.dev') {
+          depsGetPaths.push(parsed.pathname);
+          return Response.json(ginFixture);
+        }
+        if (parsed.pathname === '/v1/vulns/GO-2021-0052') return Response.json(ginModuleAdv);
+        if (parsed.pathname === '/v1/vulns/GHSA-9g5q-2w5x-hmxf') {
+          return Response.json(chiSubpathAdv);
+        }
+        if (parsed.pathname === '/v1/querybatch') {
+          const { queries } = JSON.parse(String(init?.body)) as {
+            queries: Array<{ package: { name?: string }; version?: string }>;
+          };
+          return Response.json({
+            results: queries.map((q) => {
+              if (q.package.name === 'github.com/gin-gonic/gin' && q.version === 'v1.7.0') {
+                return { vulns: [{ id: 'GO-2021-0052' }] };
+              }
+              if (
+                q.package.name === 'github.com/go-chi/chi/v5/middleware' &&
+                q.version === 'v5.1.0'
+              ) {
+                return { vulns: [{ id: 'GHSA-9g5q-2w5x-hmxf' }] };
+              }
+              return {};
+            }),
+          });
+        }
+        const body = JSON.parse(String(init?.body)) as {
+          package: { name?: string };
+          version?: string;
+        };
+        if (body.package.name === 'github.com/gin-gonic/gin' && body.version === 'v1.7.0') {
+          return Response.json({ vulns: [ginModuleAdv] });
+        }
+        return Response.json({});
+      }),
+    );
+
+    // Module-only advisory skips deps.dev and never reads clean
+    const pkgReply = await runToolContract(osvQueryPackage, {
+      purl: 'pkg:golang/github.com/gin-gonic/gin@v1.7.0#binding',
+    });
+    expect(pkgReply.isError).not.toBe(true);
+    expect(pkgReply.structuredContent).toMatchObject({
+      vulns: [{ id: 'GO-2021-0052', fixedVersions: ['1.7.7'] }],
+      queryMeta: { package: 'github.com/gin-gonic/gin/binding', vulnCount: 1 },
+    });
+    expect(pkgReply.structuredContent).not.toHaveProperty('release');
+    expect(contentText(pkgReply)).toContain('GO-2021-0052');
+    expect(contentText(pkgReply)).not.toContain('No known vulnerabilities');
+    expect(depsGetPaths).toEqual([]);
+
+    // Batch: deps.dev runs only for rows where both targets return 0 (still skipping stdlib)
+    const batchReply = await runToolContract(osvQueryBatch, {
+      packages: [
+        { purl: 'pkg:golang/github.com/gin-gonic/gin@v1.7.0#binding' },
+        { purl: 'pkg:golang/github.com/go-chi/chi/v5@v5.1.0#middleware' },
+        { purl: 'pkg:golang/github.com/gin-gonic/gin@v1.9.1#binding' },
+        { purl: 'pkg:golang/stdlib@1.99.0#net/http' },
+      ],
+    });
+    expect(batchReply.isError).not.toBe(true);
+    const out = osvQueryBatch.output.parse(batchReply.structuredContent);
+    expect(out.summary).toMatchObject({
+      totalPackages: 4,
+      vulnerableCount: 2,
+      cleanCount: 2,
+      vulnerableRows: [0, 1],
+    });
+    expect(out.results?.[0]).not.toHaveProperty('release');
+    expect(out.results?.[1]).not.toHaveProperty('release');
+    expect(out.results?.[2]).toMatchObject({
+      release: { status: 'found', publishedAt: '2023-06-01T02:26:20Z' },
+    });
+    expect(out.results?.[3]).not.toHaveProperty('release');
+    expect(depsBatchKeys).toEqual([
+      { system: 'GO', name: 'github.com/gin-gonic/gin', version: 'v1.9.1' },
+    ]);
+    expect(depsGetPaths).toEqual([]);
+    const text = contentText(batchReply);
+    expect(text).toContain('GO-2021-0052');
+    expect(text).toContain('GHSA-9g5q-2w5x-hmxf');
+    expect(text).toContain('`github.com/gin-gonic/gin/binding` @ `v1.9.1` (Go) — clean');
+    expect(text).toContain('`stdlib/net/http` @ `1.99.0` (Go) — clean');
   });
 });
 

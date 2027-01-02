@@ -10,12 +10,20 @@ import {
 } from '@/mcp-server/tools/definitions/osv-query-batch.tool.js';
 import { osvQueryCommit } from '@/mcp-server/tools/definitions/osv-query-commit.tool.js';
 import { osvQueryPackage } from '@/mcp-server/tools/definitions/osv-query-package.tool.js';
+import {
+  UNVERIFIED_GIT_TAG,
+  VERSION_ORDERING_UNAVAILABLE,
+} from '@/mcp-server/tools/inconclusive-result.js';
 import { initDepsDevService } from '@/services/deps-dev/deps-dev-service.js';
 import { initOsvApiService } from '@/services/osv-api/osv-api-service.js';
 import { packageBody, resolvePackage } from '@/services/osv-api/package-identifier.js';
 import { encodeQueryCursor, encodeSourceCursor } from '@/services/osv-api/query-cursor.js';
 import { contentText, scanMarkdown } from '../helpers/markdown.js';
-import { defaultCisaKevResponse, defaultDepsDevResponse } from '../helpers/osv-fixtures.js';
+import {
+  defaultCisaKevResponse,
+  defaultDepsDevResponse,
+  loadOsvRecord,
+} from '../helpers/osv-fixtures.js';
 
 const pkg = { name: 'Kernel', ecosystem: 'Linux', version: '5.10.0' };
 const commit = { commit: '2c85ebc57b3e1817b6ce1a6b703928e113a90442' };
@@ -703,5 +711,495 @@ describe('GIT multi-target continuations and advisory field paging (#106)', () =
       queryMeta: { package: im.name, vulnCount: 1 },
     });
     expect(contentText(resumed)).toContain('CVE-IM-1');
+  });
+});
+
+describe('Go #subpath multi-target continuations (#108)', () => {
+  const chiPurl = 'pkg:golang/github.com/go-chi/chi/v5@v5.1.0#middleware';
+  const chiGo = loadOsvRecord('GO-2026-5775');
+  const chiGhsa = loadOsvRecord('GHSA-9g5q-2w5x-hmxf');
+
+  it('emits and resumes a v2 cursor across Go module and subpath targets, rejects tampered cursors before I/O, and resumes legacy v1 cursors (#108)', async () => {
+    initOsvApiService({ maxQueryPages: 1 });
+    const sent: Array<Record<string, unknown>> = [];
+    const fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const parsed = new URL(String(url));
+      if (parsed.hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+      if (parsed.pathname === '/v1/vulns/GHSA-9g5q-2w5x-hmxf') return Response.json(chiGhsa);
+      if (parsed.pathname === '/v1/vulns/GO-2026-5775') return Response.json(chiGo);
+      const body = JSON.parse(String(init?.body)) as {
+        package?: { name?: string; purl?: string };
+        page_token?: string;
+      };
+      sent.push(body);
+      if (body.package?.name === 'github.com/go-chi/chi/v5') {
+        return Response.json({ vulns: [chiGo] });
+      }
+      if (body.package?.name === 'github.com/go-chi/chi/v5/middleware') {
+        return Response.json({ vulns: [chiGhsa] });
+      }
+      return Response.json({ vulns: [chiGhsa] });
+    });
+    vi.stubGlobal('fetch', fetch);
+
+    // 1. Truncated Go #subpath emits v2 nextCursor and resumes cleanly
+    const first = await runToolContract(osvQueryPackage, { purl: chiPurl });
+    const firstOut = osvQueryPackage.output.parse(first.structuredContent);
+    expect(firstOut).toMatchObject({
+      truncated: true,
+      nextCursor: expect.any(String),
+      vulns: [{ id: 'GO-2026-5775', fixedVersions: ['5.3.0'] }],
+      queryMeta: { package: 'github.com/go-chi/chi/v5/middleware', ecosystem: 'Go' },
+    });
+    expect(firstOut.queryMeta).not.toHaveProperty('sourceNames');
+    expect(firstOut.queryMeta).not.toHaveProperty('sourceResolutionUnavailable');
+    expect(JSON.parse(Buffer.from(firstOut.nextCursor!, 'base64url').toString())).toMatchObject({
+      version: 2,
+      sources: [
+        { name: 'github.com/go-chi/chi/v5', token: null },
+        { name: 'github.com/go-chi/chi/v5/middleware' },
+      ],
+    });
+    expect(contentText(first)).toContain(String(firstOut.nextCursor));
+
+    const second = await runToolContract(osvQueryPackage, {
+      purl: chiPurl,
+      cursor: firstOut.nextCursor,
+    });
+    const secondOut = osvQueryPackage.output.parse(second.structuredContent);
+    expect(secondOut).toMatchObject({
+      truncated: false,
+      vulns: [{ id: 'GHSA-9g5q-2w5x-hmxf', fixedVersions: ['5.3.0'] }],
+      queryMeta: { package: 'github.com/go-chi/chi/v5/middleware' },
+    });
+    expect(contentText(second)).toContain('GHSA-9g5q-2w5x-hmxf');
+
+    // 2. page.advisoryId accepts valid v2 cursor
+    const field = await runToolContract(osvQueryPackage, {
+      purl: chiPurl,
+      cursor: firstOut.nextCursor,
+      page: { advisoryId: 'GO-2026-5775', path: '/fixedVersions' },
+    });
+    expect(field.structuredContent).toMatchObject({
+      page: { entries: [{ key: '0', value: '5.3.0' }] },
+    });
+
+    // 3. Tampered target names, swapped target order, and sourceResolutionUnavailable: true fail invalid_cursor before I/O
+    const callsBeforeTamper = fetch.mock.calls.length;
+    const body = packageBody(resolvePackage({ purl: chiPurl }));
+    const tamperedCursors = [
+      encodeSourceCursor(body, [
+        { name: 'github.com/go-chi/chi/v5/middleware', token: null },
+        { name: 'github.com/go-chi/chi/v5' },
+      ]),
+      encodeSourceCursor(body, [
+        { name: 'github.com/other/mod', token: null },
+        { name: 'github.com/go-chi/chi/v5/middleware' },
+      ]),
+      encodeSourceCursor(
+        body,
+        [
+          { name: 'github.com/go-chi/chi/v5', token: null },
+          { name: 'github.com/go-chi/chi/v5/middleware' },
+        ],
+        true,
+      ),
+    ];
+    for (const tampered of tamperedCursors) {
+      for (const page of [undefined, { advisoryId: 'GO-2026-5775', path: '/fixedVersions' }]) {
+        const rejected = await runToolContract(osvQueryPackage, {
+          purl: chiPurl,
+          cursor: tampered,
+          page,
+        });
+        expect(rejected.isError).toBe(true);
+        expect(rejected.structuredContent).toMatchObject({
+          error: { data: { reason: 'invalid_cursor' } },
+        });
+        expect(contentText(rejected)).toContain('invalid_cursor');
+      }
+    }
+    expect(fetch.mock.calls.length).toBe(callsBeforeTamper);
+
+    // 4. Legacy v1 cursor resumes on the single-target native PURL path
+    sent.length = 0;
+    const legacyV1 = encodeQueryCursor(body, 'legacy-go-token');
+    const legacyResumed = await runToolContract(osvQueryPackage, {
+      purl: chiPurl,
+      cursor: legacyV1,
+    });
+    expect(legacyResumed.isError).not.toBe(true);
+    expect(legacyResumed.structuredContent).toMatchObject({
+      truncated: false,
+      vulns: [{ id: 'GHSA-9g5q-2w5x-hmxf', fixedVersions: ['5.3.0'] }],
+    });
+    expect(contentText(legacyResumed)).toContain('GHSA-9g5q-2w5x-hmxf');
+    expect(sent).toEqual([{ package: { purl: chiPurl }, page_token: 'legacy-go-token' }]);
+  });
+
+  it('keeps bare Go tuples and empty-subpath Go PURLs on single-target v1 cursors (#108)', async () => {
+    initOsvApiService({ maxQueryPages: 1 });
+    const fetch = vi.fn(async () => Response.json({ next_page_token: 'p2' }));
+    vi.stubGlobal('fetch', fetch);
+
+    for (const input of [
+      { name: 'github.com/go-chi/chi/v5/middleware', ecosystem: 'Go', version: 'v5.1.0' },
+      { purl: 'pkg:golang/github.com/gin-gonic/gin@v1.7.0#' },
+      { purl: 'pkg:golang/github.com/gin-gonic/gin@v1.7.0#/' },
+    ]) {
+      const reply = await runToolContract(osvQueryPackage, input);
+      const out = osvQueryPackage.output.parse(reply.structuredContent);
+      expect(out.truncated).toBe(true);
+      expect(JSON.parse(Buffer.from(out.nextCursor!, 'base64url').toString())).toMatchObject({
+        version: 1,
+        token: 'p2',
+      });
+
+      // Single-target Go lookup rejects a v2 cursor before I/O
+      const callsBefore = fetch.mock.calls.length;
+      const v2 = encodeSourceCursor(packageBody(resolvePackage(input)), [
+        { name: 'github.com/gin-gonic/gin', token: null },
+      ]);
+      const rejected = await runToolContract(osvQueryPackage, { ...input, cursor: v2 });
+      expect(rejected.isError).toBe(true);
+      expect(rejected.structuredContent).toMatchObject({
+        error: { data: { reason: 'invalid_cursor' } },
+      });
+      expect(fetch.mock.calls.length).toBe(callsBefore);
+    }
+  });
+});
+
+describe('pkg:github multi-ecosystem continuations (#112)', () => {
+  const dlAdv = loadOsvRecord('GHSA-cxww-7g56-2vh6');
+  const tjGit = loadOsvRecord('CVE-2025-30066');
+  const tjGha = loadOsvRecord('GHSA-mrrh-fwg8-r2c3');
+
+  it('omits versionOrderingUnavailable when GIT truncates before GitHub Actions runs, and sets it on resume (#112)', async () => {
+    initOsvApiService({ maxQueryPages: 1 });
+    const fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const parsed = new URL(String(url));
+      if (parsed.hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+      if (parsed.pathname === '/v1/querybatch') {
+        return Response.json({ results: [{}] });
+      }
+      const body = JSON.parse(String(init?.body)) as {
+        package?: { name?: string; ecosystem?: string };
+      };
+      if (
+        body.package?.ecosystem === 'GitHub Actions' &&
+        body.package?.name === 'actions/download-artifact'
+      ) {
+        return Response.json({ vulns: [dlAdv] });
+      }
+      return Response.json({});
+    });
+    vi.stubGlobal('fetch', fetch);
+
+    const purl = 'pkg:github/actions/download-artifact@v4';
+    // 1. Package call: GIT target finishes 0 vulns on page 1, budget exhausted before GHA runs -> neither flag set
+    const first = await runToolContract(osvQueryPackage, { purl });
+    const firstOut = osvQueryPackage.output.parse(first.structuredContent);
+    expect(firstOut).toMatchObject({
+      truncated: true,
+      nextCursor: expect.any(String),
+      vulns: [],
+    });
+    expect(firstOut.queryMeta).not.toHaveProperty('versionOrderingUnavailable');
+    expect(firstOut.queryMeta).not.toHaveProperty('unverifiedGitTag');
+    expect(firstOut.queryMeta).not.toHaveProperty('sourceNames');
+    expect(contentText(first)).not.toContain(VERSION_ORDERING_UNAVAILABLE);
+    expect(contentText(first)).not.toContain(UNVERIFIED_GIT_TAG);
+
+    // 2. Resume runs GitHub Actions target and evaluates @v4 locally -> sets versionOrderingUnavailable
+    const resumed = await runToolContract(osvQueryPackage, { purl, cursor: firstOut.nextCursor });
+    const resumedOut = osvQueryPackage.output.parse(resumed.structuredContent);
+    expect(resumedOut).toMatchObject({
+      truncated: false,
+      continuationExhausted: true,
+      vulns: [],
+      queryMeta: { versionOrderingUnavailable: true },
+    });
+    expect(resumedOut.queryMeta).not.toHaveProperty('unverifiedGitTag');
+    expect(contentText(resumed)).toContain(VERSION_ORDERING_UNAVAILABLE);
+
+    // 3. Batch truncation with maxQueryPages: 1 likewise omits versionOrderingUnavailable until resumed
+    const batch = await runToolContract(osvQueryBatch, { packages: [{ purl }] });
+    const batchOut = osvQueryBatch.output.parse(batch.structuredContent);
+    expect(batchOut.results?.[0]).toMatchObject({
+      truncated: true,
+      nextCursor: expect.any(String),
+      vulnerable: false,
+    });
+    expect(batchOut.results?.[0]).not.toHaveProperty('versionOrderingUnavailable');
+    expect(batchOut.results?.[0]).not.toHaveProperty('unverifiedGitTag');
+    expect(batchOut.summary).not.toHaveProperty('versionOrderingUnavailableRowRanges');
+
+    const batchResumed = await runToolContract(osvQueryPackage, {
+      purl,
+      cursor: batchOut.results?.[0]?.nextCursor,
+    });
+    expect(osvQueryPackage.output.parse(batchResumed.structuredContent)).toMatchObject({
+      truncated: false,
+      continuationExhausted: true,
+      queryMeta: { versionOrderingUnavailable: true },
+    });
+    expect(contentText(batchResumed)).toContain(VERSION_ORDERING_UNAVAILABLE);
+  });
+
+  it('resumes pkg:github v2 cursor across GIT and GitHub Actions, rejects tampered cursors, and resumes v1 legacy cursors (#112)', async () => {
+    initOsvApiService({ maxQueryPages: 1 });
+    const sent: Array<Record<string, unknown>> = [];
+    const fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const parsed = new URL(String(url));
+      if (parsed.hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+      if (parsed.pathname === '/v1/vulns/GHSA-mrrh-fwg8-r2c3') return Response.json(tjGha);
+      const body = JSON.parse(String(init?.body)) as {
+        package?: { name?: string; ecosystem?: string };
+      };
+      sent.push(body);
+      if (body.package?.ecosystem === 'GitHub Actions') {
+        return Response.json({ vulns: [tjGha] });
+      }
+      return Response.json({ vulns: [tjGit] });
+    });
+    vi.stubGlobal('fetch', fetch);
+
+    const purl = 'pkg:github/tj-actions/changed-files@45.0.7';
+    const first = await runToolContract(osvQueryPackage, { purl });
+    const firstOut = osvQueryPackage.output.parse(first.structuredContent);
+    expect(firstOut).toMatchObject({
+      truncated: true,
+      nextCursor: expect.any(String),
+      vulns: [{ id: 'CVE-2025-30066' }],
+    });
+
+    const second = await runToolContract(osvQueryPackage, { purl, cursor: firstOut.nextCursor });
+    const secondOut = osvQueryPackage.output.parse(second.structuredContent);
+    expect(secondOut).toMatchObject({
+      truncated: false,
+      vulns: [{ id: 'GHSA-mrrh-fwg8-r2c3', fixedVersions: ['46.0.1'] }],
+    });
+    expect(contentText(second)).toContain('GHSA-mrrh-fwg8-r2c3');
+    expect(contentText(second)).toContain('Fixed in 46.0.1');
+
+    // page.advisoryId with v2 cursor scopes fixes across the GitHub Actions target
+    const field = await runToolContract(osvQueryPackage, {
+      purl,
+      cursor: firstOut.nextCursor,
+      page: { advisoryId: 'GHSA-mrrh-fwg8-r2c3', path: '/fixedVersions' },
+    });
+    expect(field.structuredContent).toMatchObject({
+      page: { entries: [{ key: '0', value: '46.0.1' }] },
+    });
+    expect(contentText(field)).toContain('46.0.1');
+
+    // Tampered target name or sourceResolutionUnavailable: true fails before I/O
+    const callsBefore = fetch.mock.calls.length;
+    const body = packageBody(resolvePackage({ purl }));
+    for (const tampered of [
+      encodeSourceCursor(body, [
+        { name: 'https://github.com/tj-actions/changed-files', token: null },
+        { name: 'other/action' },
+      ]),
+      encodeSourceCursor(
+        body,
+        [
+          { name: 'https://github.com/tj-actions/changed-files', token: null },
+          { name: 'tj-actions/changed-files' },
+        ],
+        true,
+      ),
+    ]) {
+      const rejected = await runToolContract(osvQueryPackage, { purl, cursor: tampered });
+      expect(rejected.isError).toBe(true);
+      expect(rejected.structuredContent).toMatchObject({
+        error: { data: { reason: 'invalid_cursor' } },
+      });
+    }
+    expect(fetch.mock.calls.length).toBe(callsBefore);
+
+    // Legacy v1 cursor resumes on single-target GIT path
+    sent.length = 0;
+    const v1 = encodeQueryCursor(body, 'legacy-git-token');
+    const v1Reply = await runToolContract(osvQueryPackage, { purl, cursor: v1 });
+    expect(v1Reply.isError).not.toBe(true);
+    expect(v1Reply.structuredContent).toMatchObject({
+      truncated: false,
+      vulns: [{ id: 'CVE-2025-30066' }],
+    });
+    expect(sent).toEqual([
+      {
+        package: { name: 'https://github.com/tj-actions/changed-files', ecosystem: 'GIT' },
+        version: '45.0.7',
+        page_token: 'legacy-git-token',
+      },
+    ]);
+  });
+
+  it('keeps plain lowercase GIT tuples on v1 cursors and rejects v2 cursors before I/O (#112)', async () => {
+    initOsvApiService({ maxQueryPages: 1 });
+    const fetch = vi.fn(async () => Response.json({ next_page_token: 'p2' }));
+    vi.stubGlobal('fetch', fetch);
+
+    const plainGit = {
+      name: 'https://github.com/actions/download-artifact',
+      ecosystem: 'GIT',
+      version: 'v4.1.0',
+    };
+    const reply = await runToolContract(osvQueryPackage, plainGit);
+    const out = osvQueryPackage.output.parse(reply.structuredContent);
+    expect(out.truncated).toBe(true);
+    expect(JSON.parse(Buffer.from(out.nextCursor!, 'base64url').toString())).toMatchObject({
+      version: 1,
+      token: 'p2',
+    });
+
+    const callsBefore = fetch.mock.calls.length;
+    const v2 = encodeSourceCursor(packageBody(resolvePackage(plainGit)), [
+      { name: plainGit.name, token: null },
+      { name: 'actions/download-artifact' },
+    ]);
+    const rejected = await runToolContract(osvQueryPackage, { ...plainGit, cursor: v2 });
+    expect(rejected.isError).toBe(true);
+    expect(rejected.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_cursor' } },
+    });
+    expect(fetch.mock.calls.length).toBe(callsBefore);
+  });
+});
+
+describe('Ubuntu:Pro combined base-release continuations (#111)', () => {
+  const proInput = {
+    name: 'openssh-server',
+    ecosystem: 'Ubuntu:Pro:22.04:LTS',
+    version: '1:8.9p1-3ubuntu0.6',
+  };
+  const baseAdv = loadOsvRecord('USN-6859-1');
+  const proAdv = {
+    id: 'USN-6859-PRO',
+    summary: 'Ubuntu Pro ESM openssh update',
+    affected: [
+      {
+        package: { name: 'openssh', ecosystem: 'Ubuntu:Pro:22.04:LTS' },
+        ranges: [
+          {
+            type: 'ECOSYSTEM',
+            events: [{ introduced: '0' }, { fixed: '1:8.9p1-3ubuntu0.11+esm1' }],
+          },
+        ],
+      },
+    ],
+  };
+
+  it('rejects pre-fix plain Ubuntu:Pro cursors before I/O with restart guidance, resumes wireEcosystem v2 cursors cleanly, and rejects cross-replay onto Ubuntu:20.04 (#111)', async () => {
+    initOsvApiService({ maxQueryPages: 1 });
+    const sent: Array<{ package?: { name?: string; ecosystem?: string }; page_token?: string }> =
+      [];
+    const fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const parsed = new URL(String(url));
+      if (parsed.hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+      if (parsed.pathname === '/v1experimental/ubuntu/binary-to-source') {
+        return Response.json({ results: [{ source_names: ['openssh'] }] });
+      }
+      if (parsed.pathname === '/v1/vulns/USN-6859-1') return Response.json(baseAdv);
+      const body = JSON.parse(String(init?.body)) as (typeof sent)[number];
+      sent.push(body);
+      if (body.page_token === 'p2') {
+        return Response.json({ vulns: [proAdv] });
+      }
+      return Response.json({ vulns: [baseAdv], next_page_token: 'p2' });
+    });
+    vi.stubGlobal('fetch', fetch);
+
+    // 1. Pre-fix plain Ubuntu:Pro v2 cursor (no wireEcosystem) and v1 cursor fail before I/O with restart guidance
+    const resolvedPro = resolvePackage(proInput);
+    const proBody = packageBody(resolvedPro);
+    const preFixV2 = encodeSourceCursor(proBody, [{ name: 'openssh', token: 'p2' }]);
+    const preFixV1 = encodeQueryCursor(proBody, 'p2');
+    const expectedMsg = 'This Ubuntu Pro cursor predates combined base-release lookup.';
+    const expectedHint =
+      'Omit cursor and repeat the original Ubuntu Pro query to start over with combined Pro and base-release results.';
+
+    for (const staleCursor of [preFixV2, preFixV1]) {
+      for (const page of [undefined, { advisoryId: 'USN-6859-1', path: '/fixedVersions' }]) {
+        const rejected = await runToolContract(osvQueryPackage, {
+          ...proInput,
+          cursor: staleCursor,
+          page,
+        });
+        expect(rejected.isError).toBe(true);
+        expect(rejected.structuredContent).toMatchObject({
+          error: {
+            message: expectedMsg,
+            data: { reason: 'invalid_cursor', recovery: { hint: expectedHint } },
+          },
+        });
+        const text = contentText(rejected);
+        expect(text).toContain(expectedMsg);
+        expect(text).toContain(expectedHint);
+      }
+    }
+    expect(fetch).not.toHaveBeenCalled();
+
+    // 2. Initial Ubuntu:Pro query emits v2 cursor with wireEcosystem: 'Ubuntu:22.04' and resumes cleanly
+    const first = await runToolContract(osvQueryPackage, proInput);
+    const firstOut = osvQueryPackage.output.parse(first.structuredContent);
+    expect(firstOut).toMatchObject({
+      truncated: true,
+      nextCursor: expect.any(String),
+      vulns: [{ id: 'USN-6859-1', fixedVersions: ['1:8.9p1-3ubuntu0.10'] }],
+      queryMeta: { ecosystem: 'Ubuntu:Pro:22.04:LTS', sourceNames: ['openssh'] },
+    });
+    expect(JSON.parse(Buffer.from(firstOut.nextCursor!, 'base64url').toString())).toMatchObject({
+      version: 2,
+      wireEcosystem: 'Ubuntu:22.04',
+      sources: [{ name: 'openssh', token: 'p2' }],
+    });
+    expect(contentText(first)).toContain('USN-6859-1');
+    expect(contentText(first)).toContain('Fixed in 1:8.9p1-3ubuntu0.10');
+
+    const resumed = await runToolContract(osvQueryPackage, {
+      ...proInput,
+      cursor: firstOut.nextCursor,
+    });
+    const resumedOut = osvQueryPackage.output.parse(resumed.structuredContent);
+    expect(resumedOut).toMatchObject({
+      truncated: false,
+      vulns: [{ id: 'USN-6859-PRO', fixedVersions: ['1:8.9p1-3ubuntu0.11+esm1'] }],
+      queryMeta: { ecosystem: 'Ubuntu:Pro:22.04:LTS', sourceNames: ['openssh'] },
+    });
+    expect(contentText(resumed)).toContain('USN-6859-PRO');
+    expect(contentText(resumed)).toContain('Fixed in 1:8.9p1-3ubuntu0.11+esm1');
+    expect(sent).toEqual([
+      {
+        package: { name: 'openssh', ecosystem: 'Ubuntu:22.04' },
+        version: '1:8.9p1-3ubuntu0.6',
+      },
+      {
+        package: { name: 'openssh', ecosystem: 'Ubuntu:22.04' },
+        version: '1:8.9p1-3ubuntu0.6',
+        page_token: 'p2',
+      },
+    ]);
+
+    // 3. Cross-replay of wireEcosystem cursor onto Ubuntu:20.04 or Ubuntu:22.04:LTS fails invalid_cursor before I/O
+    const callsBeforeReplay = fetch.mock.calls.length;
+    for (const targetEcosystem of ['Ubuntu:20.04', 'Ubuntu:22.04:LTS']) {
+      const replay = await runToolContract(osvQueryPackage, {
+        ...proInput,
+        ecosystem: targetEcosystem,
+        cursor: firstOut.nextCursor,
+      });
+      expect(replay.isError).toBe(true);
+      expect(replay.structuredContent).toMatchObject({
+        error: {
+          message: 'Invalid OSV continuation cursor.',
+          data: { reason: 'invalid_cursor' },
+        },
+      });
+      expect(contentText(replay)).toContain('Invalid OSV continuation cursor.');
+    }
+    expect(fetch.mock.calls.length).toBe(callsBeforeReplay);
   });
 });

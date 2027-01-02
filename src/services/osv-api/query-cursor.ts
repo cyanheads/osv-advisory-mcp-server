@@ -23,7 +23,10 @@ const SourceEnvelope = z.strictObject({
   query: z.string(),
   sourceResolutionUnavailable: z.literal(true).optional(),
   sources: z.array(SourceCheckpoint).min(1),
+  wireEcosystem: z.string().min(1).optional(),
 });
+
+const PackageCursorEnvelope = z.discriminatedUnion('version', [CursorEnvelope, SourceEnvelope]);
 
 /** Pending sources have no token yet, completed sources carry null. */
 export type SourceCheckpoint = z.infer<typeof SourceCheckpoint>;
@@ -31,11 +34,23 @@ export type SourceCheckpoint = z.infer<typeof SourceCheckpoint>;
 /** Package continuations distinguish the prior wire token from mapped source state. */
 export type PackageContinuation =
   | { version: 1; token: string }
-  | Pick<z.infer<typeof SourceEnvelope>, 'version' | 'sources' | 'sourceResolutionUnavailable'>;
+  | Pick<
+      z.infer<typeof SourceEnvelope>,
+      'version' | 'sources' | 'sourceResolutionUnavailable' | 'wireEcosystem'
+    >;
 
 /** Report a malformed, mismatched or upstream-rejected continuation. */
 export function invalidCursor() {
   return validationError('Invalid OSV continuation cursor.', { reason: 'invalid_cursor' });
+}
+
+function staleUbuntuProCursor() {
+  return validationError('This Ubuntu Pro cursor predates combined base-release lookup.', {
+    reason: 'invalid_cursor',
+    recovery: {
+      hint: 'Omit cursor and repeat the original Ubuntu Pro query to start over with combined Pro and base-release results.',
+    },
+  });
 }
 
 function queryIdentity(body: object): string {
@@ -56,11 +71,12 @@ export function decodeQueryCursor(body: object, cursor: string): string {
   return parsed.token;
 }
 
-/** Bind mapped source progress to the original package query. */
+/** Bind mapped source progress to the original package query and optional wire ecosystem. */
 export function encodeSourceCursor(
   body: object,
   sources: SourceCheckpoint[],
   sourceResolutionUnavailable?: true,
+  wireEcosystem?: string,
 ): string {
   return Buffer.from(
     JSON.stringify({
@@ -68,6 +84,7 @@ export function encodeSourceCursor(
       query: queryIdentity(body),
       sources,
       sourceResolutionUnavailable,
+      wireEcosystem,
     }),
   ).toString('base64url');
 }
@@ -77,6 +94,7 @@ export function decodePackageCursor(
   body: object,
   cursor: string,
   legacyUbuntuBody?: object,
+  expectedWireEcosystem?: string,
 ): PackageContinuation {
   const bytes = Buffer.from(cursor, 'base64url');
   if (bytes.toString('base64url') !== cursor) throw invalidCursor();
@@ -86,7 +104,7 @@ export function decodePackageCursor(
   } catch {
     throw invalidCursor();
   }
-  const parsed = z.discriminatedUnion('version', [CursorEnvelope, SourceEnvelope]).safeParse(value);
+  const parsed = PackageCursorEnvelope.safeParse(value);
   if (!parsed.success) throw invalidCursor();
   if (parsed.data.query !== queryIdentity(body)) {
     if (
@@ -103,14 +121,22 @@ export function decodePackageCursor(
     }
     throw invalidCursor();
   }
-  if (parsed.data.version === 2) {
-    const names = new Set(parsed.data.sources.map(({ name }) => name));
-    if (
-      names.size !== parsed.data.sources.length ||
-      parsed.data.sources.every(({ token }) => token === null)
-    ) {
-      throw invalidCursor();
+  if (parsed.data.version === 1) {
+    if (expectedWireEcosystem !== undefined) throw staleUbuntuProCursor();
+    return parsed.data;
+  }
+  const names = new Set(parsed.data.sources.map(({ name }) => name));
+  if (
+    names.size !== parsed.data.sources.length ||
+    parsed.data.sources.every(({ token }) => token === null)
+  ) {
+    throw invalidCursor();
+  }
+  if (parsed.data.wireEcosystem !== expectedWireEcosystem) {
+    if (expectedWireEcosystem !== undefined && parsed.data.wireEcosystem === undefined) {
+      throw staleUbuntuProCursor();
     }
+    throw invalidCursor();
   }
   return parsed.data;
 }

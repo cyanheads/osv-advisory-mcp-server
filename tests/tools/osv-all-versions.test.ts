@@ -122,29 +122,43 @@ it('maps binaries for exact early Ubuntu series and still resumes v1 cursors dir
 });
 
 it.each([
-  [{ name: 'libssl', ecosystem: 'Ubuntu:dapper' }, 'Ubuntu:6.06:LTS', 'Ubuntu:6.06'],
-  [{ purl: 'pkg:deb/ubuntu/libssl?distro=ubuntu-6.06' }, 'Ubuntu:6.06', 'Ubuntu:6.06'],
+  [
+    { name: 'libssl', ecosystem: 'Ubuntu:dapper' },
+    'Ubuntu:6.06:LTS',
+    'Ubuntu:6.06',
+    'Ubuntu:6.06:LTS',
+  ],
+  [
+    { purl: 'pkg:deb/ubuntu/libssl?distro=ubuntu-6.06' },
+    'Ubuntu:6.06',
+    'Ubuntu:6.06',
+    'Ubuntu:6.06',
+  ],
   [
     { name: 'libssl', ecosystem: 'Ubuntu:Pro:FIPS-updates:22.04:LTS' },
     'Ubuntu:Pro:FIPS-updates:22.04:LTS',
     'Ubuntu:22.04',
+    'Ubuntu:Pro:FIPS-updates:22.04:LTS',
   ],
   [
     { purl: 'pkg:deb/ubuntu/libssl?distro=Nvidia-BlueField%3A24.04%3ALTS' },
     'Ubuntu:Nvidia-BlueField:24.04:LTS',
     'Ubuntu:24.04',
+    'Ubuntu:Nvidia-BlueField:24.04:LTS',
   ],
   [
     { purl: 'pkg:deb/ubuntu/libssl?distro=esm-infra%2Fxenial' },
     'Ubuntu:Pro:16.04:LTS',
+    'Ubuntu:16.04',
     'Ubuntu:16.04',
   ],
   [
     { purl: 'pkg:deb/ubuntu/libssl?distro=fips-updates/jammy' },
     'Ubuntu:Pro:FIPS-updates:22.04:LTS',
     'Ubuntu:22.04',
+    'Ubuntu:Pro:FIPS-updates:22.04:LTS',
   ],
-] as const)('resumes Ubuntu sources for %j', async (input, ecosystem, release) => {
+] as const)('resumes Ubuntu sources for %j', async (input, ecosystem, release, wireEcosystem) => {
   const mapping = { results: [{ source_names: ['openssl'] }] };
   const fetch = vi
     .fn()
@@ -160,7 +174,7 @@ it.each([
   expect(last.text).toContain('OSV-last');
   expect(last.truncated).toBe(false);
   const map = { ecosystem: release, binary_names: ['libssl'] };
-  const query = { package: { name: 'openssl', ecosystem } };
+  const query = { package: { name: 'openssl', ecosystem: wireEcosystem } };
   expect(fetch.mock.calls.map(([, init]) => JSON.parse(init.body))).toEqual([
     map,
     query,
@@ -493,7 +507,7 @@ it('propagates unverifiedEcosystemSuffix for unpopulated Ubuntu variant-release 
   ]);
 });
 
-it('dispatches versionless pkg:github with all_versions: true as GIT and omits unverifiedGitTag (#107)', async () => {
+it('dispatches versionless pkg:github with all_versions: true across GIT and GitHub Actions and omits unverifiedGitTag (#107, #112)', async () => {
   initOsvApiService({ maxQueryPages: 10 });
   const fetch = vi.fn(async (_url: string | URL, _init?: RequestInit) => Response.json({}));
   vi.stubGlobal('fetch', fetch);
@@ -509,6 +523,7 @@ it('dispatches versionless pkg:github with all_versions: true as GIT and omits u
   expect(lower.queryMeta).not.toHaveProperty('unverifiedGitTag');
   expect(fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
     { package: { name: 'https://github.com/curl/curl', ecosystem: 'GIT' } },
+    { package: { name: 'curl/curl', ecosystem: 'GitHub Actions' } },
   ]);
 
   fetch.mockClear();
@@ -524,5 +539,175 @@ it('dispatches versionless pkg:github with all_versions: true as GIT and omits u
   expect(fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
     { package: { name: 'https://github.com/ImageMagick/ImageMagick', ecosystem: 'GIT' } },
     { package: { name: 'https://github.com/imagemagick/imagemagick', ecosystem: 'GIT' } },
+    { package: { name: 'ImageMagick/ImageMagick', ecosystem: 'GitHub Actions' } },
+    { package: { name: 'imagemagick/imagemagick', ecosystem: 'GitHub Actions' } },
   ]);
+});
+
+it('expands pkg:golang/ #subpath PURLs with all_versions: true across module and subpath, deduplicates by ID, and omits sourceNames (#108)', async () => {
+  initOsvApiService({ maxQueryPages: 10 });
+  const gin1 = loadOsvRecord('GO-2021-0052');
+  const gin2 = loadOsvRecord('GO-2023-1737');
+  const stdlibHttp = loadOsvRecord('GO-2024-2687');
+  const osvBodies: unknown[] = [];
+
+  const fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
+    if (new URL(String(url)).hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+    const body = JSON.parse(String(init?.body));
+    osvBodies.push(body);
+    if (body.package.name === 'github.com/gin-gonic/gin') {
+      return Response.json({ vulns: [gin1, gin2] });
+    }
+    if (body.package.name === 'github.com/gin-gonic/gin/binding') {
+      return Response.json({ vulns: [gin1] });
+    }
+    if (body.package.name === 'stdlib') {
+      return Response.json({ vulns: [stdlibHttp] });
+    }
+    return Response.json({});
+  });
+  vi.stubGlobal('fetch', fetch);
+
+  const ginPurl = 'pkg:golang/github.com/gin-gonic/gin#binding';
+  const gin = await monitor({ purl: ginPurl });
+  expect(osvBodies).toEqual([
+    { package: { name: 'github.com/gin-gonic/gin', ecosystem: 'Go' } },
+    { package: { name: 'github.com/gin-gonic/gin/binding', ecosystem: 'Go' } },
+  ]);
+  expect(gin.queryMeta).toMatchObject({
+    package: 'github.com/gin-gonic/gin/binding',
+    ecosystem: 'Go',
+    version: null,
+    purl: ginPurl,
+    vulnCount: 2,
+  });
+  expect(gin.queryMeta).not.toHaveProperty('sourceNames');
+  expect(gin.queryMeta).not.toHaveProperty('sourceResolutionUnavailable');
+  expect(gin.queryMeta).not.toHaveProperty('releaseName');
+  expect(gin.vulns?.map((v) => ({ id: v.id, fixedVersions: v.fixedVersions }))).toEqual([
+    { id: 'GO-2021-0052', fixedVersions: ['1.7.7'] },
+    { id: 'GO-2023-1737', fixedVersions: ['1.9.1'] },
+  ]);
+  expect(gin.text).toContain('GO-2021-0052');
+  expect(gin.text).toContain('GO-2023-1737');
+
+  osvBodies.length = 0;
+  const stdlibPurl = 'pkg:golang/stdlib#net/http';
+  const stdlib = await monitor({ purl: stdlibPurl });
+  expect(osvBodies).toEqual([
+    { package: { name: 'stdlib', ecosystem: 'Go' } },
+    { package: { name: 'stdlib/net/http', ecosystem: 'Go' } },
+  ]);
+  expect(stdlib.queryMeta).toMatchObject({
+    package: 'stdlib/net/http',
+    ecosystem: 'Go',
+    version: null,
+    purl: stdlibPurl,
+    vulnCount: 1,
+  });
+  expect(stdlib.queryMeta).not.toHaveProperty('sourceNames');
+  expect(stdlib.queryMeta).not.toHaveProperty('releaseName');
+  expect(stdlib.vulns).toMatchObject([{ id: 'GO-2024-2687', fixedVersions: ['1.21.9', '1.22.2'] }]);
+  expect(stdlib.text).toContain('GO-2024-2687');
+});
+
+it('dispatches Ubuntu:Pro as Ubuntu:<MM.YY> and flags unpopulated Pro releases under all_versions: true (#111)', async () => {
+  initOsvApiService({ maxQueryPages: 10 });
+  const osvBodies: unknown[] = [];
+  const fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body));
+    osvBodies.push({ path: new URL(String(url)).pathname, body });
+    if (new URL(String(url)).pathname === '/v1experimental/ubuntu/binary-to-source') {
+      return Response.json({
+        results: body.binary_names.map((name: string) =>
+          name === 'libssl1.1' ? { source_names: ['openssl'] } : {},
+        ),
+      });
+    }
+    return Response.json({});
+  });
+  vi.stubGlobal('fetch', fetch);
+
+  for (const input of [
+    { name: 'libssl1.1', ecosystem: 'Ubuntu:Pro:20.04:LTS' },
+    { purl: 'pkg:deb/ubuntu/libssl1.1?distro=esm-infra/focal' },
+  ]) {
+    osvBodies.length = 0;
+    const result = await monitor(input);
+    expect(result.queryMeta).toMatchObject({
+      ecosystem: 'Ubuntu:Pro:20.04:LTS',
+      sourceNames: ['openssl'],
+      version: null,
+    });
+    expect(result.queryMeta).not.toHaveProperty('unverifiedEcosystemSuffix');
+    expect(osvBodies).toEqual([
+      {
+        path: '/v1experimental/ubuntu/binary-to-source',
+        body: { ecosystem: 'Ubuntu:20.04', binary_names: ['libssl1.1'] },
+      },
+      {
+        path: '/v1/query',
+        body: { package: { name: 'openssl', ecosystem: 'Ubuntu:20.04' } },
+      },
+    ]);
+  }
+
+  osvBodies.length = 0;
+  const precise = await monitor({ purl: 'pkg:deb/ubuntu/openssl?distro=esm-infra/precise' });
+  expect(precise.queryMeta).toMatchObject({
+    ecosystem: 'Ubuntu:Pro:12.04:LTS',
+    version: null,
+    unverifiedEcosystemSuffix: true,
+  });
+  expect(precise.text).toContain('unverified variant or variant-release stream');
+  expect(osvBodies).toEqual([
+    {
+      path: '/v1experimental/ubuntu/binary-to-source',
+      body: { ecosystem: 'Ubuntu:12.04', binary_names: ['openssl'] },
+    },
+    {
+      path: '/v1/query',
+      body: { package: { name: 'openssl', ecosystem: 'Ubuntu:12.04' } },
+    },
+  ]);
+});
+
+it('deduplicates pkg:github advisories across GIT and GitHub Actions and skips local version filtering with all_versions: true (#112)', async () => {
+  initOsvApiService({ maxQueryPages: 10 });
+  const pypiPublish = loadOsvRecord('GHSA-5xjx-3w67-w9x9');
+  const osvBodies: unknown[] = [];
+
+  const fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
+    if (new URL(String(url)).hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+    const body = JSON.parse(String(init?.body));
+    osvBodies.push(body);
+    return Response.json({ vulns: [pypiPublish] });
+  });
+  vi.stubGlobal('fetch', fetch);
+
+  const purl = 'pkg:github/pypa/gh-action-pypi-publish';
+  const result = await monitor({ purl });
+  expect(osvBodies).toEqual([
+    { package: { name: 'https://github.com/pypa/gh-action-pypi-publish', ecosystem: 'GIT' } },
+    { package: { name: 'pypa/gh-action-pypi-publish', ecosystem: 'GitHub Actions' } },
+  ]);
+  expect(result.queryMeta).toMatchObject({
+    package: 'https://github.com/pypa/gh-action-pypi-publish',
+    ecosystem: 'GIT',
+    version: null,
+    purl,
+    vulnCount: 1,
+    distinctVulnCount: 1,
+  });
+  expect(result.queryMeta).not.toHaveProperty('versionOrderingUnavailable');
+  expect(result.queryMeta).not.toHaveProperty('unverifiedGitTag');
+  expect(result.vulns).toMatchObject([
+    {
+      id: 'GHSA-5xjx-3w67-w9x9',
+      fixedVersions: ['1.14.3'],
+      severityLabel: 'CRITICAL',
+    },
+  ]);
+  expect(result.text).toContain('GHSA-5xjx-3w67-w9x9');
+  expect(result.text).toContain('Fixed in 1.14.3');
 });

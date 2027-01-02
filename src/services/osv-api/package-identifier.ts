@@ -29,6 +29,8 @@ export interface ResolvedPackage {
   ecosystem: string;
   /** Omit the separate upstream version when it was embedded in the PURL. */
   embeddedVersion?: boolean;
+  /** Case-preserved `<owner>/<repo>` for `GitHub Actions` lookups paired with `pkg:github` PURLs. */
+  githubActionsName?: string;
   name: string;
   purl?: string;
   /** Go module path without `#subpath` for deps.dev release checks on `pkg:golang/` subpackage PURLs. */
@@ -447,11 +449,11 @@ function exactVersion(
     invalid = version.startsWith('[') || version.startsWith('(');
   } else if (ecosystem === 'GIT' && isFullCommitHash(version)) {
     throw validationError(
-      'GIT package queries match release tags, not full Git commit hashes. Use osv_query_commit to query a full 40-character SHA-1 or 64-character SHA-256 commit hash, or pass a release tag instead.',
+      'GIT package queries match release tags, not full Git commit hashes. Use osv_query_commit to query a full 40-character SHA-1 or 64-character SHA-256 commit hash, or pass a release tag instead. Note that osv_query_commit only matches advisories with GIT commit ranges and misses version-range-only GitHub Actions advisories; for a GitHub Action pinned by commit SHA, pass the resolved x.y.z release tag or query { name: "<owner>/<repo>", ecosystem: "GitHub Actions", all_versions: true }.',
       {
         reason: 'invalid_version',
         recovery: {
-          hint: 'Call osv_query_commit with this full commit hash, or pass a release tag instead.',
+          hint: 'Call osv_query_commit with this full commit hash (matches GIT commit ranges only, missing version-range-only GitHub Actions advisories), or for a GitHub Action pass its resolved x.y.z release tag or query { name: "<owner>/<repo>", ecosystem: "GitHub Actions", all_versions: true }.',
         },
       },
     );
@@ -709,7 +711,7 @@ function resolvePurl(input: { purl: string; version?: string | null | undefined 
         : 'This PURL type or namespace is not supported by OSV. Use a supported PURL or the name/ecosystem/version tuple.',
       { reason: 'unsupported_purl' },
     );
-  let githubName: string | undefined;
+  let githubActionsName: string | undefined;
   if (parsed.type === 'github') {
     if (
       parsed.qualifiers?.repository_url !== undefined &&
@@ -733,7 +735,7 @@ function resolvePurl(input: { purl: string; version?: string | null | undefined 
         { reason: 'invalid_purl' },
       );
     }
-    githubName = `https://github.com/${owner}/${repo}`;
+    githubActionsName = `${owner}/${repo}`;
   }
   if (allVersions && original.parts[3] !== undefined) {
     throw validationError('Omit the embedded PURL version with all_versions: true.', {
@@ -751,13 +753,14 @@ function resolvePurl(input: { purl: string; version?: string | null | undefined 
       { reason: 'invalid_purl_version' },
     );
   }
-  if (githubName !== undefined) {
+  if (githubActionsName !== undefined) {
     const normalizedVersion = version === null ? null : exactVersion(version, 'GIT').version;
     return {
-      name: githubName,
+      name: `https://github.com/${githubActionsName}`,
       ecosystem: 'GIT',
       version: normalizedVersion,
       purl: input.purl,
+      githubActionsName,
     };
   }
   let name = parsed.name;

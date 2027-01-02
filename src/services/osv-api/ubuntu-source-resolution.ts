@@ -11,7 +11,7 @@ const MappingResponse = z.object({
   results: z.array(z.object({ source_names: z.array(z.string().min(1)).optional() })),
 });
 
-/** Normalize the mapping release only. Advisory lookups keep the original Ubuntu ecosystem. */
+/** Normalize the mapping release only. Advisory lookups use {@link ubuntuQueryEcosystem}. */
 export function ubuntuMappingRelease({ ecosystem }: PackageLookup): string | undefined {
   const match = /^Ubuntu:(?:Pro:)?(?:([A-Za-z][A-Za-z0-9-]*):)?(\d{1,2}\.\d{2})(?::LTS)?$/.exec(
     ecosystem,
@@ -22,6 +22,16 @@ export function ubuntuMappingRelease({ ecosystem }: PackageLookup): string | und
   if (lowerVariant === 'pro' || lowerVariant === 'lts' || lowerVariant === 'ubuntu')
     return undefined;
   return `Ubuntu:${release}`;
+}
+
+/**
+ * Return the OSV wire query ecosystem for an Ubuntu lookup. Plain `Ubuntu:Pro:<MM.YY>[:LTS]`
+ * queries dispatch under `Ubuntu:<MM.YY>` so one call returns both Pro and base advisories
+ * without pulling in named variants (`Pro:FIPS*`, `Pro:Realtime`, `Nvidia-BlueField`).
+ */
+export function ubuntuQueryEcosystem(ecosystem: string): string {
+  const match = /^Ubuntu:Pro:(\d{1,2}\.\d{2})(?::LTS)?$/.exec(ecosystem);
+  return match ? `Ubuntu:${match[1]}` : ecosystem;
 }
 
 /** A query's ordered, distinct target names and whether resolution was available. */

@@ -57,6 +57,28 @@ const UBUNTU_RELEASE_BY_NUMBER = new Map(
   Array.from(UBUNTU_RELEASES.values(), (release) => [release.replace(':LTS', ''), release]),
 );
 
+/**
+ * Releases verified as populated under `Ubuntu:Pro` in OSV.dev. Unpopulated plain `Ubuntu:Pro`
+ * releases keep canonical normalization and query `Ubuntu:<MM.YY>` on the wire, but set
+ * `unverified: true` so empty streams never read clean.
+ */
+const UBUNTU_PRO_VERIFIED_RELEASES: ReadonlySet<string> = new Set([
+  '14.04:LTS',
+  '16.04:LTS',
+  '18.04:LTS',
+  '20.04:LTS',
+  '22.04:LTS',
+  '24.04:LTS',
+  '25.10',
+  '26.04:LTS',
+]);
+
+function resolvedUbuntuProSuffix(release: string): ResolvedEcosystemSuffix {
+  return UBUNTU_PRO_VERIFIED_RELEASES.has(release)
+    ? { suffix: `Pro:${release}` }
+    : { suffix: `Pro:${release}`, unverified: true };
+}
+
 interface VerifiedUbuntuVariant {
   canonical: string;
   example: string;
@@ -292,11 +314,13 @@ function tryParseUbuntuSuffix(suffix: string): UbuntuParseResult | undefined {
     const [, pro, number = '', lts] = explicit;
     const known = UBUNTU_RELEASE_BY_NUMBER.get(number);
     if (lts && known === number) {
-      return { nonLts: `${pro ? 'Pro:' : ''}${number}` };
+      return {
+        nonLts: pro && UBUNTU_PRO_VERIFIED_RELEASES.has(number) ? `Pro:${number}` : number,
+      };
     }
     if (pro) {
       const resolved = known?.endsWith(':LTS') ? known : `${number}${lts ? ':LTS' : ''}`;
-      return { suffix: `Pro:${resolved}` };
+      return resolvedUbuntuProSuffix(resolved);
     }
     return { suffix: `${number}${lts ? ':LTS' : ''}` };
   }
@@ -306,8 +330,12 @@ function tryParseUbuntuSuffix(suffix: string): UbuntuParseResult | undefined {
     const [, pro, value = '', , lts] = alias;
     const release = UBUNTU_RELEASES.get(value.toLowerCase()) ?? UBUNTU_RELEASE_BY_NUMBER.get(value);
     if (release) {
-      if (!lts || release.endsWith(':LTS')) return { suffix: `${pro ? 'Pro:' : ''}${release}` };
-      return { nonLts: `${pro ? 'Pro:' : ''}${release}` };
+      if (!lts || release.endsWith(':LTS')) {
+        return pro ? resolvedUbuntuProSuffix(release) : { suffix: release };
+      }
+      return {
+        nonLts: pro && UBUNTU_PRO_VERIFIED_RELEASES.has(release) ? `Pro:${release}` : release,
+      };
     }
     return undefined;
   }
@@ -375,7 +403,7 @@ function sameReleaseVariantHint(
   source: EcosystemSuffixSource,
 ): string {
   const { number, known } = release;
-  if (known === undefined) return ubuntuChoicesHint([number, `Pro:${number}`], source);
+  if (known === undefined) return ubuntuUseHint(number, source);
   if (!known.endsWith(':LTS')) return ubuntuNonLtsHint(number, source);
   if (verified.releases.has(known)) {
     return ubuntuUseHint(`${verified.canonical}:${known}`, source);
@@ -393,7 +421,10 @@ function sameReleaseVariantHint(
     }
     if (siblings.length > 0) return ubuntuChoicesHint(siblings, source);
   }
-  return ubuntuChoicesHint([number, `Pro:${known}`], source);
+  return ubuntuChoicesHint(
+    [number, UBUNTU_PRO_VERIFIED_RELEASES.has(known) ? `Pro:${known}` : known],
+    source,
+  );
 }
 
 function ubuntuCanonicalHint(suffix: string, source: EcosystemSuffixSource): string {
@@ -445,11 +476,15 @@ function ubuntuCanonicalHint(suffix: string, source: EcosystemSuffixSource): str
       const canonical = byName ?? byNumber ?? (hasLts ? `${segment}:LTS` : segment);
       if (hasLts && (byName || byNumber) && !canonical.endsWith(':LTS')) {
         return ubuntuNonLtsHint(
-          hasPro && nonMeta.length === 1 ? `Pro:${canonical}` : canonical,
+          hasPro && nonMeta.length === 1 && UBUNTU_PRO_VERIFIED_RELEASES.has(canonical)
+            ? `Pro:${canonical}`
+            : canonical,
           source,
         );
       }
-      if (hasPro) return ubuntuUseHint(`Pro:${canonical}`, source);
+      if (hasPro && UBUNTU_PRO_VERIFIED_RELEASES.has(canonical)) {
+        return ubuntuUseHint(`Pro:${canonical}`, source);
+      }
       if (hasLts && canonical.endsWith(':LTS')) return ubuntuUseHint(canonical, source);
       if (byName) return ubuntuUseHint(byName, source);
       if (byNumber?.endsWith(':LTS')) return ubuntuChoicesHint([segment, byNumber], source);

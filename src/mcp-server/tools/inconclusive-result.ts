@@ -24,12 +24,12 @@ export const UnverifiedGitTagField = z
   .literal(true)
   .optional()
   .describe(
-    'Complete initial exact GIT lookup returned zero advisories. OSV returns an empty result identically for unaffected tags, unknown tags, and unindexed repositories, and GIT tag lookups cannot match commit-range-only advisories, so an empty result is inconclusive rather than confirmed clean. Verify the tag and repository URL or call osv_query_commit with the resolved commit hash.',
+    'Complete initial exact GIT lookup returned zero advisories. OSV returns an empty result identically for unaffected tags, unknown tags, and unindexed repositories, and GIT tag lookups cannot match commit-range-only advisories, so GIT tags remain unverified even when pkg:github also checked GitHub Actions — an empty result is inconclusive rather than confirmed clean. Plain GIT tuples check GIT only (for GitHub Actions, use pkg:github or { name: "<owner>/<repo>", ecosystem: "GitHub Actions" }). Verify the tag and repository URL or call osv_query_commit with the resolved commit hash (osv_query_commit matches GIT commit ranges only, missing version-range-only GitHub Actions advisories).',
   );
 
 /** Caller-facing explanation of `unverifiedGitTag`, shared by both query tools. */
 export const UNVERIFIED_GIT_TAG =
-  'OSV returns an empty result identically for unaffected tags, unknown tags, and unindexed GIT repositories (and tag lookups cannot match commit-range-only advisories), so zero findings is inconclusive rather than confirmed clean. Verify the tag and repository URL or call osv_query_commit with the resolved commit hash.';
+  'OSV returns an empty result identically for unaffected tags, unknown tags, and unindexed GIT repositories (and tag lookups cannot match commit-range-only advisories), so GIT tags remain unverified even when pkg:github also checked GitHub Actions and zero findings is inconclusive rather than confirmed clean. Plain GIT tuples check GIT only (for GitHub Actions, use pkg:github or { name: "<owner>/<repo>", ecosystem: "GitHub Actions" }). Verify the tag and repository URL or call osv_query_commit with the resolved commit hash (osv_query_commit matches GIT commit ranges only, missing version-range-only GitHub Actions advisories).';
 
 /** Output schema of the `versionOrderingUnavailable` flag, shared by both query tools. */
 export const VersionOrderingUnavailableField = z

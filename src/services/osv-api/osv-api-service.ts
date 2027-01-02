@@ -7,7 +7,7 @@
 import { type Context, z } from '@cyanheads/mcp-ts-core';
 import { McpError, serviceUnavailable, timeout } from '@cyanheads/mcp-ts-core/errors';
 import { DEFAULT_REQUEST_TIMEOUT_MS } from '@/config/server-config.js';
-import { matchesQueriedPackage, type PackageQuery } from './affected-match.js';
+import { matchesAffectedEntry, type PackageQuery } from './affected-match.js';
 import {
   CisaKevClient,
   hasCveCandidates,
@@ -60,14 +60,25 @@ import {
   resolveUbuntuSources,
   type UbuntuSourceResolution,
   ubuntuMappingRelease,
+  ubuntuQueryEcosystem,
 } from './ubuntu-source-resolution.js';
+
+function ubuntuWireEcosystem(ecosystem: string): string | undefined {
+  const wire = ubuntuQueryEcosystem(ecosystem);
+  return wire === ecosystem ? undefined : wire;
+}
 
 function decodePackageContinuation(pkg: PackageLookup, cursor: string): PackageContinuation {
   const legacyUbuntuBody =
     pkg.purl !== undefined && pkg.wirePurl === undefined && ubuntuMappingRelease(pkg)
       ? packageBody({ ...pkg, wirePurl: legacyWirePurl(pkg.purl, pkg.version === null) })
       : undefined;
-  return decodePackageCursor(packageBody(pkg), cursor, legacyUbuntuBody);
+  return decodePackageCursor(
+    packageBody(pkg),
+    cursor,
+    legacyUbuntuBody,
+    ubuntuWireEcosystem(pkg.ecosystem),
+  );
 }
 
 /**
@@ -85,15 +96,63 @@ function wireQueryBody(pkg: PackageLookup) {
   return packageBody(pkg);
 }
 
-/** Validate a v2 cursor's target checkpoints against deterministic multi-target GIT names. */
-function validateGitContinuation(
-  targetNames: readonly string[],
+function hasAsciiUpper(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 65 && code <= 90) return true;
+  }
+  return false;
+}
+
+function githubActionsTargetNames(name: string): [string] | [string, string] {
+  return hasAsciiUpper(name) ? [name, name.toLowerCase()] : [name];
+}
+
+/**
+ * Deterministic multi-target OSV queries for non-Ubuntu lookups that expand beyond one query:
+ * Go `#subpath` PURLs (`[module, subpath]`), `pkg:github` PURLs (`GIT` + case-sensitive
+ * `GitHub Actions`), and mixed-case `GIT` tuples (`[host-normalized, lowercased]`). Returns
+ * undefined for single-target lookups (bare `Go` tuples, subpath-less Go PURLs, and single-target
+ * `GIT` tuples).
+ */
+function staticTargets(pkg: PackageLookup): readonly PackageQuery[] | undefined {
+  if (pkg.ecosystem === 'Go' && pkg.releaseName !== undefined) {
+    return [
+      { name: pkg.releaseName, ecosystem: 'Go' },
+      { name: pkg.name, ecosystem: 'Go' },
+    ];
+  }
+  if (pkg.ecosystem === 'GIT') {
+    const gitTargets: PackageQuery[] = gitTargetNames(pkg.name).map((name) => ({
+      name,
+      ecosystem: 'GIT',
+    }));
+    if (pkg.githubActionsName !== undefined) {
+      const ghaTargets: PackageQuery[] = githubActionsTargetNames(pkg.githubActionsName).map(
+        (name) => ({ name, ecosystem: 'GitHub Actions' }),
+      );
+      return [...gitTargets, ...ghaTargets];
+    }
+    return gitTargets.length > 1 ? gitTargets : undefined;
+  }
+  return undefined;
+}
+
+function singleMatchTargets(pkg: PackageQuery): readonly PackageQuery[] {
+  return pkg.ecosystem === 'GIT'
+    ? [{ name: normalizeGitWireUrl(pkg.name), ecosystem: 'GIT' }]
+    : [pkg];
+}
+
+/** Validate a v2 cursor's target checkpoints against deterministic multi-target queries. */
+function validateTargetContinuation(
+  targets: readonly PackageQuery[],
   continuation: Extract<PackageContinuation, { version: 2 }>,
 ): void {
   if (
     continuation.sourceResolutionUnavailable ||
-    continuation.sources.length !== targetNames.length ||
-    continuation.sources.some(({ name }, index) => name !== targetNames[index])
+    continuation.sources.length !== targets.length ||
+    continuation.sources.some(({ name }, index) => name !== targets[index]?.name)
   ) {
     throw invalidCursor();
   }
@@ -444,18 +503,15 @@ function normalizeVuln(
 
 /**
  * Normalize a vuln returned for a package query, scoping the package-level fields to the
- * queried package: `fixedVersions`, `informational`, and the affected entries a severity label
- * may come from.
+ * queried package targets: `fixedVersions`, `informational`, and the affected entries a severity
+ * label may come from.
  */
 function normalizePackageVuln(
   raw: RawOsvVulnerability,
-  query: PackageQuery,
-  sourceNames?: readonly string[],
+  matchTargets: readonly PackageQuery[],
 ): OsvPackageVulnerability {
   const matching = (raw.affected ?? []).filter((a) =>
-    sourceNames === undefined
-      ? matchesQueriedPackage(a.package, query)
-      : sourceNames.some((name) => matchesQueriedPackage(a.package, { ...query, name })),
+    matchTargets.some((target) => matchesAffectedEntry(a, target)),
   );
   const informational = extractInformational(matching);
   return {
@@ -623,19 +679,19 @@ export class OsvApiService {
     if (ubuntuMappingRelease(pkg) && continuation?.version !== 1) {
       return this.queryMultiTargetPackage(pkg, ctx, 'ubuntu', continuation);
     }
-    const gitTargets = pkg.ecosystem === 'GIT' ? gitTargetNames(pkg.name) : undefined;
-    if (gitTargets && gitTargets.length > 1 && continuation?.version !== 1) {
-      return this.queryMultiTargetPackage(pkg, ctx, gitTargets, continuation);
+    const targets = staticTargets(pkg);
+    if (targets !== undefined && continuation?.version !== 1) {
+      return this.queryMultiTargetPackage(pkg, ctx, targets, continuation);
     }
     if (continuation?.version === 2) throw invalidCursor();
-    const query: PackageQuery = { name, ecosystem };
+    const matchTargets = targets ?? singleMatchTargets(pkg);
     // Bind the cursor to the requested pin even when local filtering omits it on the wire.
     const fetched = await this.fetchQueryPages(wireQueryBody(pkg), ctx, continuation?.token);
     if ('invalid' in fetched) return fetched;
     const truncated = fetched.nextToken !== undefined;
     const local = matchLocally(pkg, fetched.vulns, !truncated);
     const normalized = (local?.records ?? fetched.vulns).map((record) =>
-      normalizePackageVuln(record, query, gitTargets),
+      normalizePackageVuln(record, matchTargets),
     );
     const { vulns, knownExploitedCatalogUnavailable } = await this.enrichPackageVulnsWithKev(
       normalized,
@@ -698,31 +754,38 @@ export class OsvApiService {
   private async queryMultiTargetPackage(
     pkg: PackageLookup,
     ctx: Context,
-    mode: 'ubuntu' | readonly string[],
+    mode: 'ubuntu' | readonly PackageQuery[],
     continuation?: Extract<PackageContinuation, { version: 2 }>,
   ) {
     if (mode !== 'ubuntu' && continuation !== undefined) {
-      validateGitContinuation(mode, continuation);
+      validateTargetContinuation(mode, continuation);
     }
     const deadline = startQueryDeadline(ctx);
     const records = new Map<string, RawOsvVulnerability>();
     const originalBody = packageBody(pkg);
-    let targetNames: readonly string[];
+    let wireTargets: readonly PackageQuery[];
+    let matchTargets: readonly PackageQuery[];
     let ubuntuResolution: UbuntuSourceResolution | undefined;
+    let expectedWireEco: string | undefined;
     let sources: SourceCheckpoint[];
     let deadlineExpired = false;
+    let versionOrderingUnavailable = false;
     try {
       if (mode === 'ubuntu') {
         const resolution = await this.ubuntuPackageResolution(pkg, deadline.ctx, continuation);
-        targetNames = resolution.sourceNames;
+        const wireEco = ubuntuQueryEcosystem(pkg.ecosystem);
+        expectedWireEco = ubuntuWireEcosystem(pkg.ecosystem);
+        wireTargets = resolution.sourceNames.map((name) => ({ name, ecosystem: wireEco }));
+        matchTargets = resolution.sourceNames.map((name) => ({ name, ecosystem: pkg.ecosystem }));
         ubuntuResolution = resolution;
       } else {
-        targetNames = mode;
+        wireTargets = mode;
+        matchTargets = mode;
       }
-      sources = continuation?.sources ?? targetNames.map((name) => ({ name }));
+      sources = continuation?.sources ?? wireTargets.map(({ name }) => ({ name }));
       let completed = false;
       const pageBudget = { remaining: this.maxQueryPages };
-      for (const source of sources) {
+      for (const [index, source] of sources.entries()) {
         ctx.signal.throwIfAborted();
         if (pageBudget.remaining === 0) break;
         if (deadline.expired()) {
@@ -730,15 +793,25 @@ export class OsvApiService {
           break;
         }
         if (source.token === null) continue;
-        const body = packageBody({
-          name: source.name,
-          ecosystem: pkg.ecosystem,
+        // biome-ignore lint/style/noNonNullAssertion: sources length matches wireTargets length
+        const target = wireTargets[index]!;
+        const targetPkg: PackageLookup = {
+          name: target.name,
+          ecosystem: target.ecosystem,
           version: pkg.version,
-        });
+        };
         try {
-          const result = await this.fetchQueryPages(body, ctx, source.token, deadline, pageBudget);
+          const result = await this.fetchQueryPages(
+            wireQueryBody(targetPkg),
+            ctx,
+            source.token,
+            deadline,
+            pageBudget,
+          );
           if ('invalid' in result) return result;
-          for (const record of result.vulns) {
+          const local = matchLocally(targetPkg, result.vulns, result.nextToken === undefined);
+          if (local?.versionOrderingUnavailable) versionOrderingUnavailable = true;
+          for (const record of local?.records ?? result.vulns) {
             if (!records.has(record.id)) records.set(record.id, record);
           }
           source.token = result.nextToken ?? null;
@@ -759,7 +832,7 @@ export class OsvApiService {
     }
     const truncated = sources.some(({ token }) => token !== null);
     const normalized = [...records.values()].map((record) =>
-      normalizePackageVuln(record, pkg, targetNames),
+      normalizePackageVuln(record, matchTargets),
     );
     const { vulns, knownExploitedCatalogUnavailable } = await this.enrichPackageVulnsWithKev(
       normalized,
@@ -776,12 +849,14 @@ export class OsvApiService {
         ? { sourceResolutionUnavailable: ubuntuResolution.sourceResolutionUnavailable }
         : {}),
       ...(pkg.unverifiedEcosystemSuffix ? { unverifiedEcosystemSuffix: true as const } : {}),
+      ...(versionOrderingUnavailable ? { versionOrderingUnavailable: true as const } : {}),
       ...(truncated
         ? {
             nextCursor: encodeSourceCursor(
               originalBody,
               sources,
               ubuntuResolution?.sourceResolutionUnavailable,
+              expectedWireEco,
             ),
           }
         : {}),
@@ -861,10 +936,10 @@ export class OsvApiService {
     const continuation =
       cursor === undefined ? undefined : decodePackageContinuation(query, cursor);
     const isUbuntu = ubuntuMappingRelease(query) !== undefined;
-    const gitTargets = query.ecosystem === 'GIT' ? gitTargetNames(query.name) : undefined;
+    const targets = isUbuntu ? undefined : staticTargets(query);
     if (continuation?.version === 2 && !isUbuntu) {
-      if (gitTargets && gitTargets.length > 1) {
-        validateGitContinuation(gitTargets, continuation);
+      if (targets !== undefined) {
+        validateTargetContinuation(targets, continuation);
       } else {
         throw invalidCursor();
       }
@@ -883,11 +958,11 @@ export class OsvApiService {
         deadline.ctx,
       );
       if (status === 404) return { advisory: null };
-      normalized = normalizePackageVuln(
-        requestedAdvisory(id, status, data),
-        query,
-        resolution?.sourceNames ?? gitTargets,
-      );
+      const matchTargets =
+        resolution !== undefined
+          ? resolution.sourceNames.map((name) => ({ name, ecosystem: query.ecosystem }))
+          : (targets ?? singleMatchTargets(query));
+      normalized = normalizePackageVuln(requestedAdvisory(id, status, data), matchTargets);
       deadlineExpired = deadline.expired();
     } catch (error) {
       ctx.signal.throwIfAborted();
@@ -1123,33 +1198,56 @@ export class OsvApiService {
         const resolution = resolutions.get(pkg);
         const failure = error ?? (resolution instanceof McpError ? resolution : null);
         const mapping = resolution instanceof McpError ? undefined : resolution;
-        const gitTargets =
-          failure === null && mapping === undefined && pkg.ecosystem === 'GIT'
-            ? gitTargetNames(pkg.name)
-            : undefined;
-        const targetNames = mapping?.sourceNames ?? gitTargets;
-        const multiTarget =
-          mapping !== undefined || (gitTargets !== undefined && gitTargets.length > 1);
-        const pageBudget = { remaining: this.maxQueryPages };
-        const targets: BatchTarget[] = failure
-          ? []
-          : (targetNames ?? [pkg.name]).map((name) => ({
-              pkg:
-                targetNames === undefined
-                  ? pkg
-                  : { name, ecosystem: pkg.ecosystem, version: pkg.version },
-              pageBudget,
-              pages: [],
-              error: null,
-            }));
-        return { pkg, targets, mapping, targetNames, multiTarget, failure };
+        let rowTargets: BatchTarget[] = [];
+        let matchTargets: readonly PackageQuery[] = [];
+        let expectedWireEco: string | undefined;
+        let multiTarget = false;
+        if (failure === null) {
+          const pageBudget = { remaining: this.maxQueryPages };
+          const toTarget = (targetPkg: ResolvedPackage): BatchTarget => ({
+            pkg: targetPkg,
+            pageBudget,
+            pages: [],
+            error: null,
+          });
+          if (mapping !== undefined) {
+            const wireEco = ubuntuQueryEcosystem(pkg.ecosystem);
+            expectedWireEco = ubuntuWireEcosystem(pkg.ecosystem);
+            rowTargets = mapping.sourceNames.map((name) =>
+              toTarget({ name, ecosystem: wireEco, version: pkg.version }),
+            );
+            matchTargets = mapping.sourceNames.map((name) => ({ name, ecosystem: pkg.ecosystem }));
+            multiTarget = true;
+          } else {
+            const multiTargets = staticTargets(pkg);
+            if (multiTargets !== undefined) {
+              rowTargets = multiTargets.map((target) =>
+                toTarget({ name: target.name, ecosystem: target.ecosystem, version: pkg.version }),
+              );
+              matchTargets = multiTargets;
+              multiTarget = true;
+            } else {
+              rowTargets = [toTarget(pkg)];
+              matchTargets = singleMatchTargets(pkg);
+            }
+          }
+        }
+        return {
+          pkg,
+          targets: rowTargets,
+          mapping,
+          matchTargets,
+          expectedWireEco,
+          multiTarget,
+          failure,
+        };
       });
       const targets = rows.flatMap((row) => row.targets);
       for (let offset = 0; offset < targets.length; offset += MAX_OSV_BATCH_QUERIES) {
         await queryTargets(targets.slice(offset, offset + MAX_OSV_BATCH_QUERIES));
       }
-      // A locally matched row cannot evaluate a listed advisory OSV no longer serves. /v1/query
-      // returns records inline, so the row re-reads its package there, as osv_query_package does.
+      // A locally matched target cannot evaluate a listed advisory OSV no longer serves. /v1/query
+      // returns records inline, so the target re-reads its package there, as osv_query_package does.
       const reread = deadline.expired()
         ? []
         : targets.filter(
@@ -1165,48 +1263,67 @@ export class OsvApiService {
       await fallback(reread);
       checkCancelled();
       const builtRows = rows.map(
-        ({ pkg, targets: rowTargets, mapping, targetNames, multiTarget, failure }) => {
+        ({
+          pkg,
+          targets: rowTargets,
+          mapping,
+          matchTargets,
+          expectedWireEco,
+          multiTarget,
+          failure,
+        }) => {
           if (failure) return failedRow(pkg, failure, false);
           const truncated = rowTargets.some((target) => Boolean(latestToken(target)));
-          const ids = new Set<string>();
+          const rowRecords = new Map<string, RawOsvVulnerability>();
           let error: McpError | string | null = null;
           let hasCheckpoint = false;
+          let versionOrderingUnavailable = false;
           const sources: SourceCheckpoint[] = [];
           for (const target of rowTargets) {
             error ??= target.error;
             let checkpoint: (typeof target.pages)[number] | undefined;
+            const targetIds = new Set<string>();
             for (const page of target.pages) {
               const missing = page.ids.find((id) => !rawRecords.has(id));
               if (missing !== undefined) {
                 error ??= detailErrors.get(missing) ?? null;
                 break;
               }
-              for (const id of page.ids) ids.add(id);
+              for (const id of page.ids) targetIds.add(id);
               checkpoint = page;
             }
             hasCheckpoint ||= checkpoint !== undefined;
-            sources.push({
-              name: target.pkg.name,
-              token: checkpoint === undefined ? undefined : (checkpoint.nextToken ?? null),
-            });
+            const token = checkpoint === undefined ? undefined : (checkpoint.nextToken ?? null);
+            sources.push({ name: target.pkg.name, token });
+            if (error === null && checkpoint !== undefined) {
+              // biome-ignore lint/style/noNonNullAssertion: all IDs have records or a detail error above
+              const targetRecords = [...targetIds].map((id) => rawRecords.get(id)!);
+              const local = matchLocally(target.pkg, targetRecords, token === null);
+              if (local?.versionOrderingUnavailable) versionOrderingUnavailable = true;
+              for (const record of local?.records ?? targetRecords) {
+                if (!rowRecords.has(record.id)) rowRecords.set(record.id, record);
+              }
+            }
           }
           if (!hasCheckpoint && deadline.expired()) error ??= timeout(deadline.reason.message);
           if (error) return { ...failedRow(pkg, error, truncated), ...mapping };
-          // biome-ignore lint/style/noNonNullAssertion: all IDs have records or a detail error above
-          const records = [...ids].map((id) => rawRecords.get(id)!);
           const token = sources[0]?.token;
           // The cursor stays bound to the versioned query while the wire query may omit the version.
           const nextCursor = multiTarget
             ? sources.some((source) => source.token !== null)
-              ? encodeSourceCursor(packageBody(pkg), sources, mapping?.sourceResolutionUnavailable)
+              ? encodeSourceCursor(
+                  packageBody(pkg),
+                  sources,
+                  mapping?.sourceResolutionUnavailable,
+                  expectedWireEco,
+                )
               : undefined
             : token
               ? encodeQueryCursor(packageBody(pkg), token)
               : undefined;
-          const local = matchLocally(pkg, records, nextCursor === undefined);
           // Hydration validated every record, so normalization cannot fail on upstream data here.
-          const vulns = (local?.records ?? records).map((record) =>
-            toBrief(normalizePackageVuln(record, pkg, targetNames)),
+          const vulns = [...rowRecords.values()].map((record) =>
+            toBrief(normalizePackageVuln(record, matchTargets)),
           );
           return {
             ...pkg,
@@ -1215,7 +1332,7 @@ export class OsvApiService {
             error: null,
             truncated: nextCursor !== undefined,
             ...(nextCursor === undefined ? {} : { nextCursor }),
-            ...orderingUnavailable(local),
+            ...(versionOrderingUnavailable ? { versionOrderingUnavailable: true as const } : {}),
           };
         },
       );

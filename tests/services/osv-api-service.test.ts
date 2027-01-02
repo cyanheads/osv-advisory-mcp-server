@@ -2887,3 +2887,1054 @@ describe('GIT repository URL case handling (#106)', () => {
     }
   });
 });
+
+describe('Go #subpath multi-target lookup (#108)', () => {
+  it('characterizes subpath-less Go PURLs and bare Go tuples as single-target (1 query, v1 cursor, v2 rejected)', async () => {
+    const go2021 = loadOsvRecord('GO-2021-0052');
+    const cases = [
+      resolvePackage({ purl: 'pkg:golang/github.com/gin-gonic/gin@v1.7.0' }),
+      resolvePackage({ purl: 'pkg:golang/github.com/gin-gonic/gin@v1.7.0#' }),
+      resolvePackage({ purl: 'pkg:golang/github.com/gin-gonic/gin@v1.7.0#/' }),
+      resolvePackage({ purl: 'pkg:golang/github.com/gin-gonic/gin@v1.7.0#%20' }),
+      resolvePackage({
+        name: 'github.com/gin-gonic/gin/binding',
+        ecosystem: 'Go',
+        version: 'v1.7.0',
+      }),
+    ];
+
+    for (const pkg of cases) {
+      const sent: unknown[] = [];
+      let call = 0;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string | URL, init?: RequestInit) => {
+          if (new URL(String(url)).hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+          sent.push(JSON.parse(String(init?.body)));
+          call++;
+          return call === 1
+            ? Response.json({ vulns: [go2021], next_page_token: 'go-p2' })
+            : Response.json({});
+        }),
+      );
+      const service = new OsvApiService({ timeoutMs: 5000, maxQueryPages: 1 });
+      const first = await service.queryPackage(
+        pkg.name,
+        pkg.ecosystem,
+        pkg.version,
+        createMockContext(),
+        pkg,
+      );
+      expect(first.invalid).toBe(false);
+      if (first.invalid) return;
+      expect(first.truncated).toBe(true);
+      expect(first.nextCursor).toBeTypeOf('string');
+      expect(sent).toHaveLength(1);
+      expect(first).not.toHaveProperty('sourceNames');
+
+      const second = await service.queryPackage(
+        pkg.name,
+        pkg.ecosystem,
+        pkg.version,
+        createMockContext(),
+        pkg,
+        first.nextCursor,
+      );
+      expect(second.invalid).toBe(false);
+      if (!second.invalid) expect(second.truncated).toBe(false);
+      expect(sent).toHaveLength(2);
+
+      const forgedV2 = encodeSourceCursor(packageBody(pkg), [{ name: pkg.name }]);
+      await expect(
+        service.queryPackage(
+          pkg.name,
+          pkg.ecosystem,
+          pkg.version,
+          createMockContext(),
+          pkg,
+          forgedV2,
+        ),
+      ).rejects.toMatchObject({ data: { reason: 'invalid_cursor' } });
+    }
+  });
+
+  it('merges disjoint module and subpath advisories for chi/v5#middleware, gin#binding, and stdlib#net/http across exact, all_versions, and page.advisoryId', async () => {
+    const sent: Array<{
+      package: { name?: string; ecosystem?: string; purl?: string };
+      version?: string;
+    }> = [];
+    const records: Record<string, RawOsvVulnerability> = Object.fromEntries(
+      [
+        'GHSA-9g5q-2w5x-hmxf',
+        'GO-2026-5775',
+        'GO-2026-5777',
+        'GO-2021-0052',
+        'GO-2023-1737',
+        'GHSA-2c4m-59x9-fr2g',
+        'GO-2024-2687',
+      ].map((id) => [id, loadOsvRecord(id)]),
+    );
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+        if (parsed.pathname.startsWith('/v1/vulns/')) {
+          const id = decodeURIComponent(parsed.pathname.slice('/v1/vulns/'.length));
+          return Response.json(records[id]);
+        }
+        const body = JSON.parse(String(init?.body)) as {
+          package: { name?: string; ecosystem?: string; purl?: string };
+          version?: string;
+        };
+        sent.push(body);
+        if (body.package.name === 'github.com/go-chi/chi/v5') {
+          return Response.json({ vulns: [records['GO-2026-5775'], records['GO-2026-5777']] });
+        }
+        if (body.package.name === 'github.com/go-chi/chi/v5/middleware') {
+          return Response.json({ vulns: [records['GHSA-9g5q-2w5x-hmxf']] });
+        }
+        if (body.package.name === 'github.com/gin-gonic/gin') {
+          return Response.json({
+            vulns: [
+              records['GO-2021-0052'],
+              records['GO-2023-1737'],
+              records['GHSA-2c4m-59x9-fr2g'],
+            ],
+          });
+        }
+        if (body.package.name === 'stdlib') {
+          return Response.json({ vulns: [records['GO-2024-2687']] });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const service = new OsvApiService({ timeoutMs: 5000 });
+
+    // 1. Disjoint chi/v5#middleware
+    const chiPkg = resolvePackage({
+      purl: 'pkg:golang/github.com/go-chi/chi/v5@v5.1.0#middleware',
+    });
+    const chi = await service.queryPackage(
+      chiPkg.name,
+      chiPkg.ecosystem,
+      chiPkg.version,
+      createMockContext(),
+      chiPkg,
+    );
+    expect(chi.invalid).toBe(false);
+    if (chi.invalid) return;
+    expect(chi.vulns.map((v) => ({ id: v.id, fixed: v.fixedVersions }))).toEqual([
+      { id: 'GO-2026-5775', fixed: ['5.3.0'] },
+      { id: 'GO-2026-5777', fixed: ['5.3.0'] },
+      { id: 'GHSA-9g5q-2w5x-hmxf', fixed: ['5.3.0'] },
+    ]);
+    expect(chi).not.toHaveProperty('sourceNames');
+    expect(chi).not.toHaveProperty('sourceResolutionUnavailable');
+    expect(sent).toEqual([
+      { package: { name: 'github.com/go-chi/chi/v5', ecosystem: 'Go' }, version: 'v5.1.0' },
+      {
+        package: { name: 'github.com/go-chi/chi/v5/middleware', ecosystem: 'Go' },
+        version: 'v5.1.0',
+      },
+    ]);
+
+    // page.advisoryId scopes both module-indexed and subpath-indexed advisories without sourceNames.
+    const moduleDetail = await service.getPackageVulnerability(
+      'GO-2026-5775',
+      chiPkg,
+      createMockContext(),
+    );
+    expect(moduleDetail.advisory?.fixedVersions).toEqual(['5.3.0']);
+    expect(moduleDetail).not.toHaveProperty('sourceNames');
+    const subpathDetail = await service.getPackageVulnerability(
+      'GHSA-9g5q-2w5x-hmxf',
+      chiPkg,
+      createMockContext(),
+    );
+    expect(subpathDetail.advisory?.fixedVersions).toEqual(['5.3.0']);
+    expect(subpathDetail).not.toHaveProperty('sourceNames');
+
+    // 2. gin#binding exact and all_versions
+    sent.length = 0;
+    const ginPkg = resolvePackage({
+      purl: 'pkg:golang/github.com/gin-gonic/gin@v1.7.0#/binding/',
+    });
+    const gin = await service.queryPackage(
+      ginPkg.name,
+      ginPkg.ecosystem,
+      ginPkg.version,
+      createMockContext(),
+      ginPkg,
+    );
+    expect(gin.invalid).toBe(false);
+    if (!gin.invalid) {
+      expect(gin.vulns.map((v) => ({ id: v.id, fixed: v.fixedVersions }))).toEqual([
+        { id: 'GO-2021-0052', fixed: ['1.7.7'] },
+        { id: 'GO-2023-1737', fixed: ['1.9.1'] },
+        { id: 'GHSA-2c4m-59x9-fr2g', fixed: ['1.9.1'] },
+      ]);
+    }
+    sent.length = 0;
+    const ginWide = resolvePackage({
+      purl: 'pkg:golang/github.com/gin-gonic/gin#binding',
+      version: null,
+    });
+    await service.queryPackage(ginWide.name, ginWide.ecosystem, null, createMockContext(), ginWide);
+    expect(sent).toEqual([
+      { package: { name: 'github.com/gin-gonic/gin', ecosystem: 'Go' } },
+      { package: { name: 'github.com/gin-gonic/gin/binding', ecosystem: 'Go' } },
+    ]);
+
+    // 3. stdlib@1.22.0#net/http
+    sent.length = 0;
+    const stdPkg = resolvePackage({ purl: 'pkg:golang/stdlib@1.22.0#net/http' });
+    const std = await service.queryPackage(
+      stdPkg.name,
+      stdPkg.ecosystem,
+      stdPkg.version,
+      createMockContext(),
+      stdPkg,
+    );
+    expect(std.invalid).toBe(false);
+    if (!std.invalid) {
+      expect(std.vulns.map((v) => ({ id: v.id, fixed: v.fixedVersions }))).toEqual([
+        { id: 'GO-2024-2687', fixed: ['1.21.9', '1.22.2'] },
+      ]);
+    }
+    expect(sent).toEqual([
+      { package: { name: 'stdlib', ecosystem: 'Go' }, version: '1.22.0' },
+      { package: { name: 'stdlib/net/http', ecosystem: 'Go' }, version: '1.22.0' },
+    ]);
+  });
+
+  it('paginates Go #subpath targets with v2 cursor, rejects tampered cursors before I/O, resumes legacy v1 cursors, and fails on single-target error', async () => {
+    const go5775 = loadOsvRecord('GO-2026-5775');
+    const ghsa9g5q = loadOsvRecord('GHSA-9g5q-2w5x-hmxf');
+    const sent: unknown[] = [];
+    const fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const parsed = new URL(String(url));
+      if (parsed.hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+      if (parsed.pathname === '/v1/vulns/GO-2026-5775') return Response.json(go5775);
+      const body = JSON.parse(String(init?.body)) as {
+        package: { name?: string; purl?: string };
+        page_token?: string;
+      };
+      sent.push(body);
+      if (body.package.name === 'github.com/go-chi/chi/v5') {
+        return Response.json({ vulns: [go5775] });
+      }
+      if (body.package.name === 'github.com/go-chi/chi/v5/middleware') {
+        return Response.json({ vulns: [ghsa9g5q] });
+      }
+      if (body.package.purl && body.page_token === 'legacy-subpath-p2') {
+        return Response.json({ vulns: [ghsa9g5q] });
+      }
+      return Response.json({});
+    });
+    vi.stubGlobal('fetch', fetch);
+
+    const pkg = resolvePackage({
+      purl: 'pkg:golang/github.com/go-chi/chi/v5@v5.1.0#middleware',
+    });
+    const service = new OsvApiService({ timeoutMs: 5000, maxQueryPages: 1 });
+    const p1 = await service.queryPackage(
+      pkg.name,
+      pkg.ecosystem,
+      pkg.version,
+      createMockContext(),
+      pkg,
+    );
+    expect(p1.invalid).toBe(false);
+    if (p1.invalid) return;
+    expect(p1.truncated).toBe(true);
+    expect(p1.vulns.map((v) => v.id)).toEqual(['GO-2026-5775']);
+    expect(p1.nextCursor).toBeTypeOf('string');
+
+    const p2 = await service.queryPackage(
+      pkg.name,
+      pkg.ecosystem,
+      pkg.version,
+      createMockContext(),
+      pkg,
+      p1.nextCursor,
+    );
+    expect(p2.invalid).toBe(false);
+    if (!p2.invalid) {
+      expect(p2.truncated).toBe(false);
+      expect(p2.vulns.map((v) => v.id)).toEqual(['GHSA-9g5q-2w5x-hmxf']);
+    }
+
+    // Tampered v2 cursors reject with 0 I/O on both queryPackage and getPackageVulnerability.
+    const badCursors = [
+      encodeSourceCursor(packageBody(pkg), [
+        { name: 'github.com/go-chi/chi/v5/middleware' },
+        { name: 'github.com/go-chi/chi/v5' },
+      ]),
+      encodeSourceCursor(packageBody(pkg), [
+        { name: 'github.com/go-chi/chi/v5', token: null },
+        { name: 'github.com/evil/mod' },
+      ]),
+      encodeSourceCursor(
+        packageBody(pkg),
+        [
+          { name: 'github.com/go-chi/chi/v5', token: null },
+          { name: 'github.com/go-chi/chi/v5/middleware' },
+        ],
+        true,
+      ),
+    ];
+    const callsBefore = fetch.mock.calls.length;
+    for (const bad of badCursors) {
+      await expect(
+        service.queryPackage(pkg.name, pkg.ecosystem, pkg.version, createMockContext(), pkg, bad),
+      ).rejects.toMatchObject({ data: { reason: 'invalid_cursor' } });
+      await expect(
+        service.getPackageVulnerability('GO-2026-5775', pkg, createMockContext(), bad),
+      ).rejects.toMatchObject({ data: { reason: 'invalid_cursor' } });
+    }
+    expect(fetch.mock.calls.length).toBe(callsBefore);
+
+    // Legacy v1 cursor bound to wirePurl resumes on the single-target path.
+    const legacyV1 = encodeQueryCursor(packageBody(pkg), 'legacy-subpath-p2');
+    const legacyResumed = await service.queryPackage(
+      pkg.name,
+      pkg.ecosystem,
+      pkg.version,
+      createMockContext(),
+      pkg,
+      legacyV1,
+    );
+    expect(legacyResumed.invalid).toBe(false);
+    if (!legacyResumed.invalid) {
+      expect(legacyResumed.vulns.map((v) => v.id)).toEqual(['GHSA-9g5q-2w5x-hmxf']);
+    }
+
+    // Single-target failure fails the query rather than returning partial findings.
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        if (new URL(String(url)).hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+        const body = JSON.parse(String(init?.body)) as { package: { name: string } };
+        if (body.package.name === 'github.com/go-chi/chi/v5')
+          return Response.json({ vulns: [go5775] });
+        return Response.json({ code: 13, message: 'boom' }, { status: 500 });
+      }),
+    );
+    vi.useFakeTimers();
+    try {
+      const pending = new OsvApiService({ timeoutMs: 5000 }).queryPackage(
+        pkg.name,
+        pkg.ecosystem,
+        pkg.version,
+        createMockContext(),
+        pkg,
+      );
+      const handled = pending.catch((err) => err);
+      await vi.runAllTimersAsync();
+      expect(await handled).toMatchObject({ code: JsonRpcErrorCode.ServiceUnavailable });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('package-less GIT affected-entry matching in OsvApiService (#109)', () => {
+  it('populates fixedVersions for CURL-CVE-* via GIT tuple, pkg:github, and page.advisoryId while isolating GIT-only, packaged non-GIT, and multi-repo advisories', async () => {
+    const records: Record<string, RawOsvVulnerability> = Object.fromEntries(
+      [
+        'CURL-CVE-2024-0853',
+        'CURL-CVE-2024-11053',
+        'CURL-CVE-2024-2004',
+        'CVE-2025-14524',
+        'PYSEC-2025-62',
+        'OSV-2023-104',
+        'CVE-2016-0718',
+      ].map((id) => [id, loadOsvRecord(id)]),
+    );
+    const packagelessSeverityRecord: RawOsvVulnerability = {
+      id: 'GIT-PKG-LESS-SEV',
+      summary: 'Advisory with affected-level severity only',
+      affected: [
+        {
+          severity: [{ type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H' }],
+          ranges: [
+            {
+              type: 'GIT',
+              repo: 'https://github.com/curl/curl.git',
+              events: [{ introduced: '0' }],
+            },
+            {
+              type: 'SEMVER',
+              events: [{ introduced: '8.0.0' }, { fixed: '8.6.0' }],
+            },
+          ],
+        },
+        {
+          severity: [{ type: 'CVSS_V3', score: 'CVSS:3.1/AV:L/AC:H/PR:H/UI:R/S:U/C:L/I:N/A:N' }],
+          ranges: [
+            {
+              type: 'GIT',
+              repo: 'https://github.com/other/repo',
+              events: [{ introduced: '0' }],
+            },
+            {
+              type: 'SEMVER',
+              events: [{ introduced: '1.0.0' }, { fixed: '9.9.9' }],
+            },
+          ],
+        },
+      ],
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+        if (parsed.pathname.startsWith('/v1/vulns/')) {
+          const id = decodeURIComponent(parsed.pathname.slice('/v1/vulns/'.length));
+          return Response.json(id === 'GIT-PKG-LESS-SEV' ? packagelessSeverityRecord : records[id]);
+        }
+        const body = JSON.parse(String(init?.body)) as {
+          package: { name: string; ecosystem: string };
+        };
+        if (
+          body.package.ecosystem === 'GIT' &&
+          body.package.name === 'https://github.com/curl/curl'
+        ) {
+          return Response.json({
+            vulns: [
+              records['CURL-CVE-2024-0853'],
+              records['CURL-CVE-2024-11053'],
+              records['CURL-CVE-2024-2004'],
+              records['CVE-2025-14524'],
+              packagelessSeverityRecord,
+            ],
+          });
+        }
+        if (
+          body.package.ecosystem === 'GIT' &&
+          body.package.name === 'https://github.com/python/cpython'
+        ) {
+          return Response.json({ vulns: [records['PYSEC-2025-62'], records['CVE-2016-0718']] });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const service = new OsvApiService({ timeoutMs: 5000 });
+
+    // 1. Plain GIT tuple
+    const tupleRes = await service.queryPackage(
+      'https://github.com/curl/curl',
+      'GIT',
+      '8.5.0',
+      createMockContext(),
+    );
+    expect(tupleRes.invalid).toBe(false);
+    if (tupleRes.invalid) return;
+    expect(
+      tupleRes.vulns.map((v) => ({
+        id: v.id,
+        fixedVersions: v.fixedVersions,
+        severityLabel: v.severityLabel,
+      })),
+    ).toEqual([
+      { id: 'CURL-CVE-2024-0853', fixedVersions: ['8.6.0'], severityLabel: 'LOW' },
+      { id: 'CURL-CVE-2024-11053', fixedVersions: ['8.11.1'], severityLabel: 'LOW' },
+      { id: 'CURL-CVE-2024-2004', fixedVersions: ['8.7.0'], severityLabel: 'LOW' },
+      { id: 'CVE-2025-14524', fixedVersions: [], severityLabel: 'MODERATE' },
+      { id: 'GIT-PKG-LESS-SEV', fixedVersions: ['8.6.0'], severityLabel: 'CRITICAL' },
+    ]);
+    expect(tupleRes.vulns[4]?.severitySource).toEqual({
+      type: 'CVSS_V3',
+      score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H',
+      computedScore: 9.8,
+    });
+
+    // 2. pkg:github PURL
+    const purlPkg = resolvePackage({ purl: 'pkg:github/curl/curl@8.5.0' });
+    const purlRes = await service.queryPackage(
+      purlPkg.name,
+      purlPkg.ecosystem,
+      purlPkg.version,
+      createMockContext(),
+      purlPkg,
+    );
+    expect(purlRes.invalid).toBe(false);
+    if (!purlRes.invalid) {
+      expect(purlRes.vulns[0]?.fixedVersions).toEqual(['8.6.0']);
+    }
+
+    // 3. page.advisoryId
+    const detail = await service.getPackageVulnerability(
+      'CURL-CVE-2024-0853',
+      purlPkg,
+      createMockContext(),
+    );
+    expect(detail.advisory?.fixedVersions).toEqual(['8.6.0']);
+
+    // 4. Rejects packaged PyPI vllm / OSS-Fuzz fixes and isolates multi-repo CVE-2016-0718.
+    const cpythonRes = await service.queryPackage(
+      'https://github.com/python/cpython',
+      'GIT',
+      '3.12.0',
+      createMockContext(),
+    );
+    expect(cpythonRes.invalid).toBe(false);
+    if (!cpythonRes.invalid) {
+      expect(cpythonRes.vulns.map((v) => ({ id: v.id, fixed: v.fixedVersions }))).toEqual([
+        { id: 'PYSEC-2025-62', fixed: [] },
+        { id: 'CVE-2016-0718', fixed: [] },
+      ]);
+    }
+    const ossFuzzDetail = await service.getPackageVulnerability(
+      'OSV-2023-104',
+      resolvePackage({
+        name: 'https://github.com/HDFGroup/hdf5',
+        ecosystem: 'GIT',
+        version: '1.14.3',
+      }),
+      createMockContext(),
+    );
+    expect(ossFuzzDetail.advisory?.fixedVersions).toEqual([]);
+  });
+});
+
+describe('plain Ubuntu:Pro single-query wire dispatch and cursor binding (#111)', () => {
+  it('characterizes named variants, passthrough variants, bare releases, and non-Pro LTS as unchanged wire keys', async () => {
+    const cases = [
+      'Ubuntu:Pro:FIPS-updates:22.04:LTS',
+      'Ubuntu:ESM:16.04',
+      'Ubuntu:20.04',
+      'Ubuntu:22.04:LTS',
+    ];
+    for (const ecosystem of cases) {
+      const sent: Array<{ package: { name: string; ecosystem: string } }> = [];
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string | URL, init?: RequestInit) => {
+          const parsed = new URL(String(url));
+          if (parsed.hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+          if (parsed.pathname === '/v1experimental/ubuntu/binary-to-source') {
+            return Response.json({ results: [{ source_names: ['openssl'] }] });
+          }
+          sent.push(JSON.parse(String(init?.body)));
+          return Response.json({ vulns: [], next_page_token: 'next-1' });
+        }),
+      );
+      const service = new OsvApiService({ timeoutMs: 5000, maxQueryPages: 1 });
+      const res = await service.queryPackage('openssl', ecosystem, '1.0.0', createMockContext());
+      expect(res.invalid).toBe(false);
+      if (res.invalid) return;
+      expect(sent[0]?.package.ecosystem).toBe(ecosystem);
+      expect(res.nextCursor).toBeTypeOf('string');
+      const decoded = JSON.parse(
+        Buffer.from(res.nextCursor!, 'base64url').toString('utf8'),
+      ) as Record<string, unknown>;
+      expect(decoded).not.toHaveProperty('wireEcosystem');
+    }
+  });
+
+  it('dispatches plain Ubuntu:Pro releases as Ubuntu:<MM.YY> with 0 extra requests, preserves base fixedVersions, and enforces wireEcosystem cursor binding', async () => {
+    const usn6859 = loadOsvRecord('USN-6859-1');
+    const ubuntu2026 = loadOsvRecord('UBUNTU-CVE-2026-120667');
+    const sent: Array<{ path: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+        if (parsed.pathname === '/v1/vulns/USN-6859-1') return Response.json(usn6859);
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        sent.push({ path: parsed.pathname, body });
+        if (parsed.pathname === '/v1experimental/ubuntu/binary-to-source') {
+          const binaryNames = body.binary_names as string[];
+          return Response.json({ results: binaryNames.map((n) => ({ source_names: [n] })) });
+        }
+        const pkgBody = body.package as { name: string; ecosystem: string };
+        if (pkgBody.ecosystem === 'Ubuntu:24.04' && pkgBody.name === 'openssh') {
+          return body.page_token === 'p2'
+            ? Response.json({ vulns: [ubuntu2026] })
+            : Response.json({ vulns: [usn6859], next_page_token: 'p2' });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const service = new OsvApiService({ timeoutMs: 5000, maxQueryPages: 1 });
+    const noblePro = resolvePackage({
+      purl: 'pkg:deb/ubuntu/openssh@1:9.6p1-3ubuntu13?distro=esm-infra/noble',
+    });
+    const first = await service.queryPackage(
+      noblePro.name,
+      noblePro.ecosystem,
+      noblePro.version,
+      createMockContext(),
+      noblePro,
+    );
+    expect(first.invalid).toBe(false);
+    if (first.invalid) return;
+    expect(first.truncated).toBe(true);
+    expect(first.nextCursor).toBeTypeOf('string');
+    expect(first.vulns.map((v) => ({ id: v.id, fixed: v.fixedVersions }))).toEqual([
+      { id: 'USN-6859-1', fixed: ['1:9.6p1-3ubuntu13.3'] },
+    ]);
+    expect(sent).toEqual([
+      {
+        path: '/v1experimental/ubuntu/binary-to-source',
+        body: { ecosystem: 'Ubuntu:24.04', binary_names: ['openssh'] },
+      },
+      {
+        path: '/v1/query',
+        body: {
+          package: { name: 'openssh', ecosystem: 'Ubuntu:24.04' },
+          version: '1:9.6p1-3ubuntu13',
+        },
+      },
+    ]);
+
+    // page.advisoryId retains base-release fixedVersions on Ubuntu:Pro.
+    const detail = await service.getPackageVulnerability(
+      'USN-6859-1',
+      noblePro,
+      createMockContext(),
+      first.nextCursor,
+    );
+    expect(detail.advisory?.fixedVersions).toEqual(['1:9.6p1-3ubuntu13.3']);
+
+    // New wireEcosystem cursor resumes cleanly under Ubuntu:24.04.
+    const second = await service.queryPackage(
+      noblePro.name,
+      noblePro.ecosystem,
+      noblePro.version,
+      createMockContext(),
+      noblePro,
+      first.nextCursor,
+    );
+    expect(second.invalid).toBe(false);
+    if (!second.invalid) {
+      expect(second.truncated).toBe(false);
+      expect(second.vulns.map((v) => v.id)).toEqual(['UBUNTU-CVE-2026-120667']);
+    }
+
+    // Pre-fix plain Pro v2 cursor (no wireEcosystem) and v1 cursor reject before I/O with guidance.
+    const callsBefore = sent.length;
+    const preFixV2 = encodeSourceCursor(packageBody(noblePro), [{ name: 'openssh', token: 'p2' }]);
+    const preFixV1 = encodeQueryCursor(packageBody(noblePro), 'p2');
+    for (const stale of [preFixV2, preFixV1]) {
+      await expect(
+        service.queryPackage(
+          noblePro.name,
+          noblePro.ecosystem,
+          noblePro.version,
+          createMockContext(),
+          noblePro,
+          stale,
+        ),
+      ).rejects.toMatchObject({
+        message: 'This Ubuntu Pro cursor predates combined base-release lookup.',
+        data: { reason: 'invalid_cursor' },
+      });
+    }
+    // Cross-replay against Ubuntu:24.04 rejects before I/O.
+    await expect(
+      service.queryPackage(
+        'openssh',
+        'Ubuntu:24.04',
+        '1:9.6p1-3ubuntu13',
+        createMockContext(),
+        undefined,
+        first.nextCursor,
+      ),
+    ).rejects.toMatchObject({ data: { reason: 'invalid_cursor' } });
+    // Legacy pre-migration Ubuntu PURL v1 cursor keeps its own guidance before I/O.
+    const legacyPurlCursor = encodeQueryCursor(
+      { package: { purl: 'pkg:deb/ubuntu/openssh@1:9.6p1-3ubuntu13?distro=esm-infra/noble' } },
+      'p2',
+    );
+    await expect(
+      service.queryPackage(
+        noblePro.name,
+        noblePro.ecosystem,
+        noblePro.version,
+        createMockContext(),
+        noblePro,
+        legacyPurlCursor,
+      ),
+    ).rejects.toMatchObject({
+      message: 'This Ubuntu PURL cursor predates release-scoped lookup.',
+      data: { reason: 'invalid_cursor' },
+    });
+    expect(sent).toHaveLength(callsBefore);
+
+    // Plain Ubuntu:Pro releases (20.04:LTS, 22.04:LTS, 25.10) all dispatch Ubuntu:<MM.YY> in 2 calls.
+    for (const [eco, wire] of [
+      ['Ubuntu:Pro:20.04:LTS', 'Ubuntu:20.04'],
+      ['Ubuntu:Pro:22.04:LTS', 'Ubuntu:22.04'],
+      ['Ubuntu:Pro:25.10', 'Ubuntu:25.10'],
+    ] as const) {
+      sent.length = 0;
+      const r = await service.queryPackage('openssl', eco, '1.0.0', createMockContext());
+      expect(r.invalid).toBe(false);
+      expect(sent).toHaveLength(2);
+      expect(sent[1]?.body).toEqual({
+        package: { name: 'openssl', ecosystem: wire },
+        version: '1.0.0',
+      });
+    }
+
+    // Unpopulated plain Pro release (esm-infra/precise -> Ubuntu:Pro:12.04:LTS) dispatches Ubuntu:12.04
+    // and keeps unverifiedEcosystemSuffix: true.
+    sent.length = 0;
+    const precise = resolvePackage({
+      purl: 'pkg:deb/ubuntu/openssl@1.0.1-4ubuntu5?distro=esm-infra/precise',
+    });
+    const preciseRes = await service.queryPackage(
+      precise.name,
+      precise.ecosystem,
+      precise.version,
+      createMockContext(),
+      precise,
+    );
+    expect(preciseRes.invalid).toBe(false);
+    if (!preciseRes.invalid) {
+      expect(preciseRes.vulns).toEqual([]);
+      expect(preciseRes.unverifiedEcosystemSuffix).toBe(true);
+    }
+    expect(sent[1]?.body).toEqual({
+      package: { name: 'openssl', ecosystem: 'Ubuntu:12.04' },
+      version: '1.0.1-4ubuntu5',
+    });
+  });
+});
+
+describe('pkg:github dual-ecosystem GIT + GitHub Actions lookup (#112)', () => {
+  it('queries GIT + case-sensitive GitHub Actions for pkg:github PURLs, runs matchLocally per GHA target, merges with GIT, and preserves KEV/fixes/page.advisoryId', async () => {
+    const sent: Array<{ package: { name: string; ecosystem: string }; version?: string }> = [];
+    const records: Record<string, RawOsvVulnerability> = Object.fromEntries(
+      [
+        'GHSA-qmg3-hpqr-gqvc',
+        'GHSA-cxww-7g56-2vh6',
+        'GHSA-5xjx-3w67-w9x9',
+        'GHSA-vxmw-7h4f-hqxh',
+        'CVE-2025-30066',
+        'GHSA-mrrh-fwg8-r2c3',
+        'GHSA-mcph-m25j-8j63',
+        'GHSA-p756-rfxh-x63h',
+        'CVE-2025-59844',
+        'GHSA-5xq9-5g24-4g6f',
+        'GHSA-f79p-9c5r-xg88',
+      ].map((id) => [id, loadOsvRecord(id)]),
+    );
+    const kevPayload = {
+      vulnerabilities: [
+        {
+          cveID: 'CVE-2025-30154',
+          dateAdded: '2025-03-18',
+          dueDate: '2025-04-08',
+          knownRansomwareCampaignUse: 'Unknown',
+        },
+      ],
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const parsed = new URL(String(url));
+        if (parsed.hostname === 'www.cisa.gov') return Response.json(kevPayload);
+        if (parsed.pathname.startsWith('/v1/vulns/')) {
+          const id = decodeURIComponent(parsed.pathname.slice('/v1/vulns/'.length));
+          return Response.json(records[id]);
+        }
+        const body = JSON.parse(String(init?.body)) as {
+          package: { name: string; ecosystem: string };
+          version?: string;
+        };
+        sent.push(body);
+        const { name, ecosystem } = body.package;
+        if (ecosystem === 'GitHub Actions' && name === 'reviewdog/action-setup') {
+          return Response.json({ vulns: [records['GHSA-qmg3-hpqr-gqvc']] });
+        }
+        if (ecosystem === 'GitHub Actions' && name === 'actions/download-artifact') {
+          return Response.json({ vulns: [records['GHSA-cxww-7g56-2vh6']] });
+        }
+        if (ecosystem === 'GIT' && name === 'https://github.com/pypa/gh-action-pypi-publish') {
+          return Response.json({
+            vulns: body.version === undefined ? [records['GHSA-5xjx-3w67-w9x9']] : [],
+          });
+        }
+        if (ecosystem === 'GitHub Actions' && name === 'pypa/gh-action-pypi-publish') {
+          return Response.json({
+            vulns: [records['GHSA-5xjx-3w67-w9x9'], records['GHSA-vxmw-7h4f-hqxh']],
+          });
+        }
+        if (ecosystem === 'GIT' && name === 'https://github.com/tj-actions/changed-files') {
+          return Response.json({ vulns: [records['CVE-2025-30066']] });
+        }
+        if (ecosystem === 'GitHub Actions' && name === 'tj-actions/changed-files') {
+          return Response.json({
+            vulns: [records['GHSA-mcph-m25j-8j63'], records['GHSA-mrrh-fwg8-r2c3']],
+          });
+        }
+        if (ecosystem === 'GitHub Actions' && name === 'Azure/setup-kubectl') {
+          return Response.json({ vulns: [records['GHSA-p756-rfxh-x63h']] });
+        }
+        if (
+          ecosystem === 'GIT' &&
+          name === 'https://github.com/sonarsource/sonarqube-scan-action'
+        ) {
+          return Response.json({ vulns: [records['CVE-2025-59844']] });
+        }
+        if (ecosystem === 'GitHub Actions' && name === 'SonarSource/sonarqube-scan-action') {
+          return Response.json({
+            vulns: [records['GHSA-5xq9-5g24-4g6f'], records['GHSA-f79p-9c5r-xg88']],
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const service = new OsvApiService({ timeoutMs: 5000 });
+    const query = async (purl: string, version?: null) => {
+      const pkg =
+        version === null ? resolvePackage({ purl, version: null }) : resolvePackage({ purl });
+      const res = await service.queryPackage(
+        pkg.name,
+        pkg.ecosystem,
+        pkg.version,
+        createMockContext(),
+        pkg,
+      );
+      if (res.invalid) throw new Error(res.message);
+      return { pkg, res };
+    };
+
+    // 1. reviewdog/action-setup@v1 -> KEV, no versionOrderingUnavailable
+    const reviewdog = await query('pkg:github/reviewdog/action-setup@v1');
+    expect(reviewdog.res.vulns).toHaveLength(1);
+    expect(reviewdog.res.vulns[0]).toMatchObject({
+      id: 'GHSA-qmg3-hpqr-gqvc',
+      knownExploited: [{ cveId: 'CVE-2025-30154', dateAdded: '2025-03-18' }],
+    });
+    expect(reviewdog.res).not.toHaveProperty('versionOrderingUnavailable');
+    expect(reviewdog.res).not.toHaveProperty('sourceNames');
+
+    // 2. actions/download-artifact@v4.1.0, @v4.1.3, @v4, plus page.advisoryId
+    const dl410 = await query('pkg:github/actions/download-artifact@v4.1.0');
+    expect(dl410.res.vulns).toMatchObject([
+      { id: 'GHSA-cxww-7g56-2vh6', fixedVersions: ['4.1.3'], severityLabel: 'HIGH' },
+    ]);
+    expect(dl410.res).not.toHaveProperty('versionOrderingUnavailable');
+    const dlDetail = await service.getPackageVulnerability(
+      'GHSA-cxww-7g56-2vh6',
+      dl410.pkg,
+      createMockContext(),
+    );
+    expect(dlDetail.advisory?.fixedVersions).toEqual(['4.1.3']);
+
+    const dl413 = await query('pkg:github/actions/download-artifact@v4.1.3');
+    expect(dl413.res.vulns).toEqual([]);
+    expect(dl413.res).not.toHaveProperty('versionOrderingUnavailable');
+
+    const dlV4 = await query('pkg:github/actions/download-artifact@v4');
+    expect(dlV4.res.vulns).toEqual([]);
+    expect(dlV4.res.versionOrderingUnavailable).toBe(true);
+
+    // 3. pypa/gh-action-pypi-publish@v1.0.0 & all_versions dedup
+    const pypaExact = await query('pkg:github/pypa/gh-action-pypi-publish@v1.0.0');
+    expect(pypaExact.res.vulns.map((v) => ({ id: v.id, fixed: v.fixedVersions }))).toEqual([
+      { id: 'GHSA-5xjx-3w67-w9x9', fixed: ['1.14.3'] },
+      { id: 'GHSA-vxmw-7h4f-hqxh', fixed: ['1.13.0'] },
+    ]);
+    const pypaAll = await query('pkg:github/pypa/gh-action-pypi-publish', null);
+    expect(pypaAll.res.vulns.map((v) => v.id)).toEqual([
+      'GHSA-5xjx-3w67-w9x9',
+      'GHSA-vxmw-7h4f-hqxh',
+    ]);
+    expect(pypaAll.res).not.toHaveProperty('versionOrderingUnavailable');
+
+    // 4. tj-actions/changed-files@45.0.7 merges GIT + GHA without dropping GIT or including fixed MCPH
+    const tj = await query('pkg:github/tj-actions/changed-files@45.0.7');
+    expect(tj.res.vulns.map((v) => ({ id: v.id, fixed: v.fixedVersions }))).toEqual([
+      { id: 'CVE-2025-30066', fixed: [] },
+      { id: 'GHSA-mrrh-fwg8-r2c3', fixed: ['46.0.1'] },
+    ]);
+
+    // 5. Mixed-case Azure, SonarSource, and Reviewdog (4 targets each)
+    sent.length = 0;
+    const azure = await query('pkg:github/Azure/setup-kubectl@2.0.0');
+    expect(azure.res.vulns.map((v) => ({ id: v.id, fixed: v.fixedVersions }))).toEqual([
+      { id: 'GHSA-p756-rfxh-x63h', fixed: ['3'] },
+    ]);
+    expect(sent).toEqual([
+      {
+        package: { name: 'https://github.com/Azure/setup-kubectl', ecosystem: 'GIT' },
+        version: '2.0.0',
+      },
+      {
+        package: { name: 'https://github.com/azure/setup-kubectl', ecosystem: 'GIT' },
+        version: '2.0.0',
+      },
+      { package: { name: 'Azure/setup-kubectl', ecosystem: 'GitHub Actions' } },
+      { package: { name: 'azure/setup-kubectl', ecosystem: 'GitHub Actions' } },
+    ]);
+
+    const sonar = await query('pkg:github/SonarSource/sonarqube-scan-action@5.0.0');
+    expect(sonar.res.vulns.map((v) => ({ id: v.id, fixed: v.fixedVersions }))).toEqual([
+      { id: 'CVE-2025-59844', fixed: [] },
+      { id: 'GHSA-5xq9-5g24-4g6f', fixed: ['6.0.0'] },
+      { id: 'GHSA-f79p-9c5r-xg88', fixed: ['5.3.1'] },
+    ]);
+
+    const reviewdogMixed = await query('pkg:github/Reviewdog/Action-Setup@v1');
+    expect(reviewdogMixed.res.vulns.map((v) => v.id)).toEqual(['GHSA-qmg3-hpqr-gqvc']);
+    expect(reviewdogMixed.res).not.toHaveProperty('versionOrderingUnavailable');
+
+    // 6. Non-Action pkg:github with non-SemVer tag omits versionOrderingUnavailable
+    const curlNonSemver = await query('pkg:github/curl/curl@curl-99_0_0');
+    expect(curlNonSemver.res.vulns).toEqual([]);
+    expect(curlNonSemver.res).not.toHaveProperty('versionOrderingUnavailable');
+
+    // 7. Plain GIT tuple stays GIT-only (never queries GitHub Actions)
+    sent.length = 0;
+    const plainGit = await service.queryPackage(
+      'https://github.com/Azure/setup-kubectl',
+      'GIT',
+      '2.0.0',
+      createMockContext(),
+    );
+    expect(plainGit.invalid).toBe(false);
+    if (!plainGit.invalid) expect(plainGit.vulns).toEqual([]);
+    expect(sent.every((q) => q.package.ecosystem === 'GIT')).toBe(true);
+    expect(sent).toHaveLength(2);
+  });
+
+  it('omits versionOrderingUnavailable when GIT truncates before GitHub Actions starts, resumes GHA via v2 cursor, and rejects tampered cursors before I/O', async () => {
+    const cxww = loadOsvRecord('GHSA-cxww-7g56-2vh6');
+    const fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const parsed = new URL(String(url));
+      if (parsed.hostname === 'www.cisa.gov') return defaultCisaKevResponse();
+      const body = JSON.parse(String(init?.body)) as {
+        package: { name: string; ecosystem: string };
+      };
+      if (body.package.ecosystem === 'GitHub Actions') {
+        return Response.json({ vulns: [cxww] });
+      }
+      return Response.json({});
+    });
+    vi.stubGlobal('fetch', fetch);
+
+    const pkg = resolvePackage({ purl: 'pkg:github/actions/download-artifact@v4' });
+    const service = new OsvApiService({ timeoutMs: 5000, maxQueryPages: 1 });
+
+    const p1 = await service.queryPackage(
+      pkg.name,
+      pkg.ecosystem,
+      pkg.version,
+      createMockContext(),
+      pkg,
+    );
+    expect(p1.invalid).toBe(false);
+    if (p1.invalid) return;
+    expect(p1.truncated).toBe(true);
+    expect(p1.vulns).toEqual([]);
+    expect(p1).not.toHaveProperty('versionOrderingUnavailable');
+    expect(p1.nextCursor).toBeTypeOf('string');
+
+    const p2 = await service.queryPackage(
+      pkg.name,
+      pkg.ecosystem,
+      pkg.version,
+      createMockContext(),
+      pkg,
+      p1.nextCursor,
+    );
+    expect(p2.invalid).toBe(false);
+    if (!p2.invalid) {
+      expect(p2.truncated).toBe(false);
+      expect(p2.vulns).toEqual([]);
+      expect(p2.versionOrderingUnavailable).toBe(true);
+    }
+
+    // Tampered v2 cursors reject before I/O.
+    const callsBefore = fetch.mock.calls.length;
+    const tampered = [
+      encodeSourceCursor(packageBody(pkg), [
+        { name: 'https://github.com/actions/download-artifact', token: null },
+        { name: 'evil/action' },
+      ]),
+      encodeSourceCursor(
+        packageBody(pkg),
+        [
+          { name: 'https://github.com/actions/download-artifact', token: null },
+          { name: 'actions/download-artifact' },
+        ],
+        true,
+      ),
+    ];
+    for (const bad of tampered) {
+      await expect(
+        service.queryPackage(pkg.name, pkg.ecosystem, pkg.version, createMockContext(), pkg, bad),
+      ).rejects.toMatchObject({ data: { reason: 'invalid_cursor' } });
+    }
+    expect(fetch.mock.calls.length).toBe(callsBefore);
+
+    // Legacy v1 cursor bound to packageBody(pkg) still resumes on the single-target path.
+    const legacyV1 = encodeQueryCursor(packageBody(pkg), 'legacy-git-p2');
+    const legacyRes = await service.queryPackage(
+      pkg.name,
+      pkg.ecosystem,
+      pkg.version,
+      createMockContext(),
+      pkg,
+      legacyV1,
+    );
+    expect(legacyRes.invalid).toBe(false);
+    if (!legacyRes.invalid) {
+      expect(legacyRes.truncated).toBe(false);
+      expect(legacyRes).not.toHaveProperty('versionOrderingUnavailable');
+    }
+  });
+
+  it('omits versionOrderingUnavailable when the 50s deadline expires after GIT completes and before GitHub Actions starts (#112)', async () => {
+    vi.useFakeTimers();
+    try {
+      let call = 0;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((url: string | URL, init?: RequestInit) => {
+          if (new URL(String(url)).hostname === 'www.cisa.gov') {
+            return Promise.resolve(defaultCisaKevResponse());
+          }
+          call++;
+          if (call === 1) return Promise.resolve(Response.json({}));
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+              once: true,
+            });
+          });
+        }),
+      );
+      const pkg = resolvePackage({ purl: 'pkg:github/actions/download-artifact@v4' });
+      const service = new OsvApiService({ timeoutMs: 60_000 });
+      const pending = service.queryPackage(
+        pkg.name,
+        pkg.ecosystem,
+        pkg.version,
+        createMockContext(),
+        pkg,
+      );
+      await vi.advanceTimersByTimeAsync(50_000);
+      const res = await pending;
+      expect(res.invalid).toBe(false);
+      if (res.invalid) return;
+      expect(res.truncated).toBe(true);
+      expect(res.nextCursor).toBeTypeOf('string');
+      expect(res).not.toHaveProperty('versionOrderingUnavailable');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

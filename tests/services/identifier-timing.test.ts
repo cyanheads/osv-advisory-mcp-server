@@ -8,7 +8,11 @@ import {
   normalizeDepsDevKey,
   normalizeDepsDevTarget,
 } from '@/services/deps-dev/deps-dev-normalizer.js';
-import { gitTargetNames, normalizeGitWireUrl } from '@/services/osv-api/git-url.js';
+import {
+  canonicalGitRepo,
+  gitTargetNames,
+  normalizeGitWireUrl,
+} from '@/services/osv-api/git-url.js';
 import { resolvePackage } from '@/services/osv-api/package-identifier.js';
 
 function measureThreadCpu(run: () => void): number {
@@ -594,6 +598,99 @@ describe('identifier timing', () => {
         return () => {
           normalizeGitWireUrl(input);
           gitTargetNames(input);
+        };
+      },
+    ];
+    assertLinearCpuGrowth(cases);
+  }, 0);
+
+  it('bounds canonicalGitRepo across a 64-fold span (#109)', () => {
+    const cases: Array<(size: number) => () => void> = [
+      (size) => {
+        const input = `HTTPS://${'A'.repeat(size)}.com/org/repo.GIT`;
+        expect(canonicalGitRepo(input)).toBe(`${'a'.repeat(size)}.com/org/repo`);
+        return () => {
+          canonicalGitRepo(input);
+        };
+      },
+      (size) => {
+        const input = `https://${'a@'.repeat(Math.floor(size / 2))}GitHub.com/Org/Repo.GIT`;
+        expect(canonicalGitRepo(input)).toBe('github.com/Org/Repo');
+        return () => {
+          canonicalGitRepo(input);
+        };
+      },
+      (size) => {
+        const input = `${'https://'.repeat(Math.floor(size / 8))}github.com/org/repo`;
+        expect(canonicalGitRepo(input)).toBeDefined();
+        return () => {
+          canonicalGitRepo(input);
+        };
+      },
+      (size) => {
+        const input = `https://github.com/org/repo.GIT${'/'.repeat(size)}`;
+        expect(canonicalGitRepo(input)).toBe('github.com/org/repo');
+        return () => {
+          canonicalGitRepo(input);
+        };
+      },
+      (size) => {
+        const count = Math.floor(size / 4);
+        const input = `https://github.com/org/repo${'.git'.repeat(count)}`;
+        expect(canonicalGitRepo(input)).toBe(`github.com/org/repo${'.git'.repeat(count - 1)}`);
+        return () => {
+          canonicalGitRepo(input);
+        };
+      },
+      (size) => {
+        const prefix = 'a/'.repeat(Math.floor(size / 2));
+        const input = `https://github.com/${prefix}repo.git`;
+        expect(canonicalGitRepo(input)).toBe(`github.com/${prefix}repo`);
+        return () => {
+          canonicalGitRepo(input);
+        };
+      },
+      (size) => {
+        const input = `https://github.com/org/repo?${'a=1&'.repeat(Math.floor(size / 4))}#frag`;
+        expect(canonicalGitRepo(input)).toBe('github.com/org/repo');
+        return () => {
+          canonicalGitRepo(input);
+        };
+      },
+      (size) => {
+        const input = `git@${'['.repeat(size)}]:Org/Repo.GIT`;
+        expect(canonicalGitRepo(input)).toBeDefined();
+        return () => {
+          canonicalGitRepo(input);
+        };
+      },
+      (size) => {
+        const input = `git@${'A:'.repeat(Math.floor(size / 2))}Org/Repo`;
+        expect(canonicalGitRepo(input)).toBeDefined();
+        return () => {
+          canonicalGitRepo(input);
+        };
+      },
+      (size) => {
+        const tail = `${'§1 x'.repeat(Math.floor(size / 4))}\ny`;
+        const input = `https://github.com/${tail}`;
+        expect(canonicalGitRepo(input)).toBe(`github.com/${tail}`);
+        return () => {
+          canonicalGitRepo(input);
+        };
+      },
+      (size) => {
+        const input = `${'  \r\n'.repeat(Math.floor(size / 4))}https://GitHub.com/Org/Repo`;
+        expect(canonicalGitRepo(input)).toBeUndefined();
+        return () => {
+          canonicalGitRepo(input);
+        };
+      },
+      (size) => {
+        const input = ' '.repeat(size);
+        expect(canonicalGitRepo(input)).toBeUndefined();
+        return () => {
+          canonicalGitRepo(input);
         };
       },
     ];
