@@ -35,7 +35,7 @@ export const PageInput = z
       .regex(/^[a-f0-9]{64}$/)
       .optional()
       .describe(
-        'Use page.revision only when continuing the same path. Omit on the first call to any deferred child path; restart without it after stale_page_revision.',
+        'Use page.revision only when continuing the same path (offset > 0). A mismatched revision is ignored at offset 0; omit on the first call to any deferred child path and restart without it after stale_page_revision.',
       ),
   })
   .strict();
@@ -361,7 +361,7 @@ export function pageValue(
   retained: Record<string, unknown> = {},
   revision = nodeRevision(value),
 ): Retrieval & Record<string, unknown> {
-  if (request.revision !== undefined && request.revision !== revision)
+  if (request.offset > 0 && request.revision !== undefined && request.revision !== revision)
     throw validationError('The addressed value changed. Restart this node without revision.', {
       reason: 'stale_page_revision',
     });
@@ -470,7 +470,7 @@ export async function pageRows(
   deadlineExpired: () => boolean,
   retained: Record<string, unknown> | ((includedCount: number) => Record<string, unknown>) = {},
 ): Promise<Retrieval & Record<string, unknown>> {
-  if (request.revision !== undefined && request.revision !== revision)
+  if (request.offset > 0 && request.revision !== undefined && request.revision !== revision)
     throw validationError('The batch input order changed. Restart without revision.', {
       reason: 'stale_page_revision',
     });

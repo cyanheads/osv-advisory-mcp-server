@@ -245,14 +245,47 @@ describe('osv_query_commit', () => {
     expect(text).toBe(huge.summary);
     const past = await call({ path: '/vulns/0/summary', offset: 99_999, revision });
     expect(past.page).toMatchObject({ text: '', nextOffset: null });
+    // Mismatched revision at offset 0 (omitted or explicit), including a parent revision sent to a child path, is ignored.
+    const mismatched = '0'.repeat(64);
+    for (const [page, expectedRevision] of [
+      [{ path: '/vulns', revision: mismatched }, list.page!.revision],
+      [{ path: '/vulns', offset: 0, revision: mismatched }, list.page!.revision],
+      [{ path: '/vulns/0', revision: list.page!.revision }, advisory.page!.revision],
+      [{ path: '/vulns/0', offset: 0, revision: list.page!.revision }, advisory.page!.revision],
+    ] as const) {
+      const ok = await runToolContract(osvQueryCommit, { commit: COMMIT, page });
+      expect(ok.isError).not.toBe(true);
+      const parsed = osvQueryCommit.output.parse(ok.structuredContent).page!;
+      expect(parsed.offset).toBe(0);
+      expect(parsed.revision).toBe(expectedRevision);
+      expect(contentText(ok)).toContain(expectedRevision);
+    }
     for (const [page, reason] of [
       [{ path: '/missing' }, 'invalid_page_path'],
-      [{ path: '/vulns', revision: '0'.repeat(64) }, 'stale_page_revision'],
+      [{ path: '/vulns', offset: 1, revision: mismatched }, 'stale_page_revision'],
+      [{ path: '/vulns/0/summary', offset: 1, revision: mismatched }, 'stale_page_revision'],
+      [{ path: '/vulns/0/summary', offset: 99_999, revision: mismatched }, 'stale_page_revision'],
     ] as const) {
       const reply = await runToolContract(osvQueryCommit, { commit: COMMIT, page });
       expect(reply.structuredContent).toMatchObject({ error: { data: { reason } } });
       expect(JSON.stringify(reply.content)).toContain('Recovery:');
     }
+    const invalidRev = await runToolContract(osvQueryCommit, {
+      commit: COMMIT,
+      page: { path: '/vulns', offset: 0, revision: 'not-hex' },
+    });
+    expect(invalidRev.isError).toBe(true);
+    expect(invalidRev.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.InvalidParams, data: { reason: 'invalid_arguments' } },
+    });
+  });
+
+  it('documents GIT-only commit range matching and offset > 0 stale revision scope', () => {
+    expect(osvQueryCommit.description).toMatch(/GIT commit ranges.*GitHub Actions/i);
+    expect(osvQueryCommit.description).toContain('without a revision');
+    expect(osvQueryCommit.errors?.find((e) => e.reason === 'stale_page_revision')?.when).toMatch(
+      /offset > 0.*offset 0/i,
+    );
   });
 
   it('escapes hostile source values on the commit content surface', async () => {

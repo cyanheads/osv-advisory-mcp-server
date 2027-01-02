@@ -3,9 +3,12 @@
  * @module tests/tools/response-pages.test
  */
 import { McpError } from '@cyanheads/mcp-ts-core/errors';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   boundResponse,
+  nodeRevision,
+  PageInput,
+  pageNode,
   pageRows,
   pageValue,
   RESPONSE_BYTES,
@@ -87,6 +90,194 @@ describe('pageValue', () => {
         data: expect.objectContaining({ reason: 'invalid_page_path' }),
       }),
     );
+  });
+
+  it('defaults offset to 0 and rejects malformed non-64-hex revision values at every offset', () => {
+    expect(PageInput.parse({ path: '/vulns' })).toEqual({ path: '/vulns', offset: 0 });
+    for (const offset of [undefined, 0, 1]) {
+      for (const revision of ['not-hex', '0'.repeat(63), '0'.repeat(65), 'A'.repeat(64)]) {
+        const parsed = PageInput.safeParse({
+          path: '/vulns',
+          ...(offset === undefined ? {} : { offset }),
+          revision,
+        });
+        expect(parsed.success).toBe(false);
+      }
+    }
+  });
+
+  it('accepts a matching revision at offset > 0 and rejects a mismatched revision at offset > 0 including past end', () => {
+    const items = ['a', 'b', 'c'];
+    const currentRevision = nodeRevision(items);
+    const staleRevision = 'f'.repeat(64);
+    expect(currentRevision).not.toBe(staleRevision);
+
+    const continued = pageValue(
+      items,
+      { path: '/items', offset: 1, revision: currentRevision },
+      measure,
+    );
+    expect(continued.page).toMatchObject({
+      path: '/items',
+      offset: 1,
+      total: 3,
+      nextOffset: null,
+      revision: currentRevision,
+      entries: [
+        { key: '1', value: 'b' },
+        { key: '2', value: 'c' },
+      ],
+    });
+
+    const pastEndMatch = pageValue(
+      items,
+      { path: '/items', offset: 10, revision: currentRevision },
+      measure,
+    );
+    expect(pastEndMatch.page).toMatchObject({
+      offset: 10,
+      total: 3,
+      nextOffset: null,
+      entries: [],
+      revision: currentRevision,
+    });
+
+    for (const offset of [1, 10]) {
+      expect(() =>
+        pageValue(items, { path: '/items', offset, revision: staleRevision }, measure),
+      ).toThrow(
+        expect.objectContaining({
+          data: expect.objectContaining({ reason: 'stale_page_revision' }),
+        }),
+      );
+    }
+
+    const text = 'abcdef';
+    const textRevision = nodeRevision(text);
+    const textContinued = pageValue(
+      text,
+      { path: '/summary', offset: 2, revision: textRevision },
+      measure,
+    );
+    expect(textContinued.page).toMatchObject({
+      type: 'string',
+      offset: 2,
+      text: 'cdef',
+      nextOffset: null,
+      revision: textRevision,
+    });
+    expect(() =>
+      pageValue(text, { path: '/summary', offset: 2, revision: staleRevision }, measure),
+    ).toThrow(
+      expect.objectContaining({
+        data: expect.objectContaining({ reason: 'stale_page_revision' }),
+      }),
+    );
+  });
+
+  it('ignores a mismatched schema-valid revision at offset 0 across nested paths and boundaries (#113)', () => {
+    const hugeDetails = '🧬'.repeat(12_000);
+    const root = {
+      items: [{ id: 'OSV-1', details: hugeDetails }],
+      emptyArray: [] as unknown[],
+      emptyObject: {},
+      emptyString: '',
+      count: 42,
+    };
+    const staleRevision = '0'.repeat(64);
+
+    // Nested hierarchy walk: each child call passes its parent's revision at offset 0 (explicit and omitted).
+    const itemsPage = pageNode(
+      root,
+      PageInput.parse({ path: '/items', revision: staleRevision }),
+      measure,
+    );
+    const itemsRev = itemsPage.page!.revision;
+    expect(itemsRev).toBe(nodeRevision(root.items));
+    expect(itemsRev).not.toBe(staleRevision);
+    expect(itemsPage.page!.entries?.[0]?.deferred?.path).toBe('/items/0');
+    expect(
+      renderRetrieval(itemsPage)
+        .map((b) => b.text)
+        .join('\n'),
+    ).toContain(itemsRev);
+
+    const item0Page = pageNode(root, { path: '/items/0', offset: 0, revision: itemsRev }, measure);
+    const item0Rev = item0Page.page!.revision;
+    expect(item0Rev).toBe(nodeRevision(root.items[0]));
+    expect(item0Rev).not.toBe(itemsRev);
+    expect(item0Page.page!.entries?.find((e) => e.key === 'details')?.deferred?.path).toBe(
+      '/items/0/details',
+    );
+    expect(
+      renderRetrieval(item0Page)
+        .map((b) => b.text)
+        .join('\n'),
+    ).toContain(item0Rev);
+
+    // Multi-page nested string: offset 0 tolerates parent's revision; continuation at nextOffset enforces child's revision.
+    const detailsChunk0 = pageNode(
+      root,
+      PageInput.parse({ path: '/items/0/details', revision: item0Rev }),
+      measure,
+    );
+    const detailsRev = detailsChunk0.page!.revision;
+    expect(detailsRev).toBe(nodeRevision(hugeDetails));
+    expect(detailsRev).not.toBe(item0Rev);
+    expect(detailsChunk0.page!.offset).toBe(0);
+    expect(detailsChunk0.page!.nextOffset).toBeGreaterThan(0);
+    expect(
+      renderRetrieval(detailsChunk0)
+        .map((b) => b.text)
+        .join('\n'),
+    ).toContain(detailsRev);
+
+    const nextOffset = detailsChunk0.page!.nextOffset!;
+    expect(() =>
+      pageNode(root, { path: '/items/0/details', offset: nextOffset, revision: item0Rev }, measure),
+    ).toThrow(
+      expect.objectContaining({
+        data: expect.objectContaining({ reason: 'stale_page_revision' }),
+      }),
+    );
+
+    const detailsChunk1 = pageNode(
+      root,
+      { path: '/items/0/details', offset: nextOffset, revision: detailsRev },
+      measure,
+    );
+    expect(detailsChunk1.page!.offset).toBe(nextOffset);
+    expect(detailsChunk1.page!.revision).toBe(detailsRev);
+    expect(detailsChunk1.page!.text!.length).toBeGreaterThan(0);
+
+    // Boundaries: empty array, empty object, empty string, and scalar at offset 0 with mismatched revision.
+    for (const [path, expectedValue, expectedType, expectedTotal] of [
+      ['/emptyArray', root.emptyArray, 'array', 0],
+      ['/emptyObject', root.emptyObject, 'object', 0],
+      ['/emptyString', root.emptyString, 'string', 0],
+      ['/count', root.count, 'scalar', 1],
+    ] as const) {
+      for (const req of [
+        PageInput.parse({ path, revision: staleRevision }),
+        { path, offset: 0, revision: staleRevision },
+      ]) {
+        const res = pageNode(root, req, measure);
+        const expectedRev = nodeRevision(expectedValue);
+        expect(res.page).toMatchObject({
+          path,
+          type: expectedType,
+          offset: 0,
+          total: expectedTotal,
+          nextOffset: null,
+          revision: expectedRev,
+        });
+        expect(
+          renderRetrieval(res)
+            .map((b) => b.text)
+            .join('\n'),
+        ).toContain(expectedRev);
+      }
+    }
   });
 });
 
@@ -189,6 +380,135 @@ describe('pageRows retained support (#99)', () => {
     );
     expect(dynMeasure(dynPage)).toBeLessThanOrEqual(RESPONSE_BYTES);
     expect(dynPage.page?.entries?.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('rejects a mismatched revision at offset > 0 before invoking fetchRow and accepts a matching revision', async () => {
+    const currentRevision = 'a'.repeat(64);
+    const staleRevision = 'b'.repeat(64);
+    const fetchRow = vi.fn(async (i: number) => ({ id: i }));
+
+    for (const offset of [1, 5]) {
+      await expect(
+        pageRows(
+          2,
+          { path: '/results', offset, revision: staleRevision },
+          currentRevision,
+          fetchRow,
+          measure,
+          () => false,
+        ),
+      ).rejects.toMatchObject({
+        data: expect.objectContaining({ reason: 'stale_page_revision' }),
+      });
+    }
+    expect(fetchRow).not.toHaveBeenCalled();
+
+    const continued = await pageRows(
+      2,
+      { path: '/results', offset: 1, revision: currentRevision },
+      currentRevision,
+      fetchRow,
+      measure,
+      () => false,
+    );
+    expect(fetchRow).toHaveBeenCalledTimes(1);
+    expect(fetchRow).toHaveBeenCalledWith(1);
+    expect(continued.page).toMatchObject({
+      path: '/results',
+      offset: 1,
+      total: 2,
+      nextOffset: null,
+      revision: currentRevision,
+      entries: [{ key: '1', value: { id: 1 } }],
+    });
+  });
+
+  it('ignores a mismatched schema-valid revision at offset 0 across normal, empty, and overflow boundaries (#113)', async () => {
+    const currentRevision = 'a'.repeat(64);
+    const staleRevision = 'b'.repeat(64);
+
+    for (const req of [
+      PageInput.parse({ path: '/results', revision: staleRevision }),
+      { path: '/results', offset: 0, revision: staleRevision },
+    ]) {
+      const fetchRow = vi.fn(async (i: number) => ({ id: i }));
+      const res = await pageRows(2, req, currentRevision, fetchRow, measure, () => false);
+      expect(fetchRow).toHaveBeenCalledTimes(2);
+      expect(res.page).toMatchObject({
+        path: '/results',
+        offset: 0,
+        total: 2,
+        nextOffset: null,
+        revision: currentRevision,
+        entries: [
+          { key: '0', value: { id: 0 } },
+          { key: '1', value: { id: 1 } },
+        ],
+      });
+      expect(
+        renderRetrieval(res)
+          .map((b) => b.text)
+          .join('\n'),
+      ).toContain(currentRevision);
+    }
+
+    // Empty collection at offset 0 with mismatched revision succeeds with zero fetchRow calls.
+    const emptyFetch = vi.fn(async (i: number) => ({ id: i }));
+    const emptyRes = await pageRows(
+      0,
+      { path: '/results', offset: 0, revision: staleRevision },
+      currentRevision,
+      emptyFetch,
+      measure,
+      () => false,
+    );
+    expect(emptyFetch).not.toHaveBeenCalled();
+    expect(emptyRes.page).toMatchObject({
+      offset: 0,
+      total: 0,
+      nextOffset: null,
+      revision: currentRevision,
+      entries: [],
+    });
+
+    // Cap/overflow boundary at offset 0 defers oversized row and returns current revision; nextOffset rejects stale revision before fetchRow.
+    const overflowFetch = vi.fn(async (i: number) => ({ id: i, pad: 'x'.repeat(25_000) }));
+    const capped = await pageRows(
+      2,
+      { path: '/results', offset: 0, revision: staleRevision },
+      currentRevision,
+      overflowFetch,
+      measure,
+      () => false,
+    );
+    expect(overflowFetch).toHaveBeenCalledTimes(1);
+    expect(capped.page).toMatchObject({
+      offset: 0,
+      total: 2,
+      nextOffset: 1,
+      revision: currentRevision,
+      entries: [{ key: '0', deferred: { path: '/results/0', type: 'object', total: 2 } }],
+    });
+    expect(
+      renderRetrieval(capped)
+        .map((b) => b.text)
+        .join('\n'),
+    ).toContain(currentRevision);
+
+    overflowFetch.mockClear();
+    await expect(
+      pageRows(
+        2,
+        { path: '/results', offset: 1, revision: staleRevision },
+        currentRevision,
+        overflowFetch,
+        measure,
+        () => false,
+      ),
+    ).rejects.toMatchObject({
+      data: expect.objectContaining({ reason: 'stale_page_revision' }),
+    });
+    expect(overflowFetch).not.toHaveBeenCalled();
   });
 });
 

@@ -136,7 +136,7 @@ function renderCommit(result: z.infer<typeof CommitOutput>): Array<{ type: 'text
 /** Look up a complete SHA-1 or SHA-256 Git commit without inventing a package identity. */
 export const osvQueryCommit = tool('osv_query_commit', {
   description:
-    'Query known vulnerabilities for one full Git commit hash (40 hexadecimal SHA-1 or 64 hexadecimal SHA-256 characters, case-insensitive). Abbreviated hashes are rejected. Returns advisory summaries, record-wide severity and GIT ranges with repositories and ordered fix events; use osv_get_vulnerability for full records. No package-specific fixedVersions are inferred. For overflow, repeat the original input with page: overflow.page. Continue the same path with offset: page.nextOffset and revision: page.revision until nextOffset is null. Retrieve entries[].deferred.path separately at offset zero without a revision. Do not pass the output page object as input. Pages are fresh lookups; restart a changed node without a revision. Transmission overflow and upstream truncated are separate; neither confirms clean.',
+    'Query known vulnerabilities for one full Git commit hash (40 hexadecimal SHA-1 or 64 hexadecimal SHA-256 characters, case-insensitive). Abbreviated hashes are rejected. Returns advisory summaries, record-wide severity and GIT ranges with repositories and ordered fix events; use osv_get_vulnerability for full records. No package-specific fixedVersions are inferred. Commit lookups match only advisories with GIT commit ranges, not version-range-only GitHub Actions advisories; check GitHub Actions via osv_query_package with the resolved version tag or all_versions: true. For overflow, repeat the original input with page: overflow.page. Continue the same path with offset: page.nextOffset and revision: page.revision until nextOffset is null. Retrieve entries[].deferred.path separately at offset zero without a revision. Do not pass the output page object as input. Pages are fresh lookups; restart a changed node without a revision. Transmission overflow and upstream truncated are separate; neither confirms clean.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     commit: z
@@ -184,7 +184,7 @@ export const osvQueryCommit = tool('osv_query_commit', {
     {
       reason: 'stale_page_revision',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The freshly retrieved node changed.',
+      when: 'The freshly retrieved node changed during a continuation (offset > 0) after its revision was announced; a mismatched revision at offset 0 is ignored.',
       recovery: 'Restart the same path at offset zero without a revision.',
       thrownBy: 'service',
     },
